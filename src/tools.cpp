@@ -1,5 +1,6 @@
 #include "common.h"
 #include "build.h"
+#include "periph.h"
 #include "llm.h"
 #include <cmath>
 #include <sstream>
@@ -378,6 +379,19 @@ public:
             results.push_back(item);
         }
 
+        // 组件化外设：引脚复用 / 外设资源 / 中断 / 时钟 / 硬件约束检查
+        json spec = args.contains("spec") ? args["spec"] : json::object();
+        if (spec.is_object() && spec.contains("components") && spec["components"].is_array()) {
+            ComponentSpec cs = component_spec_from_json(spec);
+            for (const auto& i : validate_component_spec(cs)) {
+                std::string msg = i.message;
+                if (!i.suggestion.empty()) msg += "（建议：" + i.suggestion + "）";
+                results.push_back({{"name", "组件资源"}, {"pin", "-"},
+                                   {"level", i.severity == "error" ? "error" : "warn"},
+                                   {"msg", msg}});
+            }
+        }
+
         r.data = results;
         std::ostringstream os;
         int n_ok = 0, n_warn = 0, n_err = 0;
@@ -429,21 +443,36 @@ static int arduino_pin(const std::string& pin) {
 class FirmwareCodegenTool : public Tool {
 public:
     std::string name() const override { return "firmware_codegen"; }
-    std::string description() const override { return "生成单片机 C 代码（外设初始化、主逻辑、传感器驱动）"; }
+    std::string description() const override {
+        return "生成单片机 C 代码：STM32 走外设组件组合引擎（GPIO/EXTI/USART/TIMER/PWM），"
+               "Arduino/DHT11 走原有模板";
+    }
     ToolResult run(const json& args) override {
         ToolResult r;
         std::string platform = args.value("platform", "stm32");
         json spec = args.value("spec", json::object());
-        if (platform == "arduino" || platform == "esp32") gen_arduino(r, spec);
-        else gen_stm32(r, spec);
+        if (platform == "stm32" && spec.value("mode", "") == "component")
+            gen_components(r, spec);
+        else if (platform == "arduino" || platform == "esp32")
+            gen_arduino(r, spec);
+        else
+            gen_stm32(r, spec);
         // 测试注入点：仅在显式设置 MINIBUDDY_INJECT_FAULT=1 时生效，
         // 用于验证「编译失败 → 诊断定位 → AI 修复 → 重新编译」闭环。
         if (const char* inj = std::getenv("MINIBUDDY_INJECT_FAULT")) {
             if (inj[0] == '1' && !r.files.empty()) {
-                std::string& body = r.files.front().second;
-                size_t nl = body.find('\n');
+                // 优先注入到 .c 源文件，贴近真实错误场景
+                std::string* body = nullptr;
+                for (auto& f : r.files) {
+                    if (f.first.size() > 2 && f.first.substr(f.first.size() - 2) == ".c") {
+                        body = &f.second;
+                        break;
+                    }
+                }
+                if (!body) body = &r.files.front().second;
+                size_t nl = body->find('\n');
                 if (nl != std::string::npos) {
-                    body.insert(nl + 1, "int __mwb_injected_fault = ;  /* injected for test */\n");
+                    body->insert(nl + 1, "int __mwb_injected_fault = ;  /* injected for test */\n");
                     r.output += "（测试模式：已注入一处编译错误）";
                 }
             }
@@ -452,6 +481,47 @@ public:
     }
 
 private:
+    // ---------------- 外设组件组合生成（STM32F1） ----------------
+    static void gen_components(ToolResult& r, const json& spec) {
+        ComponentSpec cs = component_spec_from_json(spec);
+        if (cs.components.empty()) {
+            r.ok = false;
+            r.error = "组件化 spec 中没有外设组件";
+            return;
+        }
+        GeneratedProject proj = generate_from_spec(cs);
+        if (proj.files.empty()) {
+            r.ok = false;
+            r.error = "外设组件工程生成失败（无可用的平台后端）";
+            return;
+        }
+        for (const auto& kv : proj.files) r.files.emplace_back(kv.first, kv.second);
+        std::ostringstream os;
+        os << proj.summary << "\n";
+        os << "组合逻辑: " << cs.logic << "\n";
+        os << "组件清单:\n";
+        for (const auto& c : cs.components) {
+            os << "  - " << c.name << "(" << c.id << ")";
+            if (c.pins.is_object() && !c.pins.empty()) {
+                os << "  引脚:";
+                for (auto it = c.pins.begin(); it != c.pins.end(); ++it) {
+                    os << " " << it.key() << "=";
+                    os << (it.value().is_string() ? it.value().get<std::string>()
+                                                  : it.value().dump());
+                }
+            }
+            os << "\n";
+        }
+        r.output = os.str();
+        json file_names = json::array();
+        for (const auto& kv : proj.files) file_names.push_back(kv.first);
+        r.data = {{"mode", "component"},
+                  {"logic", cs.logic},
+                  {"components", cs.to_json()["components"]},
+                  {"files", file_names},
+                  {"summary", proj.summary}};
+    }
+
     static json find_assign(const json& spec, const std::string& name) {
         for (auto& a : spec.value("assigns", json::array()))
             if (a.value("name", "") == name) return a;
@@ -964,6 +1034,35 @@ public:
                 os << "| LED | 1 | 串 220Ω~1k 限流电阻 |\n";
         }
         os << "| 杜邦线 | 若干 | - |\n| 面包板 | 1 | 可选 |\n";
+
+        // 组件化外设：列出组件、引脚与关键参数
+        if (spec.value("mode", "") == "component") {
+            os << "\n## 外设组件（模块化组合）\n\n| 组件 | 引脚 | 参数 |\n|------|------|------|\n";
+            for (const auto& c : spec.value("components", json::array())) {
+                if (!c.is_object()) continue;
+                std::string pins;
+                if (c.contains("pins") && c["pins"].is_object()) {
+                    for (auto it = c["pins"].begin(); it != c["pins"].end(); ++it) {
+                        if (!pins.empty()) pins += ", ";
+                        pins += it.key() + "=";
+                        pins += it.value().is_string() ? it.value().get<std::string>()
+                                                       : it.value().dump();
+                    }
+                }
+                std::string params;
+                if (c.contains("params") && c["params"].is_object()) {
+                    for (auto it = c["params"].begin(); it != c["params"].end(); ++it) {
+                        if (!params.empty()) params += ", ";
+                        params += it.key() + "=";
+                        params += it.value().is_string() ? it.value().get<std::string>()
+                                                         : it.value().dump();
+                    }
+                }
+                os << "| " << c.value("name", c.value("id", "?")) << " | " << pins << " | "
+                   << params << " |\n";
+            }
+        }
+
         os << "\n## 注意事项\n\n";
         for (auto& n : board.value("notes", json::array()))
             os << "- " << n.get<std::string>() << "\n";

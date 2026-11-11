@@ -2,6 +2,7 @@
 #include "llm.h"
 #include "library.h"
 #include "build.h"
+#include "periph.h"
 #include "httplib.h"
 #include <fstream>
 #include <sstream>
@@ -325,6 +326,12 @@ int main() {
         json j = BuildEngine::probe_toolchain();
         j["firmware"] = BuildEngine::probe_firmware("STM32F103C8T6");
         res.set_content(j.dump(), "application/json; charset=utf-8");
+    });
+
+    // 外设组件库 + 平台能力（供前端/对接方查询）
+    svr.Get("/api/peripherals", [](const httplib::Request& req, httplib::Response& res) {
+        std::string mcu = req.has_param("mcu") ? req.get_param_value("mcu") : "STM32F103C8T6";
+        res.set_content(peripherals_json(mcu).dump(), "application/json; charset=utf-8");
     });
 
     svr.Get(R"(/api/build/([a-zA-Z0-9_]+)/log)", [](const httplib::Request& req, httplib::Response& res) {

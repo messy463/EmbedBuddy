@@ -1,6 +1,7 @@
 #include "agent.h"
 #include "llm.h"
 #include "dag.h"
+#include "periph.h"
 #include <regex>
 #include <sstream>
 #include <fstream>
@@ -332,6 +333,16 @@ void Agent::understand(Task& task) {
     }
     if (low.find("motor") != std::string::npos || s.find("电机") != std::string::npos)
         features.push_back("motor");
+    if (low.find("usart") != std::string::npos || low.find("uart") != std::string::npos ||
+        s.find("串口") != std::string::npos)
+        features.push_back("usart");
+    if (low.find("timer") != std::string::npos || s.find("定时") != std::string::npos)
+        features.push_back("timer");
+    if (low.find("pwm") != std::string::npos || s.find("占空") != std::string::npos ||
+        s.find("呼吸灯") != std::string::npos)
+        features.push_back("pwm");
+    // 规则识别结果（组件组合以外设关键词为准，避免大模型臆测不存在的外设）
+    const json rule_features = features;
 
     double threshold = 35.0;
     long long period_ms = 500;
@@ -378,14 +389,68 @@ void Agent::understand(Task& task) {
     task.spec["platform"] = task.platform;
     auto feats = task.spec.value("features", json::array());
     if (feats.empty()) { feats = json::array({"led"}); task.spec["features"] = feats; }
+    static const std::set<std::string> kAllowedFeatures = {
+        "led", "key", "dht11", "buzzer", "motor", "usart", "timer", "pwm"};
     for (const auto& f : feats) {
-        if (!f.is_string() || (f != "led" && f != "dht11" && f != "buzzer" && f != "key" && f != "motor"))
-            throw std::runtime_error("无法识别的外设需求");
+        if (!f.is_string() || !kAllowedFeatures.count(f.get<std::string>()))
+            throw std::runtime_error("无法识别的外设需求: " + f.dump());
     }
     auto has = [&](const char* f) { return std::find(feats.begin(), feats.end(), json(f)) != feats.end(); };
     has_led = has("led"); has_dht = has("dht11"); has_buzzer = has("buzzer"); has_key = has("key");
-    // 支持的组合：led 单独闪烁 / key+led 按键控制 / dht11+buzzer 温湿度报警
-    if (has("motor")) throw std::runtime_error("当前固件模板尚未实现电机逻辑");
+    const bool has_motor = has("motor");
+    const bool has_legacy = has_dht || has_buzzer || has_motor;
+
+    // ---------- 组件化组合路径（STM32F1：GPIO / EXTI / USART / TIMER / PWM 自由组合） ----------
+    if (!has_legacy && task.platform == "stm32") {
+        json comp_features = (rule_features.is_array() && !rule_features.empty()) ? rule_features : feats;
+        ComponentSpec cspec;
+        if (build_component_spec(task.mcu, task.platform, comp_features,
+                                 task.spec["params"], s, cspec)) {
+            PlatformBackend* backend = find_platform(task.mcu);
+            if (!backend)
+                throw std::runtime_error("MCU " + task.mcu + " 暂无组件化外设后端");
+            std::vector<PeriphIssue> issues;
+            bool assigned = backend->assign(cspec, issues);
+            std::string errors, warnings;
+            for (const auto& i : issues) {
+                if (i.severity == "error") {
+                    if (!errors.empty()) errors += "；";
+                    errors += i.message;
+                    if (!i.suggestion.empty()) errors += "（建议：" + i.suggestion + "）";
+                } else {
+                    if (!warnings.empty()) warnings += "；";
+                    warnings += i.message;
+                }
+            }
+            if (!assigned || !errors.empty())
+                throw std::runtime_error("外设组合冲突：" + errors);
+            auto vissues = validate_component_spec(cspec);
+            for (const auto& i : vissues) {
+                if (i.severity != "error") continue;
+                throw std::runtime_error("外设配置不合法：" + i.message +
+                                         (i.suggestion.empty() ? "" : "（建议：" + i.suggestion + "）"));
+            }
+            auto period = cspec.params.value("period_ms", 500);
+            if (period < 1 || period > 86400000)
+                throw std::runtime_error("闪烁/定时周期必须为 1 到 86400000 的整数毫秒");
+            task.spec["mode"] = "component";
+            task.spec["logic"] = cspec.logic;
+            task.spec["components"] = cspec.to_json()["components"];
+            task.spec["params"] = cspec.params;
+            task.spec["assigns"] = assigns_from_spec(cspec);
+            json arr = json::array();
+            for (const auto& i : issues) arr.push_back(i.to_json());
+            task.spec["component_issues"] = arr;
+            if (!warnings.empty()) task.spec["component_warnings"] = warnings;
+            return;
+        }
+    }
+
+    // ---------- 原有模板路径（DHT11 / 蜂鸣器 / Arduino / ESP32） ----------
+    if (has_motor) throw std::runtime_error("当前固件模板尚未实现电机逻辑");
+    if (has_legacy && (has("usart") || has("timer") || has("pwm")))
+        throw std::runtime_error("DHT11/蜂鸣器模板暂不支持与串口/定时器/PWM 组合，"
+                                 "请拆分为独立需求或改用 STM32 组件化外设");
     if (has_key && !has_led) throw std::runtime_error("按键需要配合 LED 使用（按键控制 LED）");
     if (has_buzzer && !has_dht) throw std::runtime_error("蜂鸣器模板需要 DHT11 温度输入");
     if (has_dht && !has_buzzer) throw std::runtime_error("当前 DHT11 模板需要同时配置蜂鸣器报警");
@@ -701,6 +766,7 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
     } else if (step.tool == "pin_validate") {
         step.args["mcu"] = task.mcu;
         step.args["assigns"] = task.spec["assigns"];
+        step.args["spec"] = task.spec;
     } else if (step.tool == "firmware_codegen") {
         step.args["platform"] = task.platform;
         step.args["mcu"] = task.mcu;

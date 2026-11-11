@@ -22,6 +22,7 @@
 | GET / DELETE | `/api/library/:id` | 查看 / 删除学习库条目 |
 | POST | `/api/library/save/:id` | 将已完成任务保存到学习库 |
 | GET | `/api/toolchain` | 工具链与固件包探测（构建能力） |
+| GET | `/api/peripherals` | 外设组件库 + 平台能力（引脚/复用/约束） |
 | GET | `/api/build/:id` | 构建实时进度 + 最终验证报告 |
 | GET | `/api/build/:id/log` | 下载构建日志 |
 | GET | `/api/build/:id/report` | 下载验证报告（Markdown） |
@@ -70,6 +71,10 @@
 | `platform` | string | 平台（`stm32`/`arduino`/`esp32`） |
 | `mcu` | string | 具体型号 |
 | `spec` | object | 需求解析结果（features/assigns/params/planner） |
+| `spec.mode` | string | `component`（外设组件组合）或空（原有模板） |
+| `spec.logic` | string | 组合逻辑：`blink` / `timer_blink` / `exti_toggle` / `exti_toggle_report` / `poll_toggle` / `pwm_sweep` / `usart_only` |
+| `spec.components` | array | 组件实例 `[{id,name,role,params,pins,resources}]` |
+| `spec.component_issues` | array | 组件校验结果（`{severity,code,message,suggestion}`） |
 | `status` | string | `running` / `waiting_confirm` / `done` |
 | `need_confirm` | boolean | 是否需要危险操作二次确认 |
 | `confirmed` | boolean | 是否已确认 |
@@ -245,6 +250,46 @@ multipart/form-data 上传，字段 `file`（PDF 文件）。
 ```
 
 未配置大模型时返回 `422 {"error": "讲解失败：请先配置并启用大模型"}`。
+
+---
+
+## 外设组件库与平台能力
+
+**GET** `/api/peripherals?mcu=STM32F103C8T6`
+
+返回组件库、平台适配能力（真实芯片引脚/复用表，不虚构）：
+
+```json
+{
+  "matched_platform": "stm32f1",
+  "platforms": [
+    { "id": "stm32f1", "name": "STM32F1 系列（HAL）", "implemented": true },
+    { "id": "esp32", "name": "ESP32（预留）", "implemented": false },
+    { "id": "nxp", "name": "NXP（预留）", "implemented": false },
+    { "id": "ti", "name": "TI（预留）", "implemented": false }
+  ],
+  "components": [
+    { "id": "gpio_out", "name": "GPIO 输出", "category": "gpio",
+      "description": "推挽输出，用于 LED、继电器等开关量控制",
+      "requires": [], "defaults": { "active_low": false, "initial": 0 },
+      "resources": ["1 个 GPIO 引脚", "GPIOx 时钟"] },
+    { "id": "exti", "name": "外部中断 EXTI", "category": "interrupt",
+      "requires": ["gpio_in"], "defaults": { "trigger": "rising", "debounce_ms": 20 },
+      "resources": ["EXTI 线（与引脚号相同）", "NVIC 中断通道"] }
+  ],
+  "capabilities": {
+    "platform": "stm32f1", "mcu": "STM32F103C8T6", "core": "Cortex-M3",
+    "flash_kb": 64, "ram_kb": 20, "system_clock_hz": 72000000, "timer_clock_hz": 72000000,
+    "pins": ["PA0", "PA1", "..."],
+    "usart": [ { "instance": "USART1", "tx": "PA9", "rx": "PA10" } ],
+    "pwm": [ { "instance": "TIM2", "channel": 1, "pin": "PA0" } ],
+    "timer_instances": ["TIM2", "TIM3", "TIM4"],
+    "constraints": ["PA13/PA14 为 SWD 调试口，不分配为普通 GPIO", "..."]
+  }
+}
+```
+
+> 组件组合由内核在需求解析阶段完成：`spec.mode="component"`、`spec.components`、`spec.logic`、`spec.assigns` 会随任务状态一并返回。
 
 ---
 

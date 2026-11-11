@@ -98,10 +98,13 @@ const char* kParsePrompt = R"(你是单片机工程需求解析器。从用户�
 字段：
 - platform: 平台，arduino / stm32 / esp32，默认 stm32
 - mcu: 具体型号，如 STM32F103C8T6 / ATmega328P，默认 STM32F103C8T6
-- features: 数组，外设/传感器，可选 dht11 / buzzer / led / key；motor 暂不支持
-- params: 对象，threshold(温度阈值,数字,默认35)、period_ms(闪烁周期,数字,默认500)
-示例: {"platform":"stm32","mcu":"STM32F103C8T6","features":["dht11","buzzer"],"params":{"threshold":35,"period_ms":500}}
-注意：不要输出引脚分配，引脚由系统默认分配并校验。)";
+- features: 数组，外设/传感器，可选 led / key / usart / timer / pwm / dht11 / buzzer；motor 暂不支持
+  * led=LED 输出，key=按键，usart=串口，timer=基础定时器，pwm=PWM 输出
+  * dht11/buzzer 为旧模板外设，与 usart/timer/pwm 不要混在同一需求里
+- params: 对象，threshold(温度阈值,数字)、period_ms(周期,数字)、baudrate(波特率,数字)、
+  pwm_freq_hz(PWM 频率)、pwm_duty_pct(占空比 0-100)
+示例: {"platform":"stm32","mcu":"STM32F103C8T6","features":["led","key","usart"],"params":{"period_ms":500,"baudrate":115200}}
+注意：不要输出引脚分配，引脚由系统按芯片复用表分配并校验。)";
 
 const char* kPlanPrompt = R"(你是嵌入式工程生成 Agent 的规划器。根据需求解析结果与可用工具，生成 DAG 任务计划。
 只输出一个 JSON 数组，不要任何多余文字。数组每个元素是一个步骤：

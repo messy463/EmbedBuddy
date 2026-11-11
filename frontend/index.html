@@ -498,8 +498,14 @@
         <div class="row">
           <button class="btn btn-primary" id="run">▶ 生成工程</button>
           <button class="chip" data-t="使用 STM32F103C8T6，读取 DHT11 温湿度，大于 35℃ 开启蜂鸣器报警，输出完整 HAL 工程，给出引脚接线说明">DHT11 + 蜂鸣器</button>
-          <button class="chip" data-t="Arduino Uno，每隔 500ms 闪烁 LED，输出完整工程和接线说明">LED 闪烁</button>
+          <button class="chip" data-t="Arduino Uno，每隔 500ms 闪烁 LED，输出完整工程和接线说明">Arduino LED</button>
+          <button class="chip" data-t="GPIO 控制 LED 闪烁，间隔 500ms">组件：LED 闪烁</button>
+          <button class="chip" data-t="使用 STM32F103 实现按键中断控制 LED，每次按下切换 LED 状态">组件：按键中断切换</button>
+          <button class="chip" data-t="使用 STM32F103 实现按键控制 LED，每次按下切换 LED 状态，并通过 USART1 输出当前状态。">组件：按键+LED+串口</button>
           <button class="chip" data-t="生成 STM32 点灯工程并烧录到板子">烧录（二次确认）</button>
+        </div>
+        <div style="font-size:12px;color:var(--text-3);margin-top:10px">
+          外设组件引擎（STM32F103）：GPIO 输出 / GPIO 输入 / 按键 EXTI / USART / 基础定时器 / PWM，可自由组合；生成后自动真实编译验证
         </div>
         <div id="status"></div>
       </div>
@@ -903,6 +909,17 @@
       }
       html += '</div>';
     }
+    if (task.spec && task.spec.mode === 'component' && task.spec.components && task.spec.components.length) {
+      html += '<div class="panel"><div class="panel-title">外设组件（模块化组合 · 逻辑 ' + esc(task.spec.logic || '-') + '）</div>' +
+        '<table class="table"><thead><tr><th>组件</th><th>引脚</th><th>参数</th><th>资源占用</th></tr></thead><tbody>';
+      task.spec.components.forEach(function (c) {
+        html += '<tr><td><b>' + esc(c.name || c.id) + '</b><div style="color:var(--text-3);font-size:11.5px">' + esc(c.id) + '</div></td>' +
+          '<td style="font-family:JetBrains Mono,monospace">' + esc(kvText(c.pins)) + '</td>' +
+          '<td style="font-size:12px">' + esc(kvText(c.params)) + '</td>' +
+          '<td style="font-size:12px">' + esc(kvText(c.resources)) + '</td></tr>';
+      });
+      html += '</tbody></table></div>';
+    }
     if (report && report.files && report.files.length) html += '<div class="panel"><div class="panel-title">执行回放</div><iframe class="report-frame" id="report-frame"></iframe></div>';
     el.innerHTML = html;
     if (files.length) showFile(0);
@@ -929,6 +946,16 @@
     if (n < 1024) return n + ' B';
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
     return (n / 1024 / 1024).toFixed(2) + ' MB';
+  }
+
+  function kvText(o) {
+    if (o == null) return '';
+    if (typeof o !== 'object') return String(o);
+    return Object.keys(o).map(function (k) {
+      let v = o[k];
+      if (v && typeof v === 'object') v = JSON.stringify(v);
+      return k + '=' + v;
+    }).join(', ');
   }
 
   // 严格区分：语法检查 / 真实编译 / 链接 / 产物；烧录与真机验证从不标记为成功

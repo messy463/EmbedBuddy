@@ -36,11 +36,14 @@ Web 前端（DAG 可视化 + 事件流 + 成品预览 + ZIP 下载）
         ▼
 C++ 调度内核（自研核心）
   规划器 ──▶ 调度器 ──▶ 工具执行器
-  (需求解析) (DAG拓扑层) (8 个插件)
+  (需求解析) (DAG拓扑层) (12 个插件)
   事件溯源存储 · 沙箱 · 会话记忆
         │                │
         ▼                ▼
-   LLM API(DeepSeek)   板卡库 / 代码模板
+   LLM API(DeepSeek)   板卡库 / 外设组件库 / 代码模板
+        │
+        ▼
+  真实构建引擎（arm-none-eabi-gcc + STM32CubeF1）→ ELF/HEX/BIN/MAP
 ```
 
 核心是**自实现的「规划 → 执行」主循环**（对应大作业红线）：
@@ -56,7 +59,7 @@ C++ 调度内核（自研核心）
 | `board_info_query` | 读 | 查询开发板参数、引脚映射、支持外设 |
 | `file_reader` | 读 | 读取用户上传的已有代码/ioc 配置 |
 | `pin_validate` | 算 | 引脚冲突、复用冲突、电压/驱动风险校验 |
-| `firmware_codegen` | 产 | 生成 C 代码（HAL/Arduino、DHT11 驱动） |
+| `firmware_codegen` | 产 | 生成固件：STM32 走**外设组件组合引擎**（GPIO/EXTI/USART/TIMER/PWM），Arduino/DHT11 走原有模板 |
 | `hardware_doc_generator` | 产 | 生成 wiring.md 接线文档与器件清单 |
 | `bom_generator` | 产 | 生成带参考价的 BOM 物料清单 |
 | `compile_invoker` | 算 | **真实交叉编译**：启动文件+链接脚本+HAL 驱动，产出 ELF/HEX/BIN/MAP，失败自动 AI 修复重编译 |
@@ -120,6 +123,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 ├── include/          # httplib.h, json.hpp
 ├── src/
 │   ├── common.h      # 类型、工具接口、DAG 步骤、事件结构
+│   ├── periph.h/.cpp # 外设组件库 + 平台适配接口 + 组合生成器
 │   ├── build.h/.cpp  # 构建引擎（工具链探测/真实编译/诊断/产物/AI 修复/回滚）
 │   ├── tools.cpp     # 板卡库 + 12 个工具 + ZIP 打包
 │   ├── agent.h/.cpp  # 内核（需求解析/DAG规划/反馈闭环调度/事件溯源/LLM）
@@ -226,14 +230,83 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 
 前端「构建验证」视图实时展示：构建阶段、尝试次数、AI 修复轮次、错误/警告数、验证阶梯（语法 → 编译 → 链接 → 产物 → 烧录 → 真机）、Flash/RAM 占用条、产物下载、诊断表（文件:行 + 代码上下文）、构建与修复过程、构建日志尾部。
 
-## 十四、测试
+## 十四、外设组件组合引擎（模块化生成）
+
+原有固件生成是「每个场景一份完整模板」，组合能力弱。本阶段新增 `src/periph.h/.cpp`，把外设抽象为**独立组件**，由平台适配层完成引脚分配、资源校验与代码组合，模板系统保留用于 DHT11/Arduino 等场景。
+
+### 1. 分层架构
+
+```
+Agent 需求解析（外设关键词 → features）
+        │
+        ▼
+ComponentLibrary（6 个组件：gpio_out / gpio_in / exti / usart / timer / pwm）
+        │  组件定义：参数、依赖、资源、接口
+        ▼
+PlatformBackend（STM32F1 已实现；ESP32/NXP/TI 预留同一接口）
+        │  assign() 引脚/外设/中断分配 · validate() 冲突校验 · generate() 代码组合
+        ▼
+GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
+        │
+        ▼
+真实构建引擎（arm-none-eabi-gcc + CubeF1）→ ELF/HEX/BIN/MAP
+```
+
+### 2. 组件与资源
+
+| 组件 | 依赖 | 参数 | 资源占用 |
+|------|------|------|----------|
+| `gpio_out` | — | `pin`、`active_low` | 1 GPIO + GPIOx 时钟 |
+| `gpio_in` | — | `pin`、`pull` | 1 GPIO + GPIOx 时钟 |
+| `exti` | `gpio_in` | `trigger`、`debounce_ms` | EXTI 线 + NVIC 通道 |
+| `usart` | — | `instance`(USART1/2/3)、`baudrate` | USART + TX/RX 引脚 + IRQ |
+| `timer` | — | `instance`(TIM2/3/4)、`period_ms` | TIMx + IRQ（72MHz 定时器时钟） |
+| `pwm` | — | `instance`、`channel`、`freq_hz`、`duty_pct` | TIMx 通道 + 复用引脚 |
+
+### 3. 自动组合（不是模板拼接）
+
+- **初始化**：`Core/Inc/mwb_config.h`（引脚/实例/参数宏）+ `Core/Inc/mwb_periph.h`（驱动接口）+ `Core/Src/mwb_periph.c`（时钟/GPIO/USART/TIM/PWM 初始化、HAL MspInit、中断向量与回调、收发接口）
+- **业务逻辑**：按 `logic` 组合生成 `Core/Src/main.c`：`blink`（HAL_Delay 翻转）/ `timer_blink`（定时事件翻转）/ `exti_toggle`（EXTI 回调翻转）/ `exti_toggle_report`（翻转 + USART 状态输出）/ `poll_toggle`（轮询消抖）/ `pwm_sweep`（占空比渐变）/ `usart_only`（回显）
+- **文档**：`PROJECT.md`（组件表、引脚表、参数、构建说明）随工程交付
+
+### 4. 引脚/资源冲突检查
+
+分配器与校验器基于**真实芯片能力表**（非虚构）：
+
+| 错误码 | 场景 | 处理 |
+|--------|------|------|
+| `PIN_INVALID` | 引脚不存在于 STM32F103C8T6 / 名称非法 | 拒绝 + 列出可用引脚 |
+| `PIN_RESERVED` | PA13/PA14（SWD 调试口） | 拒绝 + 建议更换 |
+| `PIN_CONFLICT` | 同一引脚被两个外设占用 | 拒绝 + 指出占用者 |
+| `PIN_MUX` | USART/PWM 引脚与复用表不符 | 拒绝 + 给出正确映射（如 USART1=PA9/PA10） |
+| `PERIPH_CONFLICT` | 同一 TIMx 同时做基础定时与 PWM | 拒绝 + 建议换 TIM |
+| `CLOCK_CONFLICT` / `PARAM_INVALID` | 定时周期/PWM 频率超出 16 位定时器能力 | 拒绝 + 给出可行区间 |
+| `PIN_JTAG` / `PIN_DRIVE` | PA15/PB3/PB4、PC13 驱动能力 | 警告 + 处理建议 |
+
+自动分配默认值：LED=PC13（低电平点亮）、按键=PB5（EXTI9_5）、USART1=PA9/PA10、TIM2 定时、TIM3_CH1=PA6 PWM；已被占用时按候选表顺延。
+
+### 5. 平台扩展点
+
+新增平台只需实现 `PlatformBackend`（`id/display_name/match/capabilities/assign/validate/generate`）并在 `find_platform()` 注册；`GET /api/peripherals` 已返回 `stm32f1`（已实现）与 `esp32/nxp/ti`（预留）。
+
+### 6. 验收场景实测
+
+| 场景 | 逻辑 | 组件 | 真实构建 | Flash / RAM |
+|------|------|------|----------|-------------|
+| GPIO 控制 LED 闪烁 | `blink` | gpio_out | ✅ ELF/HEX/BIN/MAP | 2796 B / 1584 B |
+| 按键中断切换 LED | `exti_toggle` | gpio_out + gpio_in + exti | ✅ | 2952 B / 1592 B |
+| 按键 + LED + USART1 状态输出 | `exti_toggle_report` | + usart | ✅ | 7764 B / 2144 B |
+
+## 十五、测试
 
 | 测试 | 位置 | 说明 |
 |------|------|------|
 | 单元测试 | `tests/test_core.cpp` | DAG 格式校验 / 循环依赖检测 / 错误分类（14 用例） |
 | 集成测试 | `tests/integration_test.py` | 完整链路 + 异常场景（15 用例） |
 | 构建引擎测试 | `tests/test_build.cpp` | 工具链探测 / 真实编译产物 / 错误定位 / 修复重编译 / 缺链接脚本 / 缺工具链 / CMake 策略 / 真实大模型修复（52 用例，`--llm` 触发联网） |
+| 外设组件测试 | `tests/test_periph.cpp` | 组件库 / 需求→组件 / 三场景真实编译 / 引脚·复用·中断·时钟冲突 / USART2·多定时器（80 用例） |
 | 构建验收测试 | `tests/build_acceptance.py` | 端到端真实构建、产物下载、验证等级、Arduino 诚实降级（35 用例） |
+| 外设验收测试 | `tests/periph_acceptance.py` | 三场景端到端 + 组件库接口 + ZIP/产物 + 旧模板回归（92 用例） |
 | Agent 闭环测试 | `tests/agent_build_fix_test.py` | 故障注入→AI 修复；工具链缺失→任务必须失败（11 用例，自动拉起独立服务进程） |
 
 运行方式：
@@ -242,11 +315,16 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_core.cpp -o tests/test_core.exe && ./tests/test_core.exe
 
 # 构建引擎测试（加 --llm 会真实调用大模型验证修复闭环）
-g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp -o tests/test_build.exe -lws2_32 -lwinhttp
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/periph.cpp -o tests/test_build.exe -lws2_32 -lwinhttp
 ./tests/test_build.exe --llm
+
+# 外设组件测试（含三场景真实编译）
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_periph.cpp src/periph.cpp src/build.cpp src/llm.cpp -o tests/test_periph.exe -lws2_32 -lwinhttp
+./tests/test_periph.exe
 
 # 集成 / 验收测试（先启动服务 ./minibuddy.exe）
 python tests/integration_test.py
 python tests/build_acceptance.py
+python tests/periph_acceptance.py
 python tests/agent_build_fix_test.py     # 自动在 8090/8091 端口拉起独立服务
 ```

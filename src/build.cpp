@@ -1160,7 +1160,9 @@ std::string scaffold_template(const std::string& toolchain, const std::string& f
 }
 
 std::vector<std::string> hal_modules_for(const SourceFiles& sources) {
-    std::set<std::string> mods = {"hal", "hal_cortex", "hal_gpio", "hal_rcc", "hal_rcc_ex"};
+    // 核心模块常驻；hal_conf 默认开启 DMA 模块，UART/TIM 的 HAL 内部会引用
+    // HAL_DMA_xxx，因此 dma 也作为基础模块一起编译
+    std::set<std::string> mods = {"hal", "hal_cortex", "hal_gpio", "hal_rcc", "hal_rcc_ex", "dma"};
     static const std::map<std::string, std::vector<std::string>> map = {
         {"TIM", {"tim", "tim_ex"}}, {"UART", {"uart"}}, {"USART", {"usart"}},
         {"I2C", {"i2c"}}, {"SPI", {"spi"}}, {"ADC", {"adc", "adc_ex"}},
@@ -1437,8 +1439,17 @@ OneBuild build_arm_direct(const Toolchain& tc, const FirmwarePackage& fw,
 
     // 3) HAL 驱动模块
     auto modules = hal_modules_for(sources);
+    {
+        std::string list;
+        for (const auto& m : modules) { list += " "; list += m; }
+        log += "\n[hal] modules:" + list + "\n";
+    }
     for (const auto& m : modules) {
-        fs::path src = fs::path(fw.hal_src) / ("stm32f1xx_" + m + ".c");
+        // 模块名：hal / hal_cortex / hal_gpio ... 或 uart / tim / adc_ex ...
+        std::string file = (m.rfind("hal", 0) == 0)
+                               ? ("stm32f1xx_" + m + ".c")
+                               : ("stm32f1xx_hal_" + m + ".c");
+        fs::path src = fs::path(fw.hal_src) / file;
         std::error_code ec;
         if (!fs::exists(src, ec)) continue;
         std::string obj = "obj/hal_" + m + ".o";
