@@ -50,6 +50,7 @@ private:
 
     void emit(Task& task, const std::string& type, int step_id,
               const std::string& msg, const json& payload = json());
+    void emit_tool_events(Task& task, Step& step, const json& data);  // 工具上报的构建事件
     void flush(const Task& t);
     bool is_dangerous(const std::string& input) const;  // 危险操作识别
 

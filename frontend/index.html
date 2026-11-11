@@ -400,6 +400,35 @@
   @media (max-width: 560px) { .res-grid { grid-template-columns: 1fr; } }
 
 
+  /* ============ 构建验证 ============ */
+  .vb-badge { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600; }
+  .vb-ok { background: var(--green-soft); color: var(--green); }
+  .vb-warn { background: var(--amber-soft); color: var(--amber); }
+  .vb-fail { background: var(--red-soft); color: var(--red); }
+  .vb-skip { background: var(--surface-2); color: var(--text-3); }
+  .ladder { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
+  .ladder .lstep { display: flex; align-items: center; gap: 6px; padding: 7px 11px; border: 1px solid var(--border); border-radius: 10px; font-size: 12px; background: var(--surface-2); }
+  .ladder .lstep.done { border-color: var(--green); color: var(--green); background: var(--green-soft); }
+  .ladder .lstep.skip { color: var(--text-3); border-style: dashed; }
+  .meter { margin: 10px 0; }
+  .meter .top { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-2); margin-bottom: 4px; }
+  .meter .track { height: 8px; border-radius: 999px; background: var(--surface-2); overflow: hidden; border: 1px solid var(--border); }
+  .meter .fill { height: 100%; background: var(--grad); border-radius: 999px; }
+  .diag-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .diag-table th { text-align: left; color: var(--text-3); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  .diag-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .sev-error, .sev-linker, .sev-fatal { color: var(--red); font-weight: 600; }
+  .sev-warning { color: var(--amber); font-weight: 600; }
+  .sev-note { color: var(--text-3); }
+  .artifact-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .artifact { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); font-size: 12.5px; text-decoration: none; color: var(--text); }
+  .artifact:hover { border-color: var(--primary); }
+  .artifact small { color: var(--text-3); }
+  .build-meta { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; font-size: 12.5px; color: var(--text-2); margin: 8px 0; }
+  .build-meta b { color: var(--text); font-weight: 600; }
+  .attempt-row { display: flex; gap: 10px; align-items: baseline; font-size: 12.5px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+  .attempt-row .n { flex-shrink: 0; width: 54px; color: var(--text-3); font-family: monospace; }
+
   /* ============ 响应式 ============ */
   @media (max-width: 900px) {
     .layout { flex-direction: column; }
@@ -446,6 +475,7 @@
     <div class="nav-item" data-view="pipeline"><span class="ico">▦</span><span class="txt">流水线</span><span class="count" id="nav-steps" style="display:none">0</span></div>
     <div class="nav-item" data-view="steps"><span class="ico">☰</span><span class="txt">步骤与事件</span></div>
     <div class="nav-item" data-view="result"><span class="ico">◇</span><span class="txt">成品</span></div>
+    <div class="nav-item" data-view="build"><span class="ico">⚙</span><span class="txt">构建验证</span></div>
     <div class="nav-item" data-view="datasheet"><span class="ico">◈</span><span class="txt">原理图助手</span></div>
     <div class="nav-item" data-view="resources"><span class="ico">🔗</span><span class="txt">资源导航</span></div>
     <div class="nav-item" data-view="debug"><span class="ico">⌕</span><span class="txt">调试诊断</span></div>
@@ -504,6 +534,11 @@
     <!-- 视图：成品 -->
     <div class="view" id="view-result">
       <div id="result"></div>
+    </div>
+
+    <!-- 视图：构建验证 -->
+    <div class="view" id="view-build">
+      <div id="build-view"></div>
     </div>
 
     <!-- 视图：原理图助手 -->
@@ -604,6 +639,7 @@
   const $ = id => document.getElementById(id);
   const inputEl = $('input'), statusEl = $('status'), runBtn = $('run');
   let timer = null, currentFiles = [], currentTaskId = null, currentTask = null, activeFileIdx = 0;
+  let currentBuild = null, buildFetchedAt = 0;
 
   // ============ 主题切换 ============
   (function initTheme() {
@@ -624,6 +660,7 @@
   function switchView(v) {
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.view === v));
     document.querySelectorAll('.view').forEach(x => x.classList.toggle('active', x.id === 'view-' + v));
+    if (v === 'build') renderBuild();
   }
 
   // ============ 初始化 ============
@@ -646,6 +683,7 @@
     $('steps').innerHTML = ''; $('result').innerHTML = '';
     $('dag').innerHTML = ''; $('events').innerHTML = ''; $('wiring').innerHTML = '';
     currentFiles = []; currentTaskId = null; currentTask = null;
+    currentBuild = null; buildFetchedAt = 0;
     statusEl.textContent = '已提交，Agent 正在解析需求并生成 DAG…';
     try {
       const res = await fetch('/api/task', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input }) });
@@ -667,9 +705,18 @@
       renderWiring(task.spec || {});
       renderEvents(task.events || []);
       renderSteps(task);
+      refreshBuild(taskId);          // 实时构建进度（编译期间也能看到）
       if (task.status === 'done') {
         statusEl.textContent = '完成：' + (task.summary || '');
         renderResult(task); runBtn.disabled = false; loadMemory();
+        refreshBuild(taskId, true);
+        return;
+      }
+      if (task.status === 'failed' || task.status === 'cancelled') {
+        // 失败/取消必须停止轮询，并如实展示原因（不伪装成功）
+        statusEl.textContent = (task.status === 'cancelled' ? '已取消：' : '失败：') + (task.summary || '');
+        runBtn.disabled = false;
+        refreshBuild(taskId, true);
         return;
       }
       timer = setTimeout(() => poll(taskId), 400);
@@ -816,12 +863,13 @@
     let html = '<div class="panel"><div class="result-head"><h2>交付成品</h2>';
     if (compile && compile.data) {
       const cd = compile.data;
-      if (cd.mode === 'unavailable') html += '<span class="compile-badge skip">编译验证：跳过（无编译器）</span>';
-      else if (cd.success) html += '<span class="compile-badge ok">✓ 编译验证通过</span>';
-      else html += '<span class="compile-badge fail">✗ 编译未通过（' + (cd.attempts || 0) + ' 次尝试' + (cd.fixed ? '，已自动修复' : '') + '）</span>';
+      html += verifyChip(cd);
+      html += '<span class="vb-badge vb-skip">未烧录 · 未真机验证</span>';
+      if (cd.rolled_back) html += '<span class="vb-badge vb-warn">AI 修复未通过，已回滚</span>';
     }
     html += '<span class="dl" id="dl-zip">⬇ 下载 ZIP</span>';
     html += '<span class="dl" id="dl-save">保存到学习库</span>';
+    if (compile && compile.data) html += '<span class="dl" id="dl-build">构建详情 →</span>';
     if (board && board.data && board.data.vendor_url) {
       html += '<a class="dl" href="' + esc(board.data.vendor_url) + '" target="_blank" rel="noopener">🏭 ' + esc(board.data.vendor || '芯片官网') + '</a>';
       if (board.data.datasheet_url) html += '<a class="dl" href="' + esc(board.data.datasheet_url) + '" target="_blank" rel="noopener">📄 数据手册</a>';
@@ -836,6 +884,25 @@
       });
       html += '</tbody></table><div class="bom-total">参考总价：¥' + (bom.data.total ? Number(bom.data.total).toFixed(2) : '0.00') + '</div></div>';
     }
+    if (compile && compile.data && compile.data.verification) {
+      const cd = compile.data;
+      html += '<div class="panel"><div class="panel-title">构建验证摘要</div>';
+      html += '<div class="build-meta">' +
+        '<div>验证等级：<b>' + esc(cd.level_label || '-') + '</b></div>' +
+        '<div>构建策略：<b>' + esc(cd.strategy || '-') + '</b></div>' +
+        '<div>构建尝试：<b>' + (cd.attempts || 0) + '</b> 次 · AI 修复 <b>' + (cd.fix_rounds || 0) + '</b> 轮</div>' +
+        '<div>编译器：<b>' + esc(cd.compiler || '-') + '</b></div>' +
+        '</div>';
+      html += meterHtml('Flash', cd.flash) + meterHtml('RAM', cd.ram);
+      if (cd.artifacts && cd.artifacts.length) {
+        html += '<div class="artifact-row">';
+        cd.artifacts.forEach(function (a) {
+          html += '<a class="artifact" href="/api/artifact/' + esc(currentTaskId) + '/' + esc(a.name) + '">⬇ <b>' + esc(a.name) + '</b><small>' + fmtBytes(a.size) + '</small></a>';
+        });
+        html += '</div>';
+      }
+      html += '</div>';
+    }
     if (report && report.files && report.files.length) html += '<div class="panel"><div class="panel-title">执行回放</div><iframe class="report-frame" id="report-frame"></iframe></div>';
     el.innerHTML = html;
     if (files.length) showFile(0);
@@ -849,10 +916,155 @@
     });
     $('dl-zip').addEventListener('click', () => { if (currentTaskId) window.location.href = '/api/zip/' + currentTaskId; });
     $('dl-save').addEventListener('click', saveToLibrary);
+    if ($('dl-build')) $('dl-build').addEventListener('click', () => switchView('build'));
     if (report && report.files && report.files.length) {
       $('report-frame').srcdoc = report.files[0].content;
       $('dl-report').addEventListener('click', () => { const w = window.open('', '_blank'); w.document.write(report.files[0].content); w.document.close(); });
     }
+  }
+
+  // ============ 构建验证（真实编译 + AI 修复闭环） ============
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1024 / 1024).toFixed(2) + ' MB';
+  }
+
+  // 严格区分：语法检查 / 真实编译 / 链接 / 产物；烧录与真机验证从不标记为成功
+  function verifyChip(r) {
+    if (!r) return '<span class="vb-badge vb-skip">尚未构建</span>';
+    const lv = r.level || 'none';
+    if (r.success && (lv === 'artifacts' || lv === 'linked'))
+      return '<span class="vb-badge vb-ok">✓ 真实构建通过 · 已链接 · 产物已生成</span>';
+    if (r.success && lv === 'compiled')
+      return '<span class="vb-badge vb-warn">✓ 编译通过（未链接）</span>';
+    if (r.success && lv === 'syntax')
+      return '<span class="vb-badge vb-warn">⚠ 仅语法检查（未真实交叉编译）</span>';
+    return '<span class="vb-badge vb-fail">✗ 构建未通过' + (r.errors ? '（' + r.errors + ' 个错误）' : '') + '</span>';
+  }
+
+  async function refreshBuild(taskId, force) {
+    if (!taskId) { renderBuild(); return; }
+    const now = Date.now();
+    if (!force && now - buildFetchedAt < 800) return;
+    buildFetchedAt = now;
+    try {
+      const res = await fetch('/api/build/' + taskId);
+      if (!res.ok) { renderBuild(); return; }
+      currentBuild = await res.json();
+    } catch (e) { return; }
+    const active = document.querySelector('.nav-item.active');
+    if (active && active.dataset.view === 'build') renderBuild();
+  }
+
+  function meterHtml(label, m) {
+    if (!m || !m.limit) return '';
+    const pct = Math.max(0, Math.min(100, Number(m.pct) || 0));
+    return '<div class="meter"><div class="top"><span>' + esc(label) + '</span><span>' + fmtBytes(m.used) + ' / ' + fmtBytes(m.limit) + ' · ' + pct.toFixed(1) + '%</span></div>' +
+      '<div class="track"><div class="fill" style="width:' + pct + '%"></div></div></div>';
+  }
+
+  function renderBuild() {
+    const el = $('build-view');
+    if (!el) return;
+    const d = currentBuild;
+    if (!d) {
+      el.innerHTML = '<div class="panel"><div class="panel-title">构建验证</div><div class="empty">当前任务还没有构建记录。提交 STM32 工程任务后，这里会实时显示真实编译进度、错误定位与 AI 修复过程。</div></div>';
+      return;
+    }
+    const tid = d.task_id || '';
+    const r = d.report || null;
+    const p = d.progress || null;
+    let html = '';
+    html += '<div class="panel"><div class="result-head"><h2>构建验证</h2>' + verifyChip(r);
+    if (d.has_log) html += '<a class="dl" href="/api/build/' + esc(tid) + '/log">下载构建日志</a>';
+    if (d.has_report) html += '<a class="dl" href="/api/build/' + esc(tid) + '/report">下载验证报告</a>';
+    html += '</div>';
+
+    const strat = r ? r.strategy : ((p && p.strategy) || '-');
+    const compiler = r ? r.compiler : '-';
+    const target = r ? r.target : '-';
+    html += '<div class="build-meta">';
+    html += '<div>策略：<b>' + esc(strat || '-') + '</b></div>';
+    html += '<div>编译器：<b>' + esc(compiler || '-') + '</b></div>';
+    html += '<div>目标：<b>' + esc(target || '-') + '</b></div>';
+    html += '<div>构建尝试：<b>' + (r ? r.attempts : (p ? p.attempt : 0)) + '</b> 次</div>';
+    html += '<div>AI 修复：<b>' + (r ? r.fix_rounds : (p ? p.fix_round : 0)) + '</b> 轮</div>';
+    html += '<div>错误 / 警告：<b>' + (r ? r.errors : (p ? p.errors : 0)) + ' / ' + (r ? r.warnings : (p ? p.warnings : 0)) + '</b></div>';
+    html += '</div>';
+
+    if (!r && p) {
+      const st = p.status === 'failed' ? '失败' : (p.status === 'done' ? '完成' : '进行中');
+      html += '<div style="margin-top:10px;font-size:13px"><b>' + esc(st) + '</b> · ' + esc(p.phase || '') +
+        ' · 第 ' + (p.attempt || 0) + ' 次构建' + (p.fix_round ? ' · 第 ' + p.fix_round + ' 轮修复' : '') +
+        '<div style="color:var(--text-2);font-size:12.5px;margin-top:4px">' + esc(p.message || '') + '</div></div>';
+    }
+
+    if (r && r.verification && r.verification.ladder) {
+      html += '<div style="font-weight:600;font-size:13px;margin-top:14px">验证等级（如实标注）</div><div class="ladder">';
+      r.verification.ladder.forEach(function (x) {
+        const cls = x.done ? 'lstep done' : 'lstep skip';
+        const icon = x.done ? '✓' : (x.key === 'flash' || x.key === 'hardware' ? '—' : '✗');
+        html += '<div class="' + cls + '" title="' + esc(x.note || '') + '"><span class="ico">' + icon + '</span>' + esc(x.label) + '</div>';
+      });
+      html += '</div><div style="font-size:12px;color:var(--text-3);margin-top:6px">本工具不执行烧录与真机验证，不会将其标记为成功。</div>';
+    }
+
+    if (r && r.flash && r.flash.limit) {
+      html += '<div style="font-weight:600;font-size:13px;margin-top:14px">资源占用</div>';
+      html += meterHtml('Flash', r.flash) + meterHtml('RAM', r.ram);
+    }
+
+    if (r && r.artifacts && r.artifacts.length) {
+      html += '<div style="font-weight:600;font-size:13px;margin-top:14px">构建产物</div><div class="artifact-row">';
+      r.artifacts.forEach(function (a) {
+        html += '<a class="artifact" href="/api/artifact/' + esc(tid) + '/' + esc(a.name) + '">⬇ <b>' + esc(a.name) + '</b>' +
+          '<small>' + esc(a.desc || '') + ' · ' + fmtBytes(a.size) + '</small></a>';
+      });
+      html += '</div>';
+    }
+    html += '</div>';
+
+    if (r && r.diagnostics && r.diagnostics.length) {
+      html += '<div class="panel"><div class="panel-title">编译诊断（' + r.diagnostics.length + ' 条）</div>' +
+        '<table class="diag-table"><thead><tr><th style="width:78px">类型</th><th style="width:46%">位置 / 信息</th><th>代码上下文</th></tr></thead><tbody>';
+      r.diagnostics.slice(0, 12).forEach(function (x) {
+        const loc = x.file ? esc(x.file) + ':' + x.line : '—';
+        html += '<tr><td class="sev-' + esc(x.severity || 'note') + '">' + esc(x.severity || '') + '</td>' +
+          '<td><div>' + loc + '</div><div style="color:var(--text-2);margin-top:3px">' + esc(x.message || '') + '</div></td>' +
+          '<td><pre style="margin:0;font-size:11px;max-height:110px;overflow:auto">' + esc(x.context || '') + '</pre></td></tr>';
+      });
+      html += '</tbody></table></div>';
+    }
+
+    if (r && r.attempt_log && r.attempt_log.length) {
+      html += '<div class="panel"><div class="panel-title">构建与修复过程</div>';
+      r.attempt_log.forEach(function (a) {
+        const ok = a.ok ? '<span class="sev-note">✓ 通过</span>' : '<span class="sev-error">✗ 失败</span>';
+        html += '<div class="attempt-row"><span class="n">#' + a.index + '</span><span style="flex:1">' +
+          esc(a.action || 'build') + ' · ' + ok + ' · 错误 ' + (a.errors || 0) + ' · ' + (a.duration_ms || 0) + ' ms' +
+          (a.note ? '<div style="color:var(--text-2);margin-top:3px">' + esc(a.note) + '</div>' : '') +
+          '</span></div>';
+      });
+      if (r.rolled_back) html += '<div class="empty" style="margin-top:10px">AI 修复未通过验证，已回滚到编译前代码快照</div>';
+      html += '</div>';
+    }
+
+    if (r && !r.success) {
+      html += '<div class="panel"><div class="panel-title">失败原因</div><div style="font-size:13px;color:var(--red)">' + esc(r.error || '构建失败') + '</div>';
+      if (r.missing && r.missing.length) {
+        html += '<div style="font-size:12.5px;color:var(--text-2);margin-top:8px">缺失项：</div><ul style="margin:4px 0 0;padding-left:20px;font-size:12.5px">';
+        r.missing.forEach(function (m) { html += '<li>' + esc(m) + '</li>'; });
+        html += '</ul>';
+      }
+      html += '</div>';
+    }
+
+    if (r && r.log_tail) {
+      html += '<div class="panel"><div class="panel-title">构建日志（尾部）</div><pre style="max-height:320px;overflow:auto;font-size:11.5px;white-space:pre-wrap">' + esc(r.log_tail) + '</pre></div>';
+    }
+    el.innerHTML = html;
   }
 
   function buildTree(paths) {

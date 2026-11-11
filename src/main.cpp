@@ -1,6 +1,7 @@
 #include "agent.h"
 #include "llm.h"
 #include "library.h"
+#include "build.h"
 #include "httplib.h"
 #include <fstream>
 #include <sstream>
@@ -8,6 +9,8 @@
 #include <cstdio>
 #include <iostream>
 #include <filesystem>
+#include <set>
+#include <system_error>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -21,6 +24,16 @@ static std::string read_file(const std::string& path) {
     std::ostringstream ss;
     ss << f.rdbuf();
     return ss.str();
+}
+
+static json read_json_file(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) return json();
+    try {
+        json j;
+        f >> j;
+        return j;
+    } catch (...) { return json(); }
 }
 
 // 调用 Python 脚本提取 PDF 文本
@@ -305,6 +318,78 @@ int main() {
             return;
         }
         res.set_content((*exp).dump(), "application/json; charset=utf-8");
+    });
+
+    // ---------- 构建验证（真实编译） ----------
+    svr.Get("/api/toolchain", [](const httplib::Request&, httplib::Response& res) {
+        json j = BuildEngine::probe_toolchain();
+        j["firmware"] = BuildEngine::probe_firmware("STM32F103C8T6");
+        res.set_content(j.dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/build/([a-zA-Z0-9_]+)/log)", [](const httplib::Request& req, httplib::Response& res) {
+        std::string data = read_file("output/" + req.matches[1].str() + "/build/build_log.txt");
+        if (data.empty()) {
+            res.status = 404;
+            res.set_content("build log not found", "text/plain; charset=utf-8");
+            return;
+        }
+        res.set_header("Content-Disposition", "attachment; filename=build_log.txt");
+        res.set_content(data, "text/plain; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/build/([a-zA-Z0-9_]+)/report)", [](const httplib::Request& req, httplib::Response& res) {
+        std::string data = read_file("output/" + req.matches[1].str() + "/build/build_report.md");
+        if (data.empty()) {
+            res.status = 404;
+            res.set_content("build report not found", "text/plain; charset=utf-8");
+            return;
+        }
+        res.set_header("Content-Disposition", "attachment; filename=build_report.md");
+        res.set_content(data, "text/markdown; charset=utf-8");
+    });
+
+    // 构建进度 / 最终报告（前端实时展示编译进度、错误数、修复次数）
+    svr.Get(R"(/api/build/([a-zA-Z0-9_]+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::string id = req.matches[1].str();
+        std::string dir = "output/" + id + "/build";
+        json progress = read_json_file(dir + "/progress.json");
+        json report = read_json_file(dir + "/build_report.json");
+        if (progress.is_null() && report.is_null()) {
+            res.status = 404;
+            res.set_content(json{{"error", "no build record"}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        std::error_code ec;
+        json out{
+            {"task_id", id},
+            {"progress", progress},
+            {"report", report},
+            {"has_log", fs::exists(dir + "/build_log.txt", ec)},
+            {"has_report", fs::exists(dir + "/build_report.md", ec)}
+        };
+        res.set_content(out.dump(), "application/json; charset=utf-8");
+    });
+
+    // 构建产物下载（白名单，禁止路径穿越）
+    svr.Get(R"(/api/artifact/([a-zA-Z0-9_]+)/([a-zA-Z0-9_.]+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::string id = req.matches[1].str();
+        std::string name = req.matches[2].str();
+        static const std::set<std::string> allowed = {"fw.elf", "fw.hex", "fw.bin", "fw.map"};
+        if (!allowed.count(name)) {
+            res.status = 404;
+            res.set_content("artifact not allowed", "text/plain; charset=utf-8");
+            return;
+        }
+        std::string data = read_file("output/" + id + "/build/" + name);
+        if (data.empty()) {
+            res.status = 404;
+            res.set_content("artifact not found", "text/plain; charset=utf-8");
+            return;
+        }
+        res.set_header("Content-Disposition", "attachment; filename=" + name);
+        res.set_content(data, "application/octet-stream");
     });
 
     std::cout << "MiniEmbedBuddy listening on http://localhost:" << port << std::endl;

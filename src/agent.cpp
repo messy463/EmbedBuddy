@@ -228,6 +228,19 @@ void Agent::emit(Task& task, const std::string& type, int step_id,
     task.events.push_back(e);
 }
 
+// 工具可以在 data.events 里上报过程事件（例如构建/修复），
+// 由内核统一写入事件流，保证前端可观测。
+void Agent::emit_tool_events(Task& task, Step& step, const json& data) {
+    if (!data.is_object() || !data.contains("events") || !data["events"].is_array()) return;
+    for (const auto& e : data["events"]) {
+        if (!e.is_object()) continue;
+        std::string type = e.value("type", "");
+        std::string msg = e.value("message", "");
+        if (type.empty()) continue;
+        emit(task, type, step.id, msg, json());
+    }
+}
+
 void Agent::run(Task task) {
     // 在队列中等待期间已被取消
     if (is_cancelled(task)) {
@@ -654,14 +667,17 @@ void Agent::run_step(Task& task, Step& step, json& ctx) {
             step.files = r.files;
             step.data = r.data;
             update_ctx(step, ctx, r);
+            emit_tool_events(task, step, r.data);
             emit(task, "step_done", step.id, step.title,
                  {{"summary", first_line(r.output)}});
             return;
         }
 
-        // 失败：错误分类 + 有限重试
+        // 失败：错误分类 + 有限重试（失败也要保留工具返回的数据，便于前端展示诊断）
         step.last_error = r.error;
-        step.output = r.error;
+        step.output = r.output.empty() ? r.error : r.output;
+        step.data = r.data;
+        if (!r.files.empty()) step.files = r.files;
         if (step.retries < step.max_retries && classify_retryable(step.tool, r.error)) {
             step.retries++;
             emit(task, "step_retry", step.id,
@@ -672,6 +688,7 @@ void Agent::run_step(Task& task, Step& step, json& ctx) {
         }
         // 重试耗尽或不可恢复
         step.status = "failed";
+        emit_tool_events(task, step, r.data);
         emit(task, "step_fail", step.id, step.title + " 失败：" + r.error,
              {{"retries", step.retries}, {"error", r.error}});
         return;
@@ -697,6 +714,10 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
         step.args["assigns"] = task.spec["assigns"];
     } else if (step.tool == "compile_invoker") {
         step.args["platform"] = task.platform;
+        step.args["mcu"] = task.mcu;
+        step.args["task_id"] = task.id;
+        step.args["codefiles"] = ctx.value("codefiles", json::array());
+    } else if (step.tool == "build_error_analyze") {
         step.args["task_id"] = task.id;
         step.args["codefiles"] = ctx.value("codefiles", json::array());
     } else if (step.tool == "project_assemble") {
@@ -705,6 +726,7 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
         json codefiles = ctx.value("codefiles", json::array());
         for (auto& f : ctx.value("docfiles", json::array())) codefiles.push_back(f);
         for (auto& f : ctx.value("bomfiles", json::array())) codefiles.push_back(f);
+        for (auto& f : ctx.value("scaffoldfiles", json::array())) codefiles.push_back(f);
         step.args["codefiles"] = codefiles;
     } else if (step.tool == "file_writer") {
         step.args["task_id"] = task.id;
@@ -752,6 +774,9 @@ void Agent::update_ctx(Step& step, json& ctx, const ToolResult& r) {
             ctx["codefiles"] = arr;
         }
         ctx["compile_result"] = r.data;
+        // 启动文件/链接脚本/HAL 配置等脚手架，随工程一起交付
+        if (r.data.is_object() && r.data.contains("scaffold") && r.data["scaffold"].is_array())
+            ctx["scaffoldfiles"] = r.data["scaffold"];
     }
     if (step.tool == "project_assemble") {
         json arr = json::array();
@@ -762,11 +787,19 @@ void Agent::update_ctx(Step& step, json& ctx, const ToolResult& r) {
 }
 
 bool Agent::classify_retryable(const std::string& tool, const std::string& err) const {
-    (void)tool;
+    // 构建工具内部已经完成「编译→诊断→AI 修复→重新编译」的有限重试，
+    // 调度器再重试只会重复消耗时间与 Token，且结果必然相同。
+    if (tool == "compile_invoker") return false;
+    (void)err;
     return is_retryable_error(err);
 }
 
 bool Agent::replan(Task& task) {
+    // 构建失败是确定性的：compile_invoker 内部已完成「编译→诊断→AI 修复→重新编译」
+    // 的有限重试，重新规划只会用同一份代码重复失败，因此不再触发。
+    for (const auto& s : task.steps)
+        if (s.status == "failed" && s.tool == "compile_invoker") return false;
+
     // 1) 规则兜底：先跳过被失败步骤阻塞的待执行步骤，让不依赖失败的步骤继续
     bool skipped = skip_blocked_steps(task);
     if (has_runnable_step(task)) return true;
@@ -825,9 +858,10 @@ bool Agent::merge_replan(Task& task, const json& dag) {
         new_steps.push_back(st);
     }
     if (new_steps.empty()) return false;
-    // 旧的 pending/failed 步骤标记为「已被重新规划替代」
+    // 旧步骤中只有「待执行」的会被替代；已失败步骤保留 failed 状态，
+    // 避免把真实失败伪装成「已跳过」
     for (auto& s : task.steps)
-        if (s.status == "pending" || s.status == "failed") {
+        if (s.status == "pending") {
             s.status = "skipped";
             s.output = "已被重新规划替代";
         }
@@ -913,6 +947,26 @@ void Agent::summarize(Task& task) {
     task.status = "done";
     task.summary = "已完成，共 " + std::to_string(task.steps.size()) +
                    " 个步骤，成品见 output/" + task.id + "/project.zip";
+
+    // 把真实构建验证结论写进任务摘要（等级如实标注，绝不夸大）
+    for (const auto& s : task.steps) {
+        if (s.tool != "compile_invoker") continue;
+        if (s.data.is_object() && s.data.contains("verification") &&
+            s.data["verification"].is_object()) {
+            const auto& v = s.data["verification"];
+            std::string label = v.value("label", "");
+            std::string level = v.value("level", "");
+            if (!label.empty()) {
+                task.summary += "；编译验证：" + label;
+                if (level == "artifacts") task.summary += "（ELF/HEX/BIN/MAP）";
+            }
+        }
+        if (s.data.is_object() && s.data.contains("flash") && s.data["flash"].is_object())
+            task.summary += "；Flash " + std::to_string(s.data["flash"].value("used", 0LL)) +
+                            "B / RAM " + std::to_string(s.data.contains("ram")
+                                ? s.data["ram"].value("used", 0LL) : 0LL) + "B";
+        break;
+    }
 
     // 更新会话记忆（保留最近 10 条）
     {

@@ -26,7 +26,7 @@ def check(cond, name, extra=''):
         failed.append(name)
         print('  [FAIL]', name, extra)
 
-def submit_and_wait(inp, timeout=30):
+def submit_and_wait(inp, timeout=180):
     _, r = req('POST', '/api/task', {'input': inp})
     tid = r.get('task_id')
     if not tid: return None
@@ -45,9 +45,9 @@ def main():
     s, r = req('GET', '/api/health')
     check(s == 200 and r.get('ok'), '健康检查', str(r))
 
-    # 2. 工具列表（应 11 个工具）
+    # 2. 工具列表（应 12 个工具）
     s, r = req('GET', '/api/tools')
-    check(s == 200 and len(r) >= 11, '工具列表含 11 个工具', str(len(r)) if isinstance(r, list) else '')
+    check(s == 200 and len(r) >= 12, '工具列表含 12 个工具', str(len(r)) if isinstance(r, list) else '')
 
     # 3. 正常链路：LED 闪烁
     st = submit_and_wait('STM32F103C8T6 做一个 LED 闪烁，间隔 500ms')
@@ -59,10 +59,13 @@ def main():
     check(st and st.get('status') == 'done' and 'key' in feats and 'led' in feats,
           '验收用例：按键控制 LED', str(feats))
 
-    # 5. 编译验证闭环
+    # 5. 编译验证闭环（真实构建）
     compile_step = next((s for s in (st or {}).get('steps', []) if s['tool'] == 'compile_invoker'), None)
-    check(compile_step and compile_step.get('data', {}).get('success'),
-          '编译验证闭环通过', str(compile_step.get('data') if compile_step else ''))
+    cdata = (compile_step or {}).get('data') or {}
+    check(compile_step and cdata.get('success'),
+          '编译验证闭环通过', str(cdata.get('level') if cdata else ''))
+    check(cdata.get('level') == 'artifacts' and cdata.get('real_build') is True,
+          '真实交叉编译达到产物等级', str(cdata.get('level')))
 
     # 6. 空输入（应 400）
     s, _ = req('POST', '/api/task', {'input': '   '})

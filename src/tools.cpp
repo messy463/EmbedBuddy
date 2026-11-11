@@ -1,4 +1,5 @@
 #include "common.h"
+#include "build.h"
 #include "llm.h"
 #include <cmath>
 #include <sstream>
@@ -41,21 +42,12 @@ static std::string html_escape(std::string s) {
     return s;
 }
 
-static bool ends_with(const std::string& s, const std::string& suffix) {
-    return s.size() >= suffix.size() &&
-           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
 static std::string to_lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
+                   [](unsigned char c) { return (char)std::tolower(c); });
     return s;
 }
 
-static long long now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::system_clock::now().time_since_epoch()).count();
-}
 
 // ============================================================
 // 极简 ZIP（store 模式，无压缩）+ CRC32
@@ -444,6 +436,18 @@ public:
         json spec = args.value("spec", json::object());
         if (platform == "arduino" || platform == "esp32") gen_arduino(r, spec);
         else gen_stm32(r, spec);
+        // 测试注入点：仅在显式设置 MINIBUDDY_INJECT_FAULT=1 时生效，
+        // 用于验证「编译失败 → 诊断定位 → AI 修复 → 重新编译」闭环。
+        if (const char* inj = std::getenv("MINIBUDDY_INJECT_FAULT")) {
+            if (inj[0] == '1' && !r.files.empty()) {
+                std::string& body = r.files.front().second;
+                size_t nl = body.find('\n');
+                if (nl != std::string::npos) {
+                    body.insert(nl + 1, "int __mwb_injected_fault = ;  /* injected for test */\n");
+                    r.output += "（测试模式：已注入一处编译错误）";
+                }
+            }
+        }
         return r;
     }
 
@@ -1165,280 +1169,194 @@ document.getElementById('reset').onclick=()=>{ clearInterval(timer); idx=0; docu
 };
 
 // ============================================================
-// 工具 9：compile_invoker —— 编译验证闭环（语法检查 + LLM 自动修复）
+// 工具 9：compile_invoker —— 真实交叉编译 + AI 自动修复闭环
 // ============================================================
 class CompileInvokerTool : public Tool {
 public:
     std::string name() const override { return "compile_invoker"; }
-    std::string description() const override { return "编译/语法验证生成的代码，报错自动回传大模型修复"; }
+    std::string description() const override {
+        return "真实交叉编译工程（STM32F103：启动文件+链接脚本+HAL 驱动），产出 ELF/HEX/BIN/MAP，"
+               "失败时提取诊断并由大模型生成补丁自动修复后重新编译";
+    }
+
     ToolResult run(const json& args) override {
         ToolResult r;
-        std::string platform = args.value("platform", "stm32");
-        std::string task_id = args.value("task_id", "demo");
-        json codefiles = args.value("codefiles", json::array());
-        if (codefiles.empty()) { r.ok = false; r.error = "无代码文件可验证"; return r; }
-        bool is_arduino = (platform == "arduino" || platform == "esp32");
-
-        // 1. 建 build 目录，写 stub 头文件 + 代码
-        std::string builddir = "output/" + task_id + "/build";
-        std::error_code ec;
-        fs::remove_all(builddir, ec);
-        fs::create_directories(builddir, ec);
-        if (is_arduino) {
-            write_file(builddir + "/Arduino.h", arduino_stub());
-            write_file(builddir + "/DHT.h", dht_stub());
-        } else {
-            write_file(builddir + "/stm32f1xx_hal.h", stm32_stub());
-        }
-        std::map<std::string, std::string> files;
-        for (auto& f : codefiles) {
-            std::string name = f["name"].get<std::string>();
-            std::string content = f["content"].get<std::string>();
-            files[name] = content;
-            write_file(builddir + "/" + name, content);
+        const std::string platform = args.value("platform", "stm32");
+        const std::string mcu = args.value("mcu", "STM32F103C8T6");
+        const std::string task_id = args.value("task_id", "demo");
+        json codefiles = args.contains("codefiles") && args["codefiles"].is_array()
+                             ? args["codefiles"] : json::array();
+        if (codefiles.empty()) {
+            r.ok = false;
+            r.error = "无代码文件可编译";
+            return r;
         }
 
-        // 2. 检测工具链
-        std::string cc = detect_compiler(is_arduino);
-        std::string mode = cc.empty() ? "unavailable"
-                          : (cc == "arduino-cli" || cc == "pio") ? "toolchain" : "syntax";
-
-        // 3. 编译 → 失败 → LLM 修复 → 重试
-        json log_entries = json::array();
-        int attempts = 0;
-        bool success = false;
-        bool fixed_any = false;
-        std::string last_log;
-        const int max_retry = 3;
-
-        while (attempts <= max_retry) {
-            attempts++;
-            auto [rc, out] = compile(builddir, is_arduino, cc, files);
-            last_log = out;
-            log_entries.push_back({{"attempt", attempts}, {"rc", rc}, {"output", out}});
-            if (rc == 0) { success = true; break; }
-            if (mode == "unavailable") break;
-            if (!LlmClient::enabled()) break;   // 无 LLM，无法修复
-            if (attempts > max_retry) break;
-            bool fixed = repair_files(files, out, builddir);
-            if (fixed) fixed_any = true;
-            else break;   // 无法修复则停止
+        SourceFiles sources;
+        for (const auto& f : codefiles) {
+            if (!f.is_object() || !f.contains("name") || !f["name"].is_string()) continue;
+            if (!f.contains("content") || !f["content"].is_string()) continue;
+            sources[f["name"].get<std::string>()] = f["content"].get<std::string>();
+        }
+        if (sources.empty()) {
+            r.ok = false;
+            r.error = "代码文件内容为空，无法编译";
+            return r;
         }
 
-        // 4. 输出报告 + 返回最终代码（供 project_assemble 使用）
-        std::ostringstream os;
-        os << "编译验证";
-        if (mode == "toolchain") os << "（真实编译）";
-        else if (mode == "syntax") os << "（语法检查，本机交叉编译器未安装，使用 gcc/g++ + 嵌入式 stub 头文件）";
-        else os << "（不可用：本机未检测到任何编译器）";
-        os << "\n编译器: " << (cc.empty() ? "无" : cc) << "\n";
-        os << "结果: " << (success ? "通过 ✓" : (mode == "unavailable" ? "跳过（无编译器）" : "未通过 ✗")) << "\n";
-        os << "尝试次数: " << attempts << (fixed_any ? "（含 LLM 自动修复）" : "") << "\n";
-        if (!success && !last_log.empty()) os << "\n最后输出:\n" << utf8_prefix(last_log, 2000);
+        BuildOptions opt;
+        opt.task_id = task_id;
+        opt.platform = platform;
+        opt.mcu = mcu;
+        opt.max_fix_rounds = 3;
+        if (const char* e = std::getenv("MINIBUDDY_ARM_TOOLCHAIN"))
+            if (*e) opt.toolchain_dir = e;
+        if (const char* e = std::getenv("MINIBUDDY_CUBE_FW_F1"))
+            if (*e) opt.cubefw_dir = e;
+        if (const char* e = std::getenv("MINIBUDDY_BUILD_ALLOW_DEGRADED"))
+            if (e[0] == '1') opt.require_real_build = false;
 
-        r.data = {{"mode", mode}, {"success", success}, {"attempts", attempts},
-                  {"compiler", cc}, {"log", log_entries}, {"fixed", fixed_any}};
-        for (auto& [name, content] : files) r.files.emplace_back(name, content);
-        r.output = os.str();
+        BuildEngine engine;
+        BuildResult br = engine.run(sources, opt);
+
+        r.ok = br.ok;
+        if (!br.ok) r.error = br.error.empty() ? "构建失败" : br.error;
+        r.output = render_output(br);
+        for (const auto& kv : br.files) r.files.emplace_back(kv.first, kv.second);
+        r.data = br.to_json();
+
+        // 工程脚手架（启动文件 / 链接脚本 / HAL 配置 / 构建说明），随成品一起交付
+        json scaffold = json::array();
+        for (const auto& kv : br.scaffold)
+            scaffold.push_back({{"name", kv.first}, {"content", kv.second}});
+        r.data["scaffold"] = scaffold;
+
+        // 构建事件（由 Agent 内核写入事件流，供前端实时回放）
+        json events = json::array();
+        events.push_back({{"type", "build_start"},
+                          {"message", "开始构建：" + mcu + "（策略 " + br.strategy + "）"}});
+        for (const auto& a : br.attempt_log) {
+            std::string msg = "第 " + std::to_string(a.index) + " 次构建" + (a.ok ? "通过" : "失败");
+            if (a.errors > 0) msg += "，错误 " + std::to_string(a.errors) + " 个";
+            if (!a.note.empty()) msg += "：" + utf8_prefix(a.note, 160);
+            events.push_back({{"type", a.ok ? "build_ok" : "build_error"}, {"message", msg}});
+        }
+        if (br.fix_rounds > 0)
+            events.push_back({{"type", "build_fix"},
+                              {"message", "AI 自动修复 " + std::to_string(br.fix_rounds) + " 轮"}});
+        events.push_back({{"type", br.ok ? "build_done" : "build_fail"},
+                          {"message", br.ok ? (std::string("构建通过：") + verify_level_label(br.level))
+                                            : ("构建失败：" + utf8_prefix(br.error, 200))}});
+        r.data["events"] = events;
         return r;
     }
 
 private:
-    static void write_file(const std::string& path, const std::string& content) {
-        std::error_code ec;
-        fs::create_directories(fs::path(path).parent_path(), ec);
-        std::ofstream f(path, std::ios::binary);
-        if (f) f << content;
-    }
-    static bool probe(const std::string& cmd) {
-        std::string log = "_probe.log";
-        std::string full = cmd + " --version > \"" + log + "\" 2>&1";
-        int rc = std::system(full.c_str());
-        std::remove(log.c_str());
-        return rc == 0;
-    }
-    static std::string detect_compiler(bool is_arduino) {
-        if (is_arduino) {
-            if (probe("arduino-cli")) return "arduino-cli";
-            if (probe("pio")) return "pio";
+    static std::string render_output(const BuildResult& br) {
+        std::ostringstream os;
+        os << "构建验证：" << verify_level_label(br.level) << "\n";
+        os << "策略: " << br.strategy << "    编译器: " << br.compiler << "\n";
+        os << "目标: " << br.target << "\n";
+        os << "结果: " << (br.ok ? "通过" : "未通过") << "\n";
+        os << "尝试: " << br.attempts << " 次";
+        if (br.fix_rounds > 0) os << "（AI 修复 " << br.fix_rounds << " 轮）";
+        os << "    错误: " << br.errors << "    警告: " << br.warnings << "\n";
+        if (!br.artifacts.empty()) {
+            os << "产物:";
+            for (const auto& a : br.artifacts)
+                os << " " << a.value("name", "") << "(" << a.value("size", 0LL) << "B)";
+            os << "\n";
         }
-        if (probe("g++")) return "g++";
-        if (probe("gcc")) return "gcc";
-        if (probe("clang")) return "clang";
-        if (probe("clang++")) return "clang++";
-        return "";
-    }
-    static std::pair<int, std::string> compile(const std::string& builddir, bool is_arduino,
-                                               const std::string& cc,
-                                               const std::map<std::string, std::string>& files) {
-        std::string cmd;
-        if (is_arduino) {
-            if (cc == "arduino-cli")
-                cmd = "cd \"" + builddir + "\" && arduino-cli compile --fqbn arduino:avr:uno .";
-            else if (cc == "pio")
-                cmd = "cd \"" + builddir + "\" && pio run";
-            else
-                cmd = "cd \"" + builddir + "\" && " + cc + " -fsyntax-only -include Arduino.h -I. -x c++ src/main.ino";
-        } else {
-            std::string srcs;
-            for (auto& [name, _] : files)
-                if (ends_with(name, ".c")) srcs += " \"" + name + "\"";
-            cmd = "cd \"" + builddir + "\" && " + cc + " -fsyntax-only -I. -x c" + srcs;
+        if (br.flash.contains("used")) {
+            os << "Flash: " << br.flash.value("used", 0LL) << "/" << br.flash.value("limit", 0LL)
+               << " B    RAM: " << br.ram.value("used", 0LL) << "/" << br.ram.value("limit", 0LL) << " B\n";
         }
-        // 重定向到 build 目录内的相对文件名（cd 后写入），再从 exe 目录按 builddir 相对路径读取
-        std::string full = cmd + " > _compile.log 2>&1";
-        int rc = std::system(full.c_str());
-        std::ifstream f(builddir + "/_compile.log", std::ios::binary);
-        std::ostringstream ss;
-        if (f) ss << f.rdbuf();
-        return {rc, ss.str()};
-    }
-    static std::set<std::string> error_files(const std::string& log) {
-        std::set<std::string> s;
-        std::regex re(R"(([A-Za-z0-9_./\\-]+\.(?:c|h|ino|cpp|hpp)):\d+)");
-        for (std::sregex_iterator it(log.begin(), log.end(), re), end; it != end; ++it)
-            s.insert((*it)[1].str());
-        return s;
-    }
-    static bool repair_files(std::map<std::string, std::string>& files, const std::string& log,
-                             const std::string& builddir) {
-        std::set<std::string> errs = error_files(log);
-        if (errs.empty()) {
-            if (files.count("src/main.c")) errs.insert("src/main.c");
-            else if (files.count("src/main.ino")) errs.insert("src/main.ino");
-        }
-        bool any = false;
-        for (auto& name : errs) {
-            auto it = files.find(name);
-            if (it == files.end()) continue;
-            auto fixed = LlmClient::fix_code(it->second, log);
-            if (fixed && !fixed->empty() && *fixed != it->second) {
-                it->second = *fixed;
-                write_file(builddir + "/" + it->first, *fixed);
-                any = true;
+        os << "未执行验证: 烧录 / 真机运行（本工具不操作硬件，不声称已烧录）\n";
+        if (br.rolled_back) os << "AI 修复未通过验证，已回滚到编译前代码快照\n";
+        if (!br.ok) {
+            os << "失败原因: " << utf8_prefix(br.error, 300) << "\n";
+            int n = 0;
+            for (const auto& d : br.diagnostics) {
+                if (n++ >= 5) break;
+                os << "  [" << d.severity << "] ";
+                if (!d.file.empty()) os << d.file << ":" << d.line << " ";
+                os << utf8_prefix(d.message, 200) << "\n";
             }
         }
-        return any;
+        return os.str();
     }
+};
 
-    static std::string stm32_stub() { return R"(#ifndef __STM32F1XX_HAL_STUB_H__
-#define __STM32F1XX_HAL_STUB_H__
-#include <stdint.h>
-typedef int32_t HAL_StatusTypeDef;
-#define HAL_OK ((HAL_StatusTypeDef)0)
-typedef enum { GPIO_PIN_RESET = 0, GPIO_PIN_SET } GPIO_PinState;
-#define GPIO_PIN_0  ((uint16_t)0x0001)
-#define GPIO_PIN_1  ((uint16_t)0x0002)
-#define GPIO_PIN_2  ((uint16_t)0x0004)
-#define GPIO_PIN_3  ((uint16_t)0x0008)
-#define GPIO_PIN_4  ((uint16_t)0x0010)
-#define GPIO_PIN_5  ((uint16_t)0x0020)
-#define GPIO_PIN_6  ((uint16_t)0x0040)
-#define GPIO_PIN_7  ((uint16_t)0x0080)
-#define GPIO_PIN_8  ((uint16_t)0x0100)
-#define GPIO_PIN_9  ((uint16_t)0x0200)
-#define GPIO_PIN_10 ((uint16_t)0x0400)
-#define GPIO_PIN_11 ((uint16_t)0x0800)
-#define GPIO_PIN_12 ((uint16_t)0x1000)
-#define GPIO_PIN_13 ((uint16_t)0x2000)
-#define GPIO_PIN_14 ((uint16_t)0x4000)
-#define GPIO_PIN_15 ((uint16_t)0x8000)
-#define GPIO_PIN_All ((uint16_t)0xFFFF)
-#define GPIO_MODE_OUTPUT_PP  0x01U
-#define GPIO_MODE_OUTPUT_OD  0x11U
-#define GPIO_MODE_INPUT      0x00U
-#define GPIO_NOPULL          0x00U
-#define GPIO_PULLUP          0x01U
-#define GPIO_PULLDOWN        0x02U
-#define GPIO_SPEED_FREQ_LOW  0x02U
-#define GPIO_SPEED_FREQ_HIGH 0x03U
-typedef struct { uint32_t Pin; uint32_t Mode; uint32_t Pull; uint32_t Speed; } GPIO_InitTypeDef;
-#define GPIOA ((void*)0x40010800)
-#define GPIOB ((void*)0x40010C00)
-#define GPIOC ((void*)0x40011000)
-#define GPIOD ((void*)0x40011400)
-#define GPIOE ((void*)0x40011800)
-#define __HAL_RCC_GPIOA_CLK_ENABLE() ((void)0)
-#define __HAL_RCC_GPIOB_CLK_ENABLE() ((void)0)
-#define __HAL_RCC_GPIOC_CLK_ENABLE() ((void)0)
-#define __HAL_RCC_GPIOD_CLK_ENABLE() ((void)0)
-#define __HAL_RCC_GPIOE_CLK_ENABLE() ((void)0)
-HAL_StatusTypeDef HAL_Init(void);
-void HAL_Delay(uint32_t Delay);
-void HAL_GPIO_Init(void* GPIOx, GPIO_InitTypeDef* GPIO_Init);
-void HAL_GPIO_WritePin(void* GPIOx, uint16_t GPIO_Pin, GPIO_PinState PinState);
-GPIO_PinState HAL_GPIO_ReadPin(void* GPIOx, uint16_t GPIO_Pin);
-void HAL_GPIO_TogglePin(void* GPIOx, uint16_t GPIO_Pin);
-typedef struct {
-    uint32_t OscillatorType; uint32_t HSEState; uint32_t HSEPredivValue; uint32_t HSIState;
-    struct { uint32_t PLLState; uint32_t PLLSource; uint32_t PLLMUL; } PLL;
-} RCC_OscInitTypeDef;
-typedef struct {
-    uint32_t ClockType; uint32_t SYSCLKSource; uint32_t AHBCLKDivider;
-    uint32_t APB1CLKDivider; uint32_t APB2CLKDivider;
-} RCC_ClkInitTypeDef;
-HAL_StatusTypeDef HAL_RCC_OscConfig(RCC_OscInitTypeDef* osc);
-HAL_StatusTypeDef HAL_RCC_ClockConfig(RCC_ClkInitTypeDef* clk, uint32_t FLatency);
-#define RCC_OSCILLATORTYPE_HSE 0x01U
-#define RCC_HSE_ON 0x01U
-#define RCC_HSE_PREDIV_DIV1 0x00U
-#define RCC_HSI_ON 0x01U
-#define RCC_PLL_ON 0x01U
-#define RCC_PLLSOURCE_HSE 0x01U
-#define RCC_PLL_MUL9 0x07U
-#define RCC_CLOCKTYPE_HCLK 0x01U
-#define RCC_CLOCKTYPE_SYSCLK 0x02U
-#define RCC_CLOCKTYPE_PCLK1 0x04U
-#define RCC_CLOCKTYPE_PCLK2 0x08U
-#define RCC_SYSCLKSOURCE_PLLCLK 0x02U
-#define RCC_SYSCLK_DIV1 0x00U
-#define RCC_HCLK_DIV1 0x00U
-#define RCC_HCLK_DIV2 0x04U
-#define FLASH_LATENCY_2 0x02U
-typedef struct { volatile uint32_t DEMCR; } CoreDebug_TypeDef;
-typedef struct { volatile uint32_t CTRL; volatile uint32_t CYCCNT; } DWT_TypeDef;
-#define CoreDebug ((CoreDebug_TypeDef*)0xE000EDF0UL)
-#define CoreDebug_DEMCR_TRCENA_Msk (1UL << 24)
-#define DWT ((DWT_TypeDef*)0xE0001000UL)
-#define DWT_CTRL_CYCCNTENA_Msk (1UL << 0)
-extern uint32_t SystemCoreClock;
-#define __disable_irq() ((void)0)
-#endif
-)"; }
-    static std::string arduino_stub() { return R"(#ifndef ARDUINO_H
-#define ARDUINO_H
-#include <math.h>
-#define HIGH 0x1
-#define LOW 0x0
-#define INPUT 0x0
-#define OUTPUT 0x1
-void pinMode(int pin, int mode);
-void digitalWrite(int pin, int value);
-void delay(unsigned long ms);
-class HardwareSerial {
+// ============================================================
+// 工具 10：build_error_analyze —— 构建错误分析（只读）
+// ============================================================
+class BuildErrorAnalyzeTool : public Tool {
 public:
-    void begin(unsigned long baud);
-    void print(const char* s);
-    void print(float v);
-    void println(const char* s);
-    void println(float v);
-};
-extern HardwareSerial Serial;
-#endif
-)"; }
-    static std::string dht_stub() { return R"(#ifndef DHT_H
-#define DHT_H
-#define DHT11 11
-#define DHT22 22
-class DHT {
-public:
-    DHT(int pin, int type);
-    void begin();
-    float readTemperature(bool S = false, bool force = false);
-    float readHumidity(bool force = false);
-};
-#endif
-)"; }
+    std::string name() const override { return "build_error_analyze"; }
+    std::string description() const override {
+        return "解析构建日志，提取编译错误的文件/行号/类型与代码上下文，并给出大模型根因分析（只读）";
+    }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string task_id = args.value("task_id", "");
+        std::string log = args.value("log", "");
+        bool use_llm = args.value("use_llm", true);
+        if (log.empty() && !task_id.empty()) {
+            std::ifstream f("output/" + task_id + "/build/build_log.txt", std::ios::binary);
+            if (f) {
+                std::ostringstream ss;
+                ss << f.rdbuf();
+                log = ss.str();
+            }
+        }
+        if (log.empty()) {
+            // 只读分析工具：没有构建日志不算失败（例如被规划在编译之前）
+            r.ok = true;
+            r.output = "暂无构建日志可供分析（尚未执行真实编译）";
+            r.data = {{"diagnostics", json::array()}, {"errors", 0}, {"warnings", 0}, {"total", 0}};
+            return r;
+        }
+        std::string src_dir = task_id.empty() ? "" : ("output/" + task_id + "/build");
+        auto diags = parse_diagnostics(log, src_dir);
+        int errors = 0, warnings = 0;
+        json arr = json::array();
+        for (const auto& d : diags) {
+            if (d.severity == "warning") warnings++;
+            else if (d.severity != "note") errors++;
+            arr.push_back(d.to_json());
+        }
+
+        json analysis;
+        if (use_llm && LlmClient::enabled()) {
+            json files = json::object();
+            if (args.contains("codefiles") && args["codefiles"].is_array()) {
+                for (const auto& f : args["codefiles"]) {
+                    if (f.is_object() && f.contains("name") && f["name"].is_string() &&
+                        f.contains("content") && f["content"].is_string())
+                        files[f["name"].get<std::string>()] = f["content"].get<std::string>();
+                }
+            }
+            auto resp = LlmClient::repair_build(files, arr, "仅分析根因，可返回空补丁");
+            if (resp && resp->contains("analysis") && (*resp)["analysis"].is_string())
+                analysis = (*resp)["analysis"];
+        }
+
+        r.data = {{"diagnostics", arr}, {"errors", errors}, {"warnings", warnings},
+                  {"total", (int)diags.size()}, {"analysis", analysis}};
+        std::ostringstream os;
+        os << "构建诊断：错误 " << errors << " 个，警告 " << warnings << " 个\n";
+        int shown = 0;
+        for (const auto& d : diags) {
+            if (shown++ >= 10) { os << "  ...（其余 " << (int)diags.size() - 10 << " 条见日志）\n"; break; }
+            os << "  [" << d.severity << "] ";
+            if (!d.file.empty()) os << d.file << ":" << d.line << " ";
+            os << utf8_prefix(d.message, 200) << "\n";
+        }
+        if (analysis.is_string())
+            os << "\nAI 根因分析：" << analysis.get<std::string>() << "\n";
+        r.output = os.str();
+        return r;
+    }
 };
 
 // ============================================================
@@ -1770,6 +1688,7 @@ ToolRegistry::ToolRegistry() {
     add(std::make_shared<FileWriterTool>());
     add(std::make_shared<ReportExporterTool>());
     add(std::make_shared<CompileInvokerTool>());
+    add(std::make_shared<BuildErrorAnalyzeTool>());
     add(std::make_shared<DebugDiagnoseTool>());
     add(std::make_shared<BomGeneratorTool>());
 }

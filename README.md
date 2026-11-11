@@ -9,6 +9,7 @@
 ### 环境要求
 - Windows + MinGW-w64 `g++`（已用 g++ 15.2 验证）
 - 无需第三方库：`cpp-httplib`、`nlohmann/json` 均为单头文件，已放 `include/`
+- **真实编译（可选）**：Arm GNU Toolchain（`arm-none-eabi-gcc`）+ STM32CubeF1 固件包。装在 `C:\ST\STM32CubeCLT_*\GNU-tools-for-STM32\bin` 与 `%USERPROFILE%\STM32Cube\Repository\STM32Cube_FW_F1_*` 会被自动发现；缺失时 STM32 任务会明确失败并提示原因，不会伪造编译成功
 
 ### 编译与运行
 ```bash
@@ -48,7 +49,7 @@ C++ 调度内核（自研核心）
 3. **拓扑调度**：按层执行，维护步骤间数据上下文
 4. **事件溯源**：每步产生事件（step_start / tool_call / step_done / step_fail），落盘供回放
 
-## 三、工具插件（11 个，覆盖读/算/产）
+## 三、工具插件（12 个，覆盖读/算/产）
 
 | 工具 | 类别 | 说明 |
 |------|------|------|
@@ -58,7 +59,8 @@ C++ 调度内核（自研核心）
 | `firmware_codegen` | 产 | 生成 C 代码（HAL/Arduino、DHT11 驱动） |
 | `hardware_doc_generator` | 产 | 生成 wiring.md 接线文档与器件清单 |
 | `bom_generator` | 产 | 生成带参考价的 BOM 物料清单 |
-| `compile_invoker` | 算 | 编译/语法验证，报错自动回传大模型修复 |
+| `compile_invoker` | 算 | **真实交叉编译**：启动文件+链接脚本+HAL 驱动，产出 ELF/HEX/BIN/MAP，失败自动 AI 修复重编译 |
+| `build_error_analyze` | 算 | 解析构建日志：错误文件/行号/类型/代码上下文 + 大模型根因分析 |
 | `project_assemble` | 产 | 组装 PlatformIO/HAL 工程目录 |
 | `file_writer` | 产 | 沙箱写入工程文件 + 打包 ZIP |
 | `report_exporter` | 产 | 生成执行回放 HTML 报告 |
@@ -118,9 +120,10 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 ├── include/          # httplib.h, json.hpp
 ├── src/
 │   ├── common.h      # 类型、工具接口、DAG 步骤、事件结构
-│   ├── tools.cpp     # 板卡库 + 8 个工具 + ZIP 打包
-│   ├── agent.h/.cpp  # 内核（需求解析/DAG规划/拓扑调度/事件溯源/LLM）
-│   └── main.cpp      # HTTP 服务
+│   ├── build.h/.cpp  # 构建引擎（工具链探测/真实编译/诊断/产物/AI 修复/回滚）
+│   ├── tools.cpp     # 板卡库 + 12 个工具 + ZIP 打包
+│   ├── agent.h/.cpp  # 内核（需求解析/DAG规划/反馈闭环调度/事件溯源/LLM）
+│   └── main.cpp      # HTTP 服务（含构建进度/报告/产物接口）
 ├── frontend/index.html
 ├── data/sample.ioc   # 示例配置文件（供 file_reader 演示）
 ├── config.json       # 端口与 LLM 配置
@@ -132,13 +135,13 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 
 | 要求 | 落实 |
 |------|------|
-| 不少于 4 个工具，覆盖读/算/产 | 11 个工具 |
-| 执行过程可见 | 前端 DAG + 步骤 + 事件流实时展示 |
-| 一句话 → 成品 | 两个 Demo 现场演示 |
+| 不少于 4 个工具，覆盖读/算/产 | 12 个工具 |
+| 执行过程可见 | 前端 DAG + 步骤 + 事件流实时展示，构建进度/错误数/修复轮次独立视图 |
+| 一句话 → 成品 | 两个 Demo 现场演示，产物含 ELF/HEX/BIN/MAP |
 | 通过 API key 接入大模型 | config.json + 降级机制 |
-| 前端界面 | 网页：DAG/事件/成品/ZIP 下载 |
+| 前端界面 | 网页：DAG/事件/成品/构建验证/ZIP 下载 |
 | 红线（规划→执行自实现） | 内核主循环完全自写 |
-| 加分项 | 动态规划+反馈闭环、自动错误重试与重新规划、任务取消、编译验证闭环、硬件调试诊断、BOM 物料清单、代码行级讲解、事件溯源回放、多轮上下文记忆、危险操作二次确认、目录沙箱、技能插件化、失败降级 |
+| 加分项 | 真实交叉编译 + AI 自动修复闭环 + 错误定位 + 资源占用分析 + 动态规划+反馈闭环、自动错误重试与重新规划、任务取消、硬件调试诊断、BOM 物料清单、代码行级讲解、事件溯源回放、多轮上下文记忆、危险操作二次确认、目录沙箱、技能插件化、失败降级 |
 
 ## 八、多轮记忆与危险确认
 
@@ -162,8 +165,25 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 
 ## 十、四大闭环增强能力
 
-### 1. 编译验证闭环（compile_invoker）
-生成的代码紧接着做一次**编译/语法验证**：自动探测本机编译器（`arm-none-eabi-gcc` / `arduino-cli` / `pio` / `g++` / `gcc`）。检测到交叉编译器时走真实编译；否则降级为 **g++/gcc 语法检查**（内置 STM32 HAL 与 Arduino 的 stub 头文件）。编译报错会自动回传大模型修复并重试（最多 3 轮），前端成品区展示「✓ 编译验证通过 / ✗ 未通过」徽标，如实标注验证方式，绝不伪造编译成功。
+### 1. 真实编译与 AI 自动修复闭环（compile_invoker + build 引擎）
+
+`src/build.h` / `src/build.cpp` 是独立构建引擎，不再用 stub 语法检查冒充编译：
+
+**① 工具链自动探测**：Arm GNU Toolchain（`arm-none-eabi-gcc/objcopy/size`）、`cmake`、`make/ninja`、`g++/gcc`、`pio`、`arduino-cli`。搜索顺序：环境变量 `MINIBUDDY_ARM_TOOLCHAIN` → `C:\ST\STM32CubeCLT_*\GNU-tools-for-STM32\bin` → PATH。
+
+**② 真实构建**（STM32F103 优先）：自动定位 STM32CubeF1 固件包（`%USERPROFILE%\STM32Cube\Repository\STM32Cube_FW_F1_*`、`MINIBUDDY_CUBE_FW_F1`、或 `data/hal/f1`），使用**启动文件 `startup_stm32f103xb.s` + 链接脚本 `STM32F103XB_FLASH.ld` + `system_stm32f1xx.c` + `stm32f1xx_hal_conf.h` + HAL 驱动源码**，按 `-mcpu=cortex-m3 -mthumb -Os -DSTM32F103xB -DUSE_HAL_DRIVER` 逐文件编译、链接，再用 `objcopy` 产出 **ELF / HEX / BIN**（含 **MAP**），并用 `size -A` 统计 **Flash / RAM 占用**。
+
+构建方式按工程类型自动选择：项目自带 `CMakeLists.txt` 且装有 cmake → **CMake**（自动生成 `arm-none-eabi` 工具链文件）；自带 `Makefile` → **make**；Arduino/ESP32 平台探测 `pio` / `arduino-cli`；否则走 **arm-direct 直编**（本机实测主路径）。
+
+**③ 错误定位**：解析 gcc/ld 诊断（`文件:行:列: error/warning`），提取错误类型、消息与**出错行上下文**，工程内源码错误优先；链接错误单独归类。
+
+**④ AI 修复闭环**：`编译失败 → 结构化诊断 → 大模型返回 JSON 补丁（find/replace，逐字校验唯一性）→ 应用 → 重新编译`，最多 **3 轮**；补丁不可用时回退为整文件重写。全程保留**编译前源码快照**，修复最终失败则**回滚**并输出错误报告。
+
+**⑤ 验证等级（绝不越级标成功）**：`none < syntax（仅语法检查）< compiled（目标平台编译）< linked（链接通过）< artifacts（ELF/HEX/BIN/MAP）`。**烧录**与**真机验证**不由本工具执行，报告与前端始终显示「未执行」。STM32 缺少真实工具链时判定为**失败**，前端明确提示「仅语法检查（未真实编译）」。
+
+**⑥ 安全与稳定性**：`CreateProcessW + 参数数组`（不经过 cmd.exe，杜绝命令注入）；编译目录强制位于 `output/<task>/build`；单命令 60s、总时长 300s、输出 1MB 上限；超时用 Job 对象终止整个子进程树；日志做 UTF-8 清洗后再返回前端。
+
+> 环境变量：`MINIBUDDY_ARM_TOOLCHAIN`（覆盖工具链目录）、`MINIBUDDY_CUBE_FW_F1`（覆盖固件包）、`MINIBUDDY_BUILD_ALLOW_DEGRADED=1`（允许"仅语法检查"也算通过，默认关闭）。
 
 ### 2. 硬件调试诊断助手（debug_diagnose）
 内置常见故障知识库（串口乱码、I2C 无应答、HardFault 死机、定时器不触发、ADC 漂移、GPIO 无输出、烧录失败、DHT11 读取失败等），结合大模型推理，输出**排查步骤树**（最可能原因 → 先易后难排查步骤 → 修复建议）。前端「调试诊断」视图一键体验，接口 `POST /api/debug`。
@@ -176,9 +196,10 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 
 ## 十一、风险说明
 
-- 编译验证在无交叉编译器时降级为**语法检查**（g++/gcc + stub 头文件），结果如实标注，不等同于真实硬件编译。
-- LLM 生成的 C 代码不保证 100% 正确；核心价值在于 **Agent 调度与可观测执行流程**，而非零 bug 代码。
-- 安装 PlatformIO CLI 或 `arm-none-eabi-gcc` 后，`compile_invoker` 会自动升级为真实编译。
+- 真实编译依赖本机工具链与固件包；缺失时 STM32 任务会**明确失败并给出原因**，不会降级成"假成功"。允许降级时（`MINIBUDDY_BUILD_ALLOW_DEGRADED=1`）前端仍标注「仅语法检查」。
+- 工具**不烧录、不连接硬件**：烧录与真机验证一律标记为「未执行」，构建通过仅代表编译/链接/产物三级验证成立。
+- LLM 生成的 C 代码不保证 100% 正确；AI 修复成功率取决于报错信息可读性，3 轮未修复会回滚并保留失败日志。
+- Arduino/ESP32 平台在未安装 `arduino-cli`/`pio` 时只能做主机语法检查（真实构建为后续扩展点）。
 
 ## 十二、外部资源导航
 
@@ -191,18 +212,41 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
   - 芯片官网：ST / TI / Microchip / 乐鑫 / NXP / 瑞萨
 - **元器件官网自动关联**：任务涉及芯片时，成品区自动附带「🏭 芯片官网 + 📄 数据手册」按钮；BOM 物料清单中每个元件名可点击，MCU/传感器跳转厂商官网，通用元件（LED/电阻/蜂鸣器等）跳转立创商城采购页。
 
-## 十三、测试
+## 十三、构建验证接口与前端
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/toolchain` | 工具链与固件包探测结果（可用性、版本、路径、缺失项） |
+| GET | `/api/build/:id` | 构建实时进度（`progress`）+ 最终报告（`report`） |
+| GET | `/api/build/:id/log` | 下载完整构建日志 `build_log.txt` |
+| GET | `/api/build/:id/report` | 下载验证报告 `build_report.md` |
+| GET | `/api/artifact/:id/:name` | 下载产物（白名单：`fw.elf` / `fw.hex` / `fw.bin` / `fw.map`） |
+
+产物与报告落盘：`output/<task_id>/build/`（`fw.elf`、`fw.hex`、`fw.bin`、`fw.map`、`build_log.txt`、`build_report.json/md`、`progress.json`）；工程 ZIP 额外包含启动文件、链接脚本、HAL 配置、`system_stm32f1xx.c` 与 `BUILD.md`。
+
+前端「构建验证」视图实时展示：构建阶段、尝试次数、AI 修复轮次、错误/警告数、验证阶梯（语法 → 编译 → 链接 → 产物 → 烧录 → 真机）、Flash/RAM 占用条、产物下载、诊断表（文件:行 + 代码上下文）、构建与修复过程、构建日志尾部。
+
+## 十四、测试
 
 | 测试 | 位置 | 说明 |
 |------|------|------|
 | 单元测试 | `tests/test_core.cpp` | DAG 格式校验 / 循环依赖检测 / 错误分类（14 用例） |
-| 集成测试 | `tests/integration_test.py` | 完整链路 + 异常场景（14 用例） |
+| 集成测试 | `tests/integration_test.py` | 完整链路 + 异常场景（15 用例） |
+| 构建引擎测试 | `tests/test_build.cpp` | 工具链探测 / 真实编译产物 / 错误定位 / 修复重编译 / 缺链接脚本 / 缺工具链 / CMake 策略 / 真实大模型修复（52 用例，`--llm` 触发联网） |
+| 构建验收测试 | `tests/build_acceptance.py` | 端到端真实构建、产物下载、验证等级、Arduino 诚实降级（35 用例） |
+| Agent 闭环测试 | `tests/agent_build_fix_test.py` | 故障注入→AI 修复；工具链缺失→任务必须失败（11 用例，自动拉起独立服务进程） |
 
 运行方式：
 ```bash
 # 单元测试
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_core.cpp -o tests/test_core.exe && ./tests/test_core.exe
 
-# 集成测试（先启动服务 ./minibuddy.exe）
+# 构建引擎测试（加 --llm 会真实调用大模型验证修复闭环）
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp -o tests/test_build.exe -lws2_32 -lwinhttp
+./tests/test_build.exe --llm
+
+# 集成 / 验收测试（先启动服务 ./minibuddy.exe）
 python tests/integration_test.py
+python tests/build_acceptance.py
+python tests/agent_build_fix_test.py     # 自动在 8090/8091 端口拉起独立服务
 ```

@@ -21,6 +21,11 @@
 | GET / POST | `/api/library` | 学习库列表 / 新建条目 |
 | GET / DELETE | `/api/library/:id` | 查看 / 删除学习库条目 |
 | POST | `/api/library/save/:id` | 将已完成任务保存到学习库 |
+| GET | `/api/toolchain` | 工具链与固件包探测（构建能力） |
+| GET | `/api/build/:id` | 构建实时进度 + 最终验证报告 |
+| GET | `/api/build/:id/log` | 下载构建日志 |
+| GET | `/api/build/:id/report` | 下载验证报告（Markdown） |
+| GET | `/api/artifact/:id/:name` | 下载构建产物（elf/hex/bin/map） |
 
 ---
 
@@ -85,6 +90,7 @@
 | `deps` | int[] | 依赖的步骤 ID |
 | `output` | string | 文本输出 |
 | `files` | array | 生成文件 `[{name, content}]` |
+| `data` | object | 工具结构化结果（`compile_invoker` 见「构建验证」章节） |
 
 ```json
 {
@@ -239,3 +245,65 @@ multipart/form-data 上传，字段 `file`（PDF 文件）。
 ```
 
 未配置大模型时返回 `422 {"error": "讲解失败：请先配置并启用大模型"}`。
+
+---
+
+## 构建验证（真实编译）
+
+### 1. 工具链探测 `GET /api/toolchain`
+
+```json
+{
+  "arm_available": true,
+  "arm_gcc": "C:/ST/STM32CubeCLT_1.18.0/GNU-tools-for-STM32/bin/arm-none-eabi-gcc.exe",
+  "arm_version": "arm-none-eabi-gcc.exe (GNU Tools for STM32 13.3.rel1...) 13.3.1 ...",
+  "host_cc": ".../g++.exe", "cmake": ".../cmake.exe", "make": ".../mingw32-make.exe",
+  "firmware": { "root": ".../STM32Cube_FW_F1_V1.8.7", "valid": true, "missing": [],
+                "startup": ".../startup_stm32f103xb.s", "linker": ".../STM32F103XB_FLASH.ld" }
+}
+```
+
+### 2. 构建进度与报告 `GET /api/build/:id`
+
+```json
+{
+  "task_id": "task_16",
+  "progress": { "status": "running|done|failed", "phase": "编译|链接|AI 修复|完成",
+                "attempt": 1, "fix_round": 0, "errors": 0, "warnings": 0,
+                "message": "...", "strategy": "arm-direct", "updated_ms": 1730000000000 },
+  "report": {
+    "success": true, "real_build": true, "degraded": false,
+    "level": "artifacts", "level_label": "真实构建 + 链接 + 产物生成",
+    "strategy": "arm-direct", "compiler": "arm-none-eabi-gcc 13.3.1",
+    "target": "STM32F103C8T6 / Cortex-M3",
+    "attempts": 1, "fix_rounds": 0, "errors": 0, "warnings": 0,
+    "verification": { "level": "artifacts",
+      "ladder": [ { "key": "syntax", "label": "语法检查", "done": true, "note": "" },
+                  { "key": "compile", "label": "目标平台编译", "done": true, "note": "" },
+                  { "key": "link", "label": "链接", "done": true, "note": "" },
+                  { "key": "artifacts", "label": "产物生成（ELF/HEX/BIN/MAP）", "done": true, "note": "" },
+                  { "key": "flash", "label": "烧录到芯片", "done": false, "note": "本工具不执行烧录" },
+                  { "key": "hardware", "label": "真机运行验证", "done": false, "note": "需要在真实硬件上验证" } ] },
+    "artifacts": [ { "name": "fw.elf", "desc": "ELF 可执行", "size": 775564 } ],
+    "flash": { "used": 2748, "limit": 65536, "pct": 4.19 },
+    "ram":   { "used": 1584, "limit": 20480, "pct": 7.73 },
+    "diagnostics": [ { "file": "src/main.c", "line": 22, "severity": "error",
+                       "message": "...", "context": "> 22 | ..." } ],
+    "attempt_log": [ { "index": 1, "action": "build", "ok": false, "errors": 2,
+                       "note": "补丁：src/main.c" } ],
+    "rolled_back": false, "missing": [], "log_path": "output/task_16/build/build_log.txt"
+  },
+  "has_log": true, "has_report": true
+}
+```
+
+**任务成功判定与真实编译结果一致**：`compile_invoker` 步骤 `ok=true` 当且仅当构建达到要求等级（STM32 默认要求真实链接+产物）。构建失败时该步骤为 `failed`，任务整体为 `failed`，并在 `error` 中给出原因。
+
+### 3. 日志与报告下载
+
+- `GET /api/build/:id/log` → `text/plain`（完整命令行与编译器输出）
+- `GET /api/build/:id/report` → `text/markdown`（含验证清单、产物、资源占用、修复过程、诊断、日志尾部）
+
+### 4. 产物下载 `GET /api/artifact/:id/:name`
+
+`name` 仅允许 `fw.elf` / `fw.hex` / `fw.bin` / `fw.map`（其它返回 404），响应 `application/octet-stream`。

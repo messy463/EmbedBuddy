@@ -334,6 +334,25 @@ std::optional<std::string> LlmClient::fix_code(const std::string& code, const st
     return out;
 }
 
+// ---------- 编译错误 → 结构化补丁 ----------
+const char* kRepairPrompt = R"(你是 STM32 嵌入式 C 工程编译修复专家。下面给出工程源码与交叉编译器（arm-none-eabi-gcc）的诊断信息。
+请给出最小修复补丁，只输出一个 JSON 对象，不要输出 markdown 代码围栏或任何解释文字。格式：
+{"analysis":"一句话根因分析","patches":[{"file":"src/main.c","find":"需要被替换的原始代码片段","replace":"替换后的代码","reason":"原因"}]}
+规则：
+1. find 必须从给定文件中逐字复制（包含缩进与换行），并且在文件中只出现一次；
+2. 只修改导致编译/链接失败的最小范围，不要改动无关代码，不要重写整个文件；
+3. 最多 3 个补丁；
+4. 若无法确定修复方案，输出 {"analysis":"原因","patches":[]}。)";
+
+std::optional<json> LlmClient::repair_build(const json& files, const json& diagnostics,
+                                            const std::string& info) {
+    if (files.is_null() || files.empty()) return std::nullopt;
+    std::string user = "构建信息：\n" + info +
+                       "\n\n工程源码（文件名: 内容）：\n" + files.dump(2) +
+                       "\n\n编译器诊断：\n" + diagnostics.dump(2);
+    return chat(kRepairPrompt, user);
+}
+
 // ---------- 硬件故障诊断 ----------
 const char* kDiagnosePrompt = R"(你是嵌入式硬件调试诊断专家。用户描述了单片机系统的故障现象，同时给出了一个候选原因列表。
 请基于故障现象，输出一个 JSON 对象，不要多余文字。字段：
