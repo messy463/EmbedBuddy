@@ -156,6 +156,13 @@ int main() {
         res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
     });
 
+    // 取消任务（异步安全：设置跨线程取消标志）
+    svr.Post(R"(/api/cancel/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        std::string id = req.matches[1];
+        bool ok = agent.cancel(id);
+        res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
+    });
+
     svr.Get("/api/memory", [&](const httplib::Request&, httplib::Response& res) {
         res.set_content(agent.memory().dump(), "application/json; charset=utf-8");
     });

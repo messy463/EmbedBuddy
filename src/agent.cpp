@@ -80,6 +80,8 @@ std::string Agent::submit(const std::string& input) {
     task.id = "task_" + std::to_string(++seq_);
     fs::create_directories("output/" + task.id);
     task.input = input;
+    task.status = "pending";
+    task.cancel_flag = std::make_shared<std::atomic<bool>>(false);
     {
         std::lock_guard<std::mutex> lk(mtx_);
         tasks_[task.id] = task;
@@ -104,11 +106,27 @@ bool Agent::confirm(const std::string& task_id) {
         if (it == tasks_.end() || it->second.status != "waiting_confirm") return false;
         task = it->second;
         task.confirmed = true;
-        task.status = "running";
+        task.status = "pending";
         task.summary.clear();
         tasks_[task_id] = task;
     }
     enqueue(task);
+    return true;
+}
+
+bool Agent::cancel(const std::string& task_id) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = tasks_.find(task_id);
+    if (it == tasks_.end()) return false;
+    Task& t = it->second;
+    if (t.status == "done" || t.status == "failed" || t.status == "cancelled") return false;
+    // 跨线程取消标志：worker 线程的 execute 循环会轮询该标志
+    if (t.cancel_flag) t.cancel_flag->store(true);
+    // 尚未被 worker 取出执行时，直接标记取消
+    if (t.status == "pending" || t.status == "waiting_confirm") {
+        t.status = "cancelled";
+        t.summary = "任务已取消";
+    }
     return true;
 }
 
@@ -143,6 +161,8 @@ json Agent::status(const std::string& task_id) {
     j["summary"] = t.summary;
     j["need_confirm"] = t.need_confirm;
     j["confirmed"] = t.confirmed;
+    j["replans"] = t.replans;
+    j["llm_calls"] = t.llm_calls;
     json steps = json::array();
     for (const auto& s : t.steps) {
         json sj;
@@ -153,6 +173,9 @@ json Agent::status(const std::string& task_id) {
         sj["layer"] = s.layer;
         sj["deps"] = s.deps;
         sj["output"] = s.output;
+        sj["retries"] = s.retries;
+        sj["max_retries"] = s.max_retries;
+        sj["last_error"] = s.last_error;
         json fj = json::array();
         for (const auto& f : s.files) fj.push_back({{"name", f.first}, {"content", f.second}});
         sj["files"] = fj;
@@ -206,12 +229,28 @@ void Agent::emit(Task& task, const std::string& type, int step_id,
 }
 
 void Agent::run(Task task) {
+    // 在队列中等待期间已被取消
+    if (is_cancelled(task)) {
+        task.status = "cancelled";
+        task.summary = "任务已取消";
+        flush(task);
+        return;
+    }
     try {
+        task.status = "running";
         understand(task);
         plan(task);
         emit(task, "plan", -1, "生成 DAG 任务图", {{"nodes", task.steps.size()}});
         flush(task);
+        if (is_cancelled(task)) {
+            task.status = "cancelled";
+            task.summary = "任务已取消";
+            emit(task, "task_cancelled", -1, "任务已取消", json());
+            flush(task);
+            return;
+        }
         execute(task);
+        if (task.status == "cancelled") { flush(task); return; }
         summarize(task);
         flush(task);
     } catch (const std::exception& e) {
@@ -302,8 +341,9 @@ void Agent::understand(Task& task) {
     };
 
     // LLM 增强（可选，仅覆盖非引脚字段，注入历史上下文；对 LLM 输出做类型防御）
-    auto llm = LlmClient::understand(s, history);
+    auto llm = (task.llm_calls < task.max_llm_calls) ? LlmClient::understand(s, history) : std::nullopt;
     if (llm) {
+        task.llm_calls++;
         if (llm->contains("platform") && (*llm)["platform"].is_string())
             task.platform = (*llm)["platform"].get<std::string>();
         if (llm->contains("mcu") && (*llm)["mcu"].is_string())
@@ -331,11 +371,13 @@ void Agent::understand(Task& task) {
     }
     auto has = [&](const char* f) { return std::find(feats.begin(), feats.end(), json(f)) != feats.end(); };
     has_led = has("led"); has_dht = has("dht11"); has_buzzer = has("buzzer"); has_key = has("key");
-    if (has_key || has("motor")) throw std::runtime_error("当前固件模板尚未实现按键/电机逻辑");
-    if (!has_led && !has_dht) throw std::runtime_error("当前模板需要 LED 或 DHT11 需求");
+    // 支持的组合：led 单独闪烁 / key+led 按键控制 / dht11+buzzer 温湿度报警
+    if (has("motor")) throw std::runtime_error("当前固件模板尚未实现电机逻辑");
+    if (has_key && !has_led) throw std::runtime_error("按键需要配合 LED 使用（按键控制 LED）");
     if (has_buzzer && !has_dht) throw std::runtime_error("蜂鸣器模板需要 DHT11 温度输入");
     if (has_dht && !has_buzzer) throw std::runtime_error("当前 DHT11 模板需要同时配置蜂鸣器报警");
-    if (has_led && has_dht) throw std::runtime_error("当前模板暂不支持 LED 与 DHT11 组合逻辑");
+    if (has_dht && (has_led || has_key)) throw std::runtime_error("DHT11+蜂鸣器 与 LED/按键组合暂不支持");
+    if (!has_led && !has_dht) throw std::runtime_error("当前模板需要 LED 或 DHT11 需求");
     auto period = task.spec["params"]["period_ms"];
     if (!period.is_number_integer() || period.get<long long>() < 1 || period.get<long long>() > 86400000)
         throw std::runtime_error("闪烁间隔必须为 1 到 86400000 的整数毫秒");
@@ -371,8 +413,9 @@ void Agent::understand(Task& task) {
 // DAG 规划（LLM 优先，规则引擎降级）
 // ============================================================
 void Agent::plan(Task& task) {
-    try { if (LlmClient::enabled()) {
+    try { if (LlmClient::enabled() && task.llm_calls < task.max_llm_calls) {
         auto dag = LlmClient::plan(task.spec, tools_.list());
+        task.llm_calls++;
         if (dag && dag->is_array() && !dag->empty() && build_llm_dag(task, *dag)) {
             task.spec["planner"] = "llm";
             return;
@@ -509,154 +552,320 @@ static std::string render_spec(const Task& task) {
 
 void Agent::execute(Task& task) {
     json ctx = json::object();
-    int max_layer = 0;
-    for (const auto& s : task.steps) max_layer = std::max(max_layer, s.layer);
+    int executed = 0;
+    emit(task, "execute_start", -1, "开始执行任务", {{"steps", task.steps.size()}});
+    flush(task);
 
-    for (int L = 0; L <= max_layer; ++L) {
-        for (auto& step : task.steps) {
-            if (step.layer != L) continue;
-
-            bool blocked = false;
-            for (int dep : step.deps) {
-                auto it = std::find_if(task.steps.begin(), task.steps.end(),
-                    [dep](const Step& s) { return s.id == dep; });
-                if (it == task.steps.end() || it->status != "done") blocked = true;
-            }
-            if (blocked) {
-                step.status = "skipped";
-                step.output = "依赖步骤失败，已跳过";
-                emit(task, "step_skipped", step.id, step.output);
+    while (true) {
+        // 1) 取消检查（跨线程标志轮询）
+        if (is_cancelled(task)) {
+            task.status = "cancelled";
+            task.summary = "任务已取消";
+            emit(task, "task_cancelled", -1, "任务已取消", json());
+            return;
+        }
+        // 2) 全部步骤已落定（done/failed/skipped）→ 交由 summarize 判定
+        bool all_settled = true, has_failed = false;
+        for (auto& s : task.steps) {
+            if (s.status == "failed") has_failed = true;
+            if (s.status == "pending" || s.status == "running") all_settled = false;
+        }
+        if (all_settled) return;
+        // 3) 最大执行步骤限制（防止无限循环）
+        if (executed >= task.max_steps) {
+            mark_remaining_skipped(task, "超过最大执行步骤数 " + std::to_string(task.max_steps));
+            emit(task, "limit_reached", -1, "超过最大执行步骤数限制", {{"max_steps", task.max_steps}});
+            return;
+        }
+        // 4) 找依赖已满足的待执行步骤
+        Step* step = find_runnable_step(task);
+        if (!step) {
+            // 无可执行步骤：若存在失败，尝试重新规划（观察→反思→调整）
+            if (has_failed && task.replans < task.max_replans && replan(task)) {
+                task.replans++;
+                emit(task, "replan", -1, "重新规划剩余任务（第 " + std::to_string(task.replans) + " 次）",
+                     {{"replans", task.replans}});
                 flush(task);
                 continue;
             }
+            mark_remaining_skipped(task, has_failed ? "依赖失败步骤，无法继续" : "无可执行步骤（可能存在依赖环）");
+            emit(task, "execute_stall", -1, "执行停滞", {{"reason", has_failed ? "依赖失败" : "依赖环"}});
+            return;
+        }
+        // 5) 执行单步（内含有限重试）
+        ++executed;
+        run_step(task, *step, ctx);
+        flush(task);
+    }
+}
 
-            if (step.tool == "require_parse") {
-                step.status = "done";
-                step.output = render_spec(task);
-                step.data = task.spec;
-                emit(task, "step_done", step.id, "需求解析完成",
-                     {{"summary", "平台 " + task.platform + " / " + task.mcu}});
-                flush(task);
-                continue;
-            }
+Step* Agent::find_runnable_step(Task& task) {
+    for (auto& s : task.steps) {
+        if (s.status != "pending") continue;
+        bool ready = true;
+        for (int dep : s.deps) {
+            auto it = std::find_if(task.steps.begin(), task.steps.end(),
+                [dep](const Step& x) { return x.id == dep; });
+            if (it == task.steps.end() || it->status != "done") { ready = false; break; }
+        }
+        if (ready) return &s;
+    }
+    return nullptr;
+}
 
-            step.status = "running";
-            emit(task, "step_start", step.id, step.title, json());
+bool Agent::has_runnable_step(Task& task) { return find_runnable_step(task) != nullptr; }
+
+void Agent::run_step(Task& task, Step& step, json& ctx) {
+    // 内核内置步骤：需求解析
+    if (step.tool == "require_parse") {
+        step.status = "done";
+        step.output = render_spec(task);
+        step.data = task.spec;
+        emit(task, "step_done", step.id, "需求解析完成",
+             {{"summary", "平台 " + task.platform + " / " + task.mcu}});
+        return;
+    }
+
+    inject_args(task, step, ctx);
+
+    Tool* t = tools_.get(step.tool);
+    if (!t) {
+        step.status = "failed";
+        step.output = "工具不存在: " + step.tool;
+        step.last_error = step.output;
+        emit(task, "step_fail", step.id, step.title + " 失败", json());
+        return;
+    }
+
+    // 有限重试循环
+    while (true) {
+        step.status = "running";
+        emit(task, "step_start", step.id, step.title, json());
+        emit(task, "tool_call", step.id, "调用工具 " + step.tool, json());
+        flush(task);
+
+        ToolResult r;
+        try { r = t->run(step.args); }
+        catch (const std::exception& e) { r.ok = false; r.error = e.what(); }
+
+        if (r.ok) {
+            step.status = "done";
+            step.output = r.output;
+            step.files = r.files;
+            step.data = r.data;
+            update_ctx(step, ctx, r);
+            emit(task, "step_done", step.id, step.title,
+                 {{"summary", first_line(r.output)}});
+            return;
+        }
+
+        // 失败：错误分类 + 有限重试
+        step.last_error = r.error;
+        step.output = r.error;
+        if (step.retries < step.max_retries && classify_retryable(step.tool, r.error)) {
+            step.retries++;
+            emit(task, "step_retry", step.id,
+                 step.title + " 失败，重试 " + std::to_string(step.retries) + "/" + std::to_string(step.max_retries) + "：" + r.error,
+                 {{"attempt", step.retries}, {"error", r.error}});
             flush(task);
+            continue;
+        }
+        // 重试耗尽或不可恢复
+        step.status = "failed";
+        emit(task, "step_fail", step.id, step.title + " 失败：" + r.error,
+             {{"retries", step.retries}, {"error", r.error}});
+        return;
+    }
+}
 
-            if (step.tool == "board_info_query") {
-                step.args["mcu"] = task.mcu;
-            } else if (step.tool == "pin_validate") {
-                step.args["mcu"] = task.mcu;
-                step.args["assigns"] = task.spec["assigns"];
-            } else if (step.tool == "firmware_codegen") {
-                step.args["platform"] = task.platform;
-                step.args["mcu"] = task.mcu;
-                step.args["spec"] = task.spec;
-            } else if (step.tool == "hardware_doc_generator") {
-                step.args["mcu"] = task.mcu;
-                step.args["assigns"] = task.spec["assigns"];
-                step.args["spec"] = task.spec;
-            } else if (step.tool == "bom_generator") {
-                step.args["platform"] = task.platform;
-                step.args["assigns"] = task.spec["assigns"];
-            } else if (step.tool == "compile_invoker") {
-                step.args["platform"] = task.platform;
-                step.args["task_id"] = task.id;
-                step.args["codefiles"] = ctx.value("codefiles", json::array());
-            } else if (step.tool == "project_assemble") {
-                step.args["platform"] = task.platform;
-                step.args["mcu"] = task.mcu;
-                json codefiles = ctx.value("codefiles", json::array());
-                for (auto& f : ctx.value("docfiles", json::array())) codefiles.push_back(f);
-                for (auto& f : ctx.value("bomfiles", json::array())) codefiles.push_back(f);
-                step.args["codefiles"] = codefiles;
-            } else if (step.tool == "file_writer") {
-                step.args["task_id"] = task.id;
-                step.args["files"] = ctx.value("projectfiles", json::array());
-            } else if (step.tool == "report_exporter") {
-                step.args["task_id"] = task.id;
-                step.args["input"] = task.input;
-                json evs = json::array();
-                for (const auto& e : task.events)
-                    evs.push_back({{"ts", e.ts}, {"type", e.type}, {"step_id", e.step_id},
-                                   {"message", e.message}, {"payload", e.payload}});
-                step.args["events"] = evs;
-                json report_steps = json::array();
-                for (const auto& planned : task.steps) {
-                    report_steps.push_back({{"id", planned.id}, {"tool", planned.tool},
-                                            {"title", planned.title}, {"status", planned.status},
-                                            {"output", planned.output}});
-                }
-                step.args["steps"] = report_steps;
-            }
+void Agent::inject_args(Task& task, Step& step, json& ctx) {
+    if (step.tool == "board_info_query") {
+        step.args["mcu"] = task.mcu;
+    } else if (step.tool == "pin_validate") {
+        step.args["mcu"] = task.mcu;
+        step.args["assigns"] = task.spec["assigns"];
+    } else if (step.tool == "firmware_codegen") {
+        step.args["platform"] = task.platform;
+        step.args["mcu"] = task.mcu;
+        step.args["spec"] = task.spec;
+    } else if (step.tool == "hardware_doc_generator") {
+        step.args["mcu"] = task.mcu;
+        step.args["assigns"] = task.spec["assigns"];
+        step.args["spec"] = task.spec;
+    } else if (step.tool == "bom_generator") {
+        step.args["platform"] = task.platform;
+        step.args["assigns"] = task.spec["assigns"];
+    } else if (step.tool == "compile_invoker") {
+        step.args["platform"] = task.platform;
+        step.args["task_id"] = task.id;
+        step.args["codefiles"] = ctx.value("codefiles", json::array());
+    } else if (step.tool == "project_assemble") {
+        step.args["platform"] = task.platform;
+        step.args["mcu"] = task.mcu;
+        json codefiles = ctx.value("codefiles", json::array());
+        for (auto& f : ctx.value("docfiles", json::array())) codefiles.push_back(f);
+        for (auto& f : ctx.value("bomfiles", json::array())) codefiles.push_back(f);
+        step.args["codefiles"] = codefiles;
+    } else if (step.tool == "file_writer") {
+        step.args["task_id"] = task.id;
+        step.args["files"] = ctx.value("projectfiles", json::array());
+    } else if (step.tool == "report_exporter") {
+        step.args["task_id"] = task.id;
+        step.args["input"] = task.input;
+        json evs = json::array();
+        for (const auto& e : task.events)
+            evs.push_back({{"ts", e.ts}, {"type", e.type}, {"step_id", e.step_id},
+                           {"message", e.message}, {"payload", e.payload}});
+        step.args["events"] = evs;
+        json report_steps = json::array();
+        for (const auto& planned : task.steps) {
+            report_steps.push_back({{"id", planned.id}, {"tool", planned.tool},
+                                    {"title", planned.title}, {"status", planned.status},
+                                    {"output", planned.output}});
+        }
+        step.args["steps"] = report_steps;
+    }
+}
 
-            Tool* t = tools_.get(step.tool);
-            if (!t) {
-                step.status = "failed";
-                step.output = "工具不存在: " + step.tool;
-                emit(task, "step_fail", step.id, step.title + " 失败", json());
-                flush(task);
-                continue;
-            }
-            emit(task, "tool_call", step.id, "调用工具 " + step.tool, json());
-            ToolResult r;
-            try { r = t->run(step.args); }
-            catch (const std::exception& e) { r.ok = false; r.error = e.what(); }
+void Agent::update_ctx(Step& step, json& ctx, const ToolResult& r) {
+    if (step.tool == "board_info_query") ctx["board"] = r.data;
+    if (step.tool == "pin_validate") ctx["pin_results"] = r.data;
+    if (step.tool == "firmware_codegen") {
+        json arr = json::array();
+        for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
+        ctx["codefiles"] = arr;
+    }
+    if (step.tool == "hardware_doc_generator") {
+        json arr = json::array();
+        for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
+        ctx["docfiles"] = arr;
+    }
+    if (step.tool == "bom_generator") {
+        json arr = json::array();
+        for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
+        ctx["bomfiles"] = arr;
+    }
+    if (step.tool == "compile_invoker") {
+        if (!r.files.empty()) {
+            json arr = json::array();
+            for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
+            ctx["codefiles"] = arr;
+        }
+        ctx["compile_result"] = r.data;
+    }
+    if (step.tool == "project_assemble") {
+        json arr = json::array();
+        for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
+        ctx["projectfiles"] = arr;
+    }
+    if (step.tool == "file_writer") ctx["zip"] = r.data;
+}
 
-            if (r.ok) {
-                step.status = "done";
-                step.output = r.output;
-                step.files = r.files;
-                step.data = r.data;
-                if (step.tool == "board_info_query") ctx["board"] = r.data;
-                if (step.tool == "pin_validate") ctx["pin_results"] = r.data;
-                if (step.tool == "firmware_codegen") {
-                    json arr = json::array();
-                    for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
-                    ctx["codefiles"] = arr;
-                }
-                if (step.tool == "hardware_doc_generator") {
-                    json arr = json::array();
-                    for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
-                    ctx["docfiles"] = arr;
-                }
-                if (step.tool == "bom_generator") {
-                    json arr = json::array();
-                    for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
-                    ctx["bomfiles"] = arr;
-                }
-                if (step.tool == "compile_invoker") {
-                    // 编译验证可能修复代码，用修复后的代码回写 ctx
-                    if (!r.files.empty()) {
-                        json arr = json::array();
-                        for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
-                        ctx["codefiles"] = arr;
-                    }
-                    ctx["compile_result"] = r.data;
-                }
-                if (step.tool == "project_assemble") {
-                    json arr = json::array();
-                    for (auto& f : r.files) arr.push_back({{"name", f.first}, {"content", f.second}});
-                    ctx["projectfiles"] = arr;
-                }
-                if (step.tool == "file_writer") ctx["zip"] = r.data;
-                emit(task, "step_done", step.id, step.title,
-                     {{"summary", first_line(r.output)}});
-            } else {
-                step.status = "failed";
-                step.output = r.error;
-                emit(task, "step_fail", step.id, step.title + " 失败: " + r.error, json());
-            }
-            flush(task);
+bool Agent::classify_retryable(const std::string& tool, const std::string& err) const {
+    (void)tool;
+    return is_retryable_error(err);
+}
+
+bool Agent::replan(Task& task) {
+    // 1) 规则兜底：先跳过被失败步骤阻塞的待执行步骤，让不依赖失败的步骤继续
+    bool skipped = skip_blocked_steps(task);
+    if (has_runnable_step(task)) return true;
+
+    // 2) LLM 重新规划剩余步骤（受 Token 上限约束）
+    if (LlmClient::enabled() && task.llm_calls < task.max_llm_calls) {
+        json state = build_replan_context(task);
+        auto dag = LlmClient::plan(state, tools_.list());
+        task.llm_calls++;
+        if (dag && dag->is_array() && !dag->empty() && merge_replan(task, *dag)) {
+            return true;
         }
     }
+    return skipped;   // 返回是否做过调整
+}
+
+bool Agent::skip_blocked_steps(Task& task) {
+    bool changed = false;
+    for (auto& s : task.steps) {
+        if (s.status != "pending") continue;
+        for (int dep : s.deps) {
+            auto it = std::find_if(task.steps.begin(), task.steps.end(),
+                [dep](const Step& x) { return x.id == dep; });
+            if (it != task.steps.end() && it->status == "failed") {
+                s.status = "skipped";
+                s.output = "依赖步骤「" + it->title + "」失败，已跳过";
+                emit(task, "step_skipped", s.id, s.output, json());
+                changed = true;
+                break;
+            }
+        }
+    }
+    return changed;
+}
+
+bool Agent::merge_replan(Task& task, const json& dag) {
+    std::set<std::string> done_tools;
+    int max_id = 0;
+    for (auto& s : task.steps) {
+        max_id = std::max(max_id, s.id);
+        if (s.status == "done") done_tools.insert(s.tool);
+    }
+    std::vector<Step> new_steps;
+    std::set<std::string> seen;
+    for (auto& s : dag) {
+        if (!s.is_object() || !s.contains("tool") || !s["tool"].is_string()) continue;
+        std::string tool = s["tool"].get<std::string>();
+        if (done_tools.count(tool) || seen.count(tool)) continue;  // 已完成/重复跳过
+        if (!tools_.get(tool)) continue;
+        seen.insert(tool);
+        Step st;
+        st.id = ++max_id;
+        st.tool = tool;
+        st.title = s.contains("title") && s["title"].is_string() ? s["title"].get<std::string>() : tool;
+        st.args = (s.contains("args") && s["args"].is_object()) ? s["args"] : json::object();
+        new_steps.push_back(st);
+    }
+    if (new_steps.empty()) return false;
+    // 旧的 pending/failed 步骤标记为「已被重新规划替代」
+    for (auto& s : task.steps)
+        if (s.status == "pending" || s.status == "failed") {
+            s.status = "skipped";
+            s.output = "已被重新规划替代";
+        }
+    for (auto& st : new_steps) task.steps.push_back(st);
+    return true;
+}
+
+json Agent::build_replan_context(const Task& task) {
+    json spec = task.spec;
+    json done_tools = json::array();
+    json failed = json::array();
+    for (auto& s : task.steps) {
+        if (s.status == "done") done_tools.push_back(s.tool);
+        if (s.status == "failed") failed.push_back({{"tool", s.tool}, {"error", s.last_error}});
+    }
+    spec["_context"] = {{"done_tools", done_tools}, {"failed", failed}};
+    return spec;
+}
+
+void Agent::mark_remaining_skipped(Task& task, const std::string& reason) {
+    for (auto& s : task.steps)
+        if (s.status == "pending" || s.status == "running") {
+            s.status = "skipped";
+            s.output = reason;
+            emit(task, "step_skipped", s.id, s.title + "：" + reason, json());
+        }
+}
+
+bool Agent::is_cancelled(const Task& task) const {
+    return task.cancel_flag && task.cancel_flag->load();
 }
 
 // ============================================================
 // 汇总落盘
 // ============================================================
 void Agent::summarize(Task& task) {
+    if (task.status == "cancelled") return;   // 已取消，不覆盖状态
+
     std::string dir = "output/" + task.id;
     std::error_code ec;
     fs::create_directories(dir, ec);
@@ -684,16 +893,19 @@ void Agent::summarize(Task& task) {
     }
     log.close();
 
-    if (std::any_of(task.steps.begin(), task.steps.end(), [](const Step& s) { return s.status != "done"; })) {
+    bool has_failed = std::any_of(task.steps.begin(), task.steps.end(),
+        [](const Step& s) { return s.status == "failed"; });
+    if (has_failed) {
         task.status = "failed";
         std::ostringstream failures;
         bool first = true;
         for (const auto& s : task.steps) {
-            if (s.status == "done") continue;
+            if (s.status != "failed") continue;
             if (!first) failures << "；";
             first = false;
             failures << s.title;
-            if (!s.output.empty()) failures << ": " << utf8_prefix(first_line(s.output), 120);
+            if (!s.last_error.empty()) failures << ": " << utf8_prefix(first_line(s.last_error), 120);
+            else if (!s.output.empty()) failures << ": " << utf8_prefix(first_line(s.output), 120);
         }
         task.summary = "任务失败：" + failures.str();
         return;

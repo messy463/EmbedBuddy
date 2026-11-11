@@ -281,6 +281,12 @@
   .tag.step_start, .tag.tool_call { background: var(--amber-soft); color: var(--amber); }
   .tag.step_done { background: var(--green-soft); color: var(--green); }
   .tag.step_fail { background: var(--red-soft); color: var(--red); }
+  .tag.step_retry { background: var(--red-soft); color: var(--red); }
+  .tag.replan { background: var(--primary-soft); color: var(--primary); }
+  .tag.step_skipped { background: var(--surface-2); color: var(--text-3); }
+  .tag.task_cancelled { background: var(--surface-2); color: var(--text-3); }
+  .tag.limit_reached, .tag.execute_stall { background: var(--red-soft); color: var(--red); }
+  .tag.execute_start { background: var(--primary-soft); color: var(--primary); }
 
   /* ============ 成品 ============ */
   .filetree { font-family: "JetBrains Mono", Consolas, monospace; font-size: 12.5px; color: var(--text-2); background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; white-space: pre; overflow-x: auto; }
@@ -788,7 +794,8 @@
     $('steps').innerHTML = (task.steps || []).map(s => {
       const out = s.output ? ('<pre>' + esc(s.output) + '</pre>') : '';
       const files = (s.files || []).filter(f => !f.name.endsWith('.json')).map(f => '<span class="step-tool">' + esc(f.name) + '</span>').join(' ');
-      return '<details class="step ' + s.status + '" id="step-' + s.id + '"' + (s.status === 'running' ? ' open' : '') + '><summary><span class="dot"></span><span class="step-title">' + esc(s.title) + '</span><span class="step-tool">' + esc(s.tool) + '</span><span class="state-tag">' + esc(s.status) + '</span><span class="chev">▾</span></summary><div class="step-body">' + (files ? '<div class="row" style="margin-top:0">' + files + '</div>' : '') + out + '</div></details>';
+      const retry = s.retries > 0 ? '<span class="state-tag" style="color:var(--red)">重试 ' + s.retries + ' 次</span>' : '';
+      return '<details class="step ' + s.status + '" id="step-' + s.id + '"' + (s.status === 'running' ? ' open' : '') + '><summary><span class="dot"></span><span class="step-title">' + esc(s.title) + '</span><span class="step-tool">' + esc(s.tool) + '</span><span class="state-tag">' + esc(s.status) + '</span>' + retry + '<span class="chev">▾</span></summary><div class="step-body">' + (files ? '<div class="row" style="margin-top:0">' + files + '</div>' : '') + out + '</div></details>';
     }).join('');
   }
 

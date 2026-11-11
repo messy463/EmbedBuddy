@@ -456,10 +456,11 @@ private:
 
     static void gen_arduino(ToolResult& r, const json& spec) {
         json assigns = spec.value("assigns", json::array());
-        bool has_dht = false;
+        bool has_dht = false, has_key = false;
         for (auto& a : assigns) {
             std::string n = a.value("name", "");
             if (n == "DHT11") has_dht = true;
+            if (n == "key") has_key = true;
         }
         std::string led_pin = std::to_string(arduino_pin(find_assign(spec, "led").value("pin", "D13")));
         long long period_ms = spec.value("params", json::object()).value("period_ms", 500LL);
@@ -503,6 +504,34 @@ void loop() {
             code = replace_all(code, "{{THRESH}}", th.str());
             r.files.emplace_back("src/main.ino", code);
             r.output = "已生成 Arduino 工程源码：DHT11 温湿度采集 + 高温蜂鸣器报警";
+        } else if (has_key) {
+            std::string key_pin = std::to_string(arduino_pin(find_assign(spec, "key").value("pin", "D4")));
+            code = R"(const int LED_PIN = {{LED}};
+const int KEY_PIN = {{KEY}};
+
+bool led_on = false;
+
+void setup() {
+    pinMode(LED_PIN, OUTPUT);
+    pinMode(KEY_PIN, INPUT);          // 按键下拉，按下为高电平
+}
+
+void loop() {
+    if (digitalRead(KEY_PIN) == HIGH) {
+        delay(20);                    // 软件消抖
+        if (digitalRead(KEY_PIN) == HIGH) {
+            led_on = !led_on;         // 翻转 LED 状态
+            digitalWrite(LED_PIN, led_on ? HIGH : LOW);
+            while (digitalRead(KEY_PIN) == HIGH);  // 等待按键松开
+        }
+    }
+    delay(10);
+}
+)";
+            code = replace_all(code, "{{LED}}", led_pin);
+            code = replace_all(code, "{{KEY}}", key_pin);
+            r.files.emplace_back("src/main.ino", code);
+            r.output = "已生成 Arduino 工程源码：按键控制 LED（按下翻转，含消抖）";
         } else {
             code = R"(const int LED_PIN = {{LED}};
 
@@ -526,12 +555,14 @@ void loop() {
 
     static void gen_stm32(ToolResult& r, const json& spec) {
         json assigns = spec.value("assigns", json::array());
-        bool has_dht = false;
+        bool has_dht = false, has_key = false;
         for (auto& a : assigns) {
             std::string n = a.value("name", "");
             if (n == "DHT11") has_dht = true;
+            if (n == "key") has_key = true;
         }
         if (has_dht) gen_stm32_dht(r, spec);
+        else if (has_key) gen_stm32_key_led(r, spec);
         else gen_stm32_led(r, spec);
     }
 
@@ -591,6 +622,86 @@ void Error_Handler(void) { __disable_irq(); while (1) {} }
         main_c = replace_all(main_c, "{{MS}}", std::to_string(ms));
         r.files.emplace_back("src/main.c", main_c);
         r.output = "已生成 STM32 HAL 工程源码：LED 闪烁";
+    }
+
+    static void gen_stm32_key_led(ToolResult& r, const json& spec) {
+        HalPin led = pin_to_hal(find_assign(spec, "led").value("pin", "PC13"));
+        HalPin key = pin_to_hal(find_assign(spec, "key").value("pin", "PB5"));
+
+        std::string main_c = R"(#include "stm32f1xx_hal.h"
+
+void SystemClock_Config(void);
+void Error_Handler(void);
+
+#define LED_PORT {{LED_PORT}}
+#define LED_PIN  {{LED_PIN}}
+#define KEY_PORT {{KEY_PORT}}
+#define KEY_PIN  {{KEY_PIN}}
+
+int main(void) {
+    HAL_Init();
+    SystemClock_Config();
+
+    GPIO_InitTypeDef gpio = {0};
+    {{LED_CLK}};
+    {{KEY_CLK}};
+
+    /* LED 输出（推挽） */
+    gpio.Pin = LED_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(LED_PORT, &gpio);
+
+    /* 按键输入（下拉，按下高电平） */
+    gpio.Pin = KEY_PIN;
+    gpio.Mode = GPIO_MODE_INPUT;
+    gpio.Pull = GPIO_PULLDOWN;
+    HAL_GPIO_Init(KEY_PORT, &gpio);
+
+    uint8_t led_on = 0;
+    while (1) {
+        if (HAL_GPIO_ReadPin(KEY_PORT, KEY_PIN) == GPIO_PIN_SET) {
+            HAL_Delay(20);                                   /* 软件消抖 */
+            if (HAL_GPIO_ReadPin(KEY_PORT, KEY_PIN) == GPIO_PIN_SET) {
+                led_on = !led_on;                            /* 翻转 LED */
+                HAL_GPIO_WritePin(LED_PORT, LED_PIN, led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+                while (HAL_GPIO_ReadPin(KEY_PORT, KEY_PIN) == GPIO_PIN_SET);  /* 等待松开 */
+            }
+        }
+        HAL_Delay(10);
+    }
+}
+
+void SystemClock_Config(void) {
+    RCC_OscInitTypeDef osc = {0};
+    RCC_ClkInitTypeDef clk = {0};
+    osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+    osc.HSEState = RCC_HSE_ON;
+    osc.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+    osc.HSIState = RCC_HSI_ON;
+    osc.PLL.PLLState = RCC_PLL_ON;
+    osc.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+    osc.PLL.PLLMUL = RCC_PLL_MUL9;
+    if (HAL_RCC_OscConfig(&osc) != HAL_OK) Error_Handler();
+    clk.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    clk.AHBCLKDivider = RCC_SYSCLK_DIV1;
+    clk.APB1CLKDivider = RCC_HCLK_DIV2;
+    clk.APB2CLKDivider = RCC_HCLK_DIV1;
+    if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_2) != HAL_OK) Error_Handler();
+}
+
+void Error_Handler(void) { __disable_irq(); while (1) {} }
+)";
+        main_c = replace_all(main_c, "{{LED_PORT}}", led.port);
+        main_c = replace_all(main_c, "{{LED_PIN}}", led.pin);
+        main_c = replace_all(main_c, "{{LED_CLK}}", led.clk);
+        main_c = replace_all(main_c, "{{KEY_PORT}}", key.port);
+        main_c = replace_all(main_c, "{{KEY_PIN}}", key.pin);
+        main_c = replace_all(main_c, "{{KEY_CLK}}", key.clk);
+        r.files.emplace_back("src/main.c", main_c);
+        r.output = "已生成 STM32 HAL 工程源码：按键控制 LED（按下翻转，含消抖）";
     }
 
     static void gen_stm32_dht(ToolResult& r, const json& spec) {

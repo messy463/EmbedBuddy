@@ -18,6 +18,7 @@ public:
 
     std::string submit(const std::string& input);
     bool confirm(const std::string& task_id);  // 危险操作二次确认后继续执行
+    bool cancel(const std::string& task_id);   // 取消任务（异步安全）
     json status(const std::string& task_id);
     json llm_config() const;
     json tools() const;
@@ -30,8 +31,22 @@ private:
     void plan(Task& task);         // LLM 规划优先，规则引擎降级
     bool build_llm_dag(Task& task, const json& dag);  // 用 LLM 输出的 DAG 构建步骤
     void build_fallback_dag(Task& task);              // 规则引擎硬编码 DAG 兜底
-    void execute(Task& task);      // 拓扑层调度 + 事件记录
+    void execute(Task& task);      // 反馈闭环循环调度（观察结果→重试/重规划→继续）
     void summarize(Task& task);    // 落盘日志与事件
+
+    // ---- 反馈闭环与自动错误处理 ----
+    Step* find_runnable_step(Task& task);      // 找依赖已满足的待执行步骤
+    bool has_runnable_step(Task& task);
+    void run_step(Task& task, Step& step, json& ctx);   // 执行单步（含有限重试）
+    void inject_args(Task& task, Step& step, json& ctx);// 运行时注入工具参数
+    void update_ctx(Step& step, json& ctx, const ToolResult& r); // 更新执行上下文
+    bool classify_retryable(const std::string& tool, const std::string& err) const; // 错误分类
+    bool replan(Task& task);                    // 重新规划（LLM 优先，规则兜底）
+    bool skip_blocked_steps(Task& task);        // 规则兜底：跳过被失败阻塞的步骤
+    bool merge_replan(Task& task, const json& dag); // 合并 LLM 重规划结果
+    json build_replan_context(const Task& task); // 构建重规划上下文（当前状态）
+    void mark_remaining_skipped(Task& task, const std::string& reason);
+    bool is_cancelled(const Task& task) const;  // 轮询取消标志
 
     void emit(Task& task, const std::string& type, int step_id,
               const std::string& msg, const json& payload = json());

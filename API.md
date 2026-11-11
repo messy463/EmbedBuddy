@@ -12,6 +12,7 @@
 | POST | `/api/task` | 提交任务 |
 | GET | `/api/task/:id` | 查询任务状态（含步骤/事件/成品） |
 | POST | `/api/confirm/:id` | 危险操作二次确认 |
+| POST | `/api/cancel/:id` | 取消任务（异步安全） |
 | GET | `/api/memory` | 会话记忆 |
 | GET | `/api/zip/:id` | 下载工程 ZIP |
 | POST | `/api/datasheet` | 上传 PDF 芯片手册解析 |
@@ -119,7 +120,21 @@
 
 ---
 
-## 4. 会话记忆
+## 4. 取消任务
+
+**POST** `/api/cancel/:id`
+
+异步安全地取消任务：设置跨线程取消标志，执行器循环在下一轮轮询时停止，任务状态置为 `cancelled`。仅对 `pending` / `running` / `waiting_confirm` 状态生效，已完成/失败的任务返回 `ok: false`。
+
+**响应** `200`
+
+```json
+{ "ok": true }
+```
+
+---
+
+## 5. 会话记忆
 
 **GET** `/api/memory`
 

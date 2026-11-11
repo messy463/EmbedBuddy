@@ -3,6 +3,7 @@
 #include <vector>
 #include <map>
 #include <memory>
+#include <atomic>
 #include <cstdint>
 #include "json.hpp"
 
@@ -47,12 +48,15 @@ struct Step {
     std::string output;
     std::vector<std::pair<std::string, std::string>> files;
     json data;
+    int retries = 0;             // 已重试次数（自动错误处理）
+    int max_retries = 3;         // 最大重试次数
+    std::string last_error;      // 最近一次错误信息
 };
 
 // 事件（事件溯源：记录每一步做什么、结果如何，用于回放）
 struct Event {
     long long ts = 0;            // 毫秒时间戳
-    std::string type;            // plan / step_start / tool_call / step_done / step_fail / artifact
+    std::string type;            // plan / step_start / tool_call / step_done / step_fail / step_retry / step_skipped / replan / task_cancelled / limit_reached / artifact
     int step_id = -1;
     std::string message;
     json payload;
@@ -67,10 +71,16 @@ struct Task {
     json spec;                   // 需求解析结果（外设、引脚、逻辑、参数）
     std::vector<Step> steps;     // DAG 节点
     std::vector<Event> events;   // 事件流
-    std::string status = "running";
+    std::string status = "pending";  // pending / running / done / failed / cancelled / waiting_confirm
     std::string summary;
     bool need_confirm = false;   // 是否需要危险操作二次确认
     bool confirmed = false;      // 用户是否已确认
+    std::shared_ptr<std::atomic<bool>> cancel_flag;  // 跨线程取消标志（execute 循环轮询）
+    int max_steps = 30;          // 最大执行步骤数（防止无限循环）
+    int max_replans = 2;         // 最大重新规划次数
+    int max_llm_calls = 10;      // LLM 调用上限（近似 Token 消耗控制）
+    int llm_calls = 0;           // 已 LLM 调用次数
+    int replans = 0;             // 已重新规划次数
 };
 
 // 板卡信息查询（未知型号返回 null；实现在 tools.cpp）
