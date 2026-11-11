@@ -2,6 +2,7 @@
 #include "llm.h"
 #include "dag.h"
 #include "periph.h"
+#include "project.h"
 #include <regex>
 #include <sstream>
 #include <fstream>
@@ -99,8 +100,131 @@ std::string Agent::submit(const std::string& input) {
     return task.id;
 }
 
-bool Agent::confirm(const std::string& task_id) {
+// ============================================================
+// 现有工程导入 / 修改任务
+// ============================================================
+static bool write_json_file(const std::string& path, const json& j) {
+    std::error_code ec;
+    fs::path p(path);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f << j.dump(2);
+    return f.good();
+}
+
+std::string Agent::import_project(const std::string& source, bool is_zip, json& info) {
+    if (source.empty()) { info = json{{"error", "缺少工程路径"}}; return ""; }
+    std::string id = "proj_" + std::to_string(++proj_seq_);
+    std::string root = "output/" + id;
+    json import_info;
+    std::string err;
+    if (!import_project_files(source, is_zip, root, err, import_info)) {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        info = json{{"error", err}};
+        return "";
+    }
+    ProjectIndex idx = scan_project(root + "/input");
+    json proj = idx.to_json();
+    proj["project_id"] = id;
+    proj["source"] = source;
+    proj["input_dir"] = root + "/input";
+    proj["import"] = import_info;
+    write_json_file(root + "/index.json", proj);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        projects_[id] = proj;
+    }
+    info = proj;
+    return id;
+}
+
+json Agent::project_info(const std::string& project_id) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = projects_.find(project_id);
+    if (it == projects_.end()) return json{{"error", "project not found"}};
+    return it->second;
+}
+
+std::string Agent::submit_project(const std::string& project_id,
+                                  const std::string& instruction) {
+    json meta;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = projects_.find(project_id);
+        if (it == projects_.end()) return "";
+        meta = it->second;
+    }
+    if (instruction.empty() || instruction.size() > 4000) return "";
+
     Task task;
+    task.id = "task_" + std::to_string(++seq_);
+    fs::create_directories("output/" + task.id);
+    task.input = instruction;
+    task.platform = meta.value("platform", "stm32");
+    task.mcu = meta.value("mcu", "STM32F103C8T6");
+    task.status = "pending";
+    task.project_mode = true;
+    task.project_id = project_id;
+    task.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    task.spec = {
+        {"mode", "project"},
+        {"project_id", project_id},
+        {"project_name", meta.value("name", "project")},
+        {"mcu", task.mcu},
+        {"platform", task.platform},
+        {"instruction", instruction},
+        {"build_system", meta.value("build_system", "")}
+    };
+    build_project_dag(task);
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        tasks_[task.id] = task;
+    }
+    enqueue(task);
+    return task.id;
+}
+
+void Agent::build_project_dag(Task& task) {
+    task.steps.clear();
+    auto add = [&](int id, const char* tool, const char* title, int dep, int layer) {
+        Step s;
+        s.id = id;
+        s.tool = tool;
+        s.title = title;
+        s.layer = layer;
+        if (dep >= 0) s.deps.push_back(dep);
+        task.steps.push_back(std::move(s));
+    };
+    add(0, "require_parse", "分析现有工程", -1, 0);
+    add(1, "project_scan", "扫描工程结构与符号", 0, 1);
+    add(2, "project_plan", "生成跨文件修改计划", 1, 2);
+    add(3, "project_apply", "应用修改到工作副本", 2, 3);
+    add(4, "compile_invoker", "真实编译验证", 3, 4);
+    add(5, "project_export", "导出工程与修改报告", 4, 5);
+}
+
+bool Agent::revert_project(const std::string& task_id) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = tasks_.find(task_id);
+    if (it == tasks_.end() || !it->second.project_mode) return false;
+    Task& t = it->second;
+    std::string input = "output/" + t.project_id + "/input";
+    std::string work = "output/" + t.id + "/work";
+    std::string err;
+    if (!copy_project_dir(input, work, err)) return false;
+    t.spec["reverted"] = true;
+    t.summary += "；已撤销修改（工作副本恢复为导入快照）";
+    // 撤销后不再提供修改版的 ZIP / 报告下载
+    std::error_code ec;
+    fs::remove("output/" + t.id + "/project.zip", ec);
+    fs::remove("output/" + t.id + "/MODIFY_REPORT.md", ec);
+    emit(t, "reverted", -1, "已撤销修改，工程恢复为导入快照", json());
+    return true;
+}
+
+bool Agent::confirm(const std::string& task_id) {    Task task;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = tasks_.find(task_id);
@@ -162,6 +286,9 @@ json Agent::status(const std::string& task_id) {
     j["summary"] = t.summary;
     j["need_confirm"] = t.need_confirm;
     j["confirmed"] = t.confirmed;
+    j["project_mode"] = t.project_mode;
+    j["project_id"] = t.project_id;
+    j["reverted"] = t.spec.is_object() && t.spec.value("reverted", false);
     j["replans"] = t.replans;
     j["llm_calls"] = t.llm_calls;
     json steps = json::array();
@@ -252,6 +379,18 @@ void Agent::run(Task task) {
     }
     try {
         task.status = "running";
+        // 现有工程修改任务：不走"从零生成"的需求解析，直接执行工程 DAG
+        if (task.project_mode) {
+            emit(task, "execute_start", -1, "开始处理工程修改任务", {{"steps", task.steps.size()}});
+            execute(task);
+            if (task.status == "waiting_confirm" || task.status == "cancelled") {
+                flush(task);
+                return;
+            }
+            summarize(task);
+            flush(task);
+            return;
+        }
         understand(task);
         plan(task);
         emit(task, "plan", -1, "生成 DAG 任务图", {{"nodes", task.steps.size()}});
@@ -507,6 +646,9 @@ void Agent::plan(Task& task) {
 bool Agent::build_llm_dag(Task& task, const json& dag) {
     std::set<std::string> known;
     for (auto& n : tools_.names()) known.insert(n);
+    // 工程修改专用工具不允许出现在"从零生成"的 DAG 里
+    static const std::set<std::string> kProjectOnly = {
+        "project_scan", "project_plan", "project_apply", "project_export"};
 
     std::vector<json> valid;
     for (auto& s : dag) {
@@ -514,6 +656,7 @@ bool Agent::build_llm_dag(Task& task, const json& dag) {
         if (!s.contains("tool") || !s["tool"].is_string()) continue;
         std::string tool = s["tool"].get<std::string>();
         if (tool.empty() || !known.count(tool)) continue;   // 跳过未知工具
+        if (!task.project_mode && kProjectOnly.count(tool)) continue;
         valid.push_back(s);
     }
     if (valid.empty()) return false;
@@ -674,6 +817,19 @@ void Agent::execute(Task& task) {
         ++executed;
         run_step(task, *step, ctx);
         flush(task);
+        // 工程修改：计划生成成功后必须由用户确认 Diff 才能应用
+        if (task.project_mode && step->tool == "project_plan" &&
+            step->status == "done" && !task.confirmed) {
+            task.status = "waiting_confirm";
+            task.summary = "修改计划已生成（" +
+                           std::to_string(step->data.value("patch_count", 0)) + " 处补丁 / " +
+                           std::to_string(step->data.value("new_file_count", 0)) +
+                           " 个新文件），请查看 Diff 后确认应用";
+            emit(task, "await_confirm", step->id, "等待用户确认修改计划",
+                 step->data.value("apply_preview", json()));
+            flush(task);
+            return;
+        }
     }
 }
 
@@ -697,6 +853,16 @@ void Agent::run_step(Task& task, Step& step, json& ctx) {
     // 内核内置步骤：需求解析
     if (step.tool == "require_parse") {
         step.status = "done";
+        if (task.project_mode) {
+            step.output = "工程：" + task.spec.value("project_name", "project") +
+                          "\nMCU：" + task.mcu + "（" + task.platform + "）" +
+                          "\n构建体系：" + task.spec.value("build_system", "unknown") +
+                          "\n修改需求：" + task.input;
+            step.data = task.spec;
+            emit(task, "step_done", step.id, "现有工程分析完成",
+                 {{"summary", "工程 " + task.spec.value("project_name", "") + " / " + task.mcu}});
+            return;
+        }
         step.output = render_spec(task);
         step.data = task.spec;
         emit(task, "step_done", step.id, "需求解析完成",
@@ -732,6 +898,12 @@ void Agent::run_step(Task& task, Step& step, json& ctx) {
             step.files = r.files;
             step.data = r.data;
             update_ctx(step, ctx, r);
+            if (task.project_mode) {
+                if (step.tool == "project_scan") task.spec["project_index"] = r.data;
+                else if (step.tool == "project_plan") task.spec["edit_plan"] = r.data;
+                else if (step.tool == "project_apply") task.spec["apply_result"] = r.data;
+                else if (step.tool == "project_export") task.spec["export"] = r.data;
+            }
             emit_tool_events(task, step, r.data);
             emit(task, "step_done", step.id, step.title,
                  {{"summary", first_line(r.output)}});
@@ -782,7 +954,32 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
         step.args["platform"] = task.platform;
         step.args["mcu"] = task.mcu;
         step.args["task_id"] = task.id;
-        step.args["codefiles"] = ctx.value("codefiles", json::array());
+        if (task.project_mode) {
+            // 编译修改后的工作副本，使用受控 arm-direct 构建
+            std::map<std::string, std::string> files =
+                read_project_text("output/" + task.id + "/work");
+            json arr = json::array();
+            for (const auto& kv : files)
+                arr.push_back({{"name", kv.first}, {"content", kv.second}});
+            step.args["codefiles"] = arr;
+            step.args["strategy"] = "arm-direct";
+        } else {
+            step.args["codefiles"] = ctx.value("codefiles", json::array());
+        }
+    } else if (step.tool == "project_scan" || step.tool == "project_plan") {
+        step.args["task_id"] = task.id;
+        step.args["project_dir"] = "output/" + task.project_id + "/input";
+        if (step.tool == "project_plan") step.args["instruction"] = task.input;
+    } else if (step.tool == "project_apply") {
+        step.args["task_id"] = task.id;
+        step.args["project_dir"] = "output/" + task.project_id + "/input";
+        step.args["work_dir"] = "output/" + task.id + "/work";
+        step.args["instruction"] = task.input;
+    } else if (step.tool == "project_export") {
+        step.args["task_id"] = task.id;
+        step.args["work_dir"] = "output/" + task.id + "/work";
+        step.args["project_name"] = task.spec.value("project_name", "project");
+        step.args["instruction"] = task.input;
     } else if (step.tool == "build_error_analyze") {
         step.args["task_id"] = task.id;
         step.args["codefiles"] = ctx.value("codefiles", json::array());
@@ -861,6 +1058,8 @@ bool Agent::classify_retryable(const std::string& tool, const std::string& err) 
 }
 
 bool Agent::replan(Task& task) {
+    // 工程修改任务的步骤是固定的，失败即失败，不做 DAG 重规划
+    if (task.project_mode) return false;
     // 构建失败是确定性的：compile_invoker 内部已完成「编译→诊断→AI 修复→重新编译」
     // 的有限重试，重新规划只会用同一份代码重复失败，因此不再触发。
     for (const auto& s : task.steps)
@@ -1011,8 +1210,17 @@ void Agent::summarize(Task& task) {
         return;
     }
     task.status = "done";
-    task.summary = "已完成，共 " + std::to_string(task.steps.size()) +
-                   " 个步骤，成品见 output/" + task.id + "/project.zip";
+    if (task.project_mode) {
+        int changed = 0;
+        if (task.spec.contains("apply_result") && task.spec["apply_result"].is_object() &&
+            task.spec["apply_result"].contains("changed_files"))
+            changed = (int)task.spec["apply_result"]["changed_files"].size();
+        task.summary = "工程修改完成：修改 " + std::to_string(changed) +
+                       " 个文件，交付物见 output/" + task.id + "/project.zip";
+    } else {
+        task.summary = "已完成，共 " + std::to_string(task.steps.size()) +
+                       " 个步骤，成品见 output/" + task.id + "/project.zip";
+    }
 
     // 把真实构建验证结论写进任务摘要（等级如实标注，绝不夸大）
     for (const auto& s : task.steps) {

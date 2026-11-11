@@ -36,7 +36,7 @@ Web 前端（DAG 可视化 + 事件流 + 成品预览 + ZIP 下载）
         ▼
 C++ 调度内核（自研核心）
   规划器 ──▶ 调度器 ──▶ 工具执行器
-  (需求解析) (DAG拓扑层) (12 个插件)
+  (需求解析) (DAG拓扑层) (16 个插件)
   事件溯源存储 · 沙箱 · 会话记忆
         │                │
         ▼                ▼
@@ -44,6 +44,9 @@ C++ 调度内核（自研核心）
         │
         ▼
   真实构建引擎（arm-none-eabi-gcc + STM32CubeF1）→ ELF/HEX/BIN/MAP
+        │
+        ▼
+  现有工程导入 → 确定性代码理解 → 最小补丁 → Diff 确认 → 编译 → 交付/回滚
 ```
 
 核心是**自实现的「规划 → 执行」主循环**（对应大作业红线）：
@@ -52,7 +55,7 @@ C++ 调度内核（自研核心）
 3. **拓扑调度**：按层执行，维护步骤间数据上下文
 4. **事件溯源**：每步产生事件（step_start / tool_call / step_done / step_fail），落盘供回放
 
-## 三、工具插件（12 个，覆盖读/算/产）
+## 三、工具插件（16 个，覆盖读/算/产）
 
 | 工具 | 类别 | 说明 |
 |------|------|------|
@@ -64,6 +67,10 @@ C++ 调度内核（自研核心）
 | `bom_generator` | 产 | 生成带参考价的 BOM 物料清单 |
 | `compile_invoker` | 算 | **真实交叉编译**：启动文件+链接脚本+HAL 驱动，产出 ELF/HEX/BIN/MAP，失败自动 AI 修复重编译 |
 | `build_error_analyze` | 算 | 解析构建日志：错误文件/行号/类型/代码上下文 + 大模型根因分析 |
+| `project_scan` | 读 | 扫描导入工程：文件索引 / include 依赖 / 函数符号 / 外设使用 / 构建体系 |
+| `project_plan` | 算 | 为现有工程生成最小跨文件补丁计划 + Diff（不写工程） |
+| `project_apply` | 产 | 确认后把补丁应用到工作副本，输出变更清单 |
+| `project_export` | 产 | 导出修改后工程 ZIP、Diff、变更清单与修改报告 |
 | `project_assemble` | 产 | 组装 PlatformIO/HAL 工程目录 |
 | `file_writer` | 产 | 沙箱写入工程文件 + 打包 ZIP |
 | `report_exporter` | 产 | 生成执行回放 HTML 报告 |
@@ -124,12 +131,14 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 ├── src/
 │   ├── common.h      # 类型、工具接口、DAG 步骤、事件结构
 │   ├── periph.h/.cpp # 外设组件库 + 平台适配接口 + 组合生成器
+│   ├── project.h/.cpp # 现有工程导入 / 代码理解 / 补丁与 Diff
 │   ├── build.h/.cpp  # 构建引擎（工具链探测/真实编译/诊断/产物/AI 修复/回滚）
 │   ├── tools.cpp     # 板卡库 + 12 个工具 + ZIP 打包
 │   ├── agent.h/.cpp  # 内核（需求解析/DAG规划/反馈闭环调度/事件溯源/LLM）
 │   └── main.cpp      # HTTP 服务（含构建进度/报告/产物接口）
 ├── frontend/index.html
 ├── data/sample.ioc   # 示例配置文件（供 file_reader 演示）
+├── data/sample_project/  # 「导入现有工程 → AI 修改」验收样例工程
 ├── config.json       # 端口与 LLM 配置
 ├── build.sh          # 一键编译
 └── output/           # 成品输出（运行时生成）
@@ -139,7 +148,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 
 | 要求 | 落实 |
 |------|------|
-| 不少于 4 个工具，覆盖读/算/产 | 12 个工具 |
+| 不少于 4 个工具，覆盖读/算/产 | 16 个工具 |
 | 执行过程可见 | 前端 DAG + 步骤 + 事件流实时展示，构建进度/错误数/修复轮次独立视图 |
 | 一句话 → 成品 | 两个 Demo 现场演示，产物含 ELF/HEX/BIN/MAP |
 | 通过 API key 接入大模型 | config.json + 降级机制 |
@@ -297,16 +306,61 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 | 按键中断切换 LED | `exti_toggle` | gpio_out + gpio_in + exti | ✅ | 2952 B / 1592 B |
 | 按键 + LED + USART1 状态输出 | `exti_toggle_report` | + usart | ✅ | 7764 B / 2144 B |
 
-## 十五、测试
+## 十六、现有工程导入与 AI 跨文件修改
+
+### 1. 工程导入
+
+- 支持**本地目录**或 **ZIP** 导入；工程复制到 `output/<project_id>/input`，**原目录只读**、不会被直接改写
+- ZIP 先解析中央目录并校验每个条目名：拒绝绝对路径、盘符、`..` 穿越；解压后再次校验落盘路径；文件数 ≤3000、总大小 ≤100MB
+- 自动识别：MCU、构建体系（cmake / stm32cubeide / keil / makefile / platformio）、源码/头文件/构建配置、include 依赖、函数与宏符号、外设使用
+
+### 2. 理解引擎（确定性优先）
+
+`src/project.h/.cpp` 提供不依赖大模型的静态分析：文件索引、`#include` 依赖（相对目录 + 头文件目录按文件名唯一解析）、函数/宏符号（含文件与行号）、外设使用统计。这些结果作为大模型上下文，**跨文件关系不靠模型猜测**。
+
+### 3. 修改流程
+
+```
+扫描工程 → 生成修改计划（补丁 + 新文件）→ 校验 → Diff → 用户确认 → 应用 → 真实编译 → 导出
+```
+
+- 补丁为 `find/replace` 片段，逐字校验且必须唯一；拒绝整文件重写（覆盖比例 >90% 拒绝）、非法新文件路径、超量修改（≤8 文件/12 补丁/6 新文件）
+- 计划校验失败时**自动修正 2 轮**（回传失败原因与相关文件原文）
+- **确认前不写工程**：计划阶段只在内存中计算 Diff；确认后才创建 `work/` 工作副本并应用补丁
+- 不合理需求**确定性拒绝**（换芯片/平台、删除工程、烧录、描述过短），任务失败且工程零改动
+
+### 4. 交付与回滚
+
+| 交付物 | 位置 / 接口 |
+|--------|-------------|
+| 修改后工程 ZIP | `output/<task>/project.zip`，`GET /api/zip/:id` |
+| Diff | `output/<task>/diff.patch`，`GET /api/task/:id/diff` |
+| 变更清单 | `output/<task>/CHANGES.md`，`GET /api/task/:id/changes` |
+| 修改报告 | `output/<task>/MODIFY_REPORT.md`，`GET /api/task/:id/report` |
+| 编译结果 | `output/<task>/build/`（复用真实构建引擎） |
+| 回滚 | `POST /api/task/:id/revert`，工作副本恢复为导入快照并删除修改版 ZIP/报告 |
+
+### 5. 验收实测
+
+样例工程 `data/sample_project`（CMake + HAL，LED 500ms 闪烁）：
+
+- 需求："在我现有 STM32F103 工程中增加按键控制 LED……并通过串口输出状态"
+- 结果：计划 6 个文件（2 处补丁 + 4 个新文件）→ 确认 → 修改 5 个文件 → **真实编译通过（artifacts，Flash 3860B / RAM 1664B）**
+- 原有 `LED_Toggle`/`led.c` 未被破坏；新增按键与 USART 模块
+- 故意输入"把工程改成 ESP32 并删除所有文件"→ 任务失败并说明限制，工程未被修改
+
+## 十七、测试
 
 | 测试 | 位置 | 说明 |
 |------|------|------|
 | 单元测试 | `tests/test_core.cpp` | DAG 格式校验 / 循环依赖检测 / 错误分类（14 用例） |
 | 集成测试 | `tests/integration_test.py` | 完整链路 + 异常场景（15 用例） |
-| 构建引擎测试 | `tests/test_build.cpp` | 工具链探测 / 真实编译产物 / 错误定位 / 修复重编译 / 缺链接脚本 / 缺工具链 / CMake 策略 / 真实大模型修复（52 用例，`--llm` 触发联网） |
+| 构建引擎测试 | `tests/test_build.cpp` | 工具链探测 / 真实编译产物 / 错误定位 / 修复重编译 / 缺链接脚本 / 缺工具链 / CMake 策略 / 真实大模型修复（53 用例，`--llm` 触发联网） |
 | 外设组件测试 | `tests/test_periph.cpp` | 组件库 / 需求→组件 / 三场景真实编译 / 引脚·复用·中断·时钟冲突 / USART2·多定时器（80 用例） |
+| 工程理解测试 | `tests/test_project.cpp` | 导入复制 / ZIP 穿越防护 / 符号与 include / Diff / 补丁校验 / 不合理需求拦截 / 修改后编译（36 用例） |
 | 构建验收测试 | `tests/build_acceptance.py` | 端到端真实构建、产物下载、验证等级、Arduino 诚实降级（35 用例） |
 | 外设验收测试 | `tests/periph_acceptance.py` | 三场景端到端 + 组件库接口 + ZIP/产物 + 旧模板回归（92 用例） |
+| 工程修改验收测试 | `tests/project_acceptance.py` | 导入 → 计划/Diff → 确认 → 编译 → 交付 → 回滚 → 不合理需求 → ZIP 导入（48 用例） |
 | Agent 闭环测试 | `tests/agent_build_fix_test.py` | 故障注入→AI 修复；工具链缺失→任务必须失败（11 用例，自动拉起独立服务进程） |
 
 运行方式：
@@ -315,16 +369,21 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_core.cpp -o tests/test_core.exe && ./tests/test_core.exe
 
 # 构建引擎测试（加 --llm 会真实调用大模型验证修复闭环）
-g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/periph.cpp -o tests/test_build.exe -lws2_32 -lwinhttp
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/periph.cpp src/project.cpp -o tests/test_build.exe -lws2_32 -lwinhttp
 ./tests/test_build.exe --llm
 
 # 外设组件测试（含三场景真实编译）
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_periph.cpp src/periph.cpp src/build.cpp src/llm.cpp -o tests/test_periph.exe -lws2_32 -lwinhttp
 ./tests/test_periph.exe
 
+# 工程理解 / 修改测试
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_project.cpp src/project.cpp src/build.cpp src/llm.cpp -o tests/test_project.exe -lws2_32 -lwinhttp
+./tests/test_project.exe
+
 # 集成 / 验收测试（先启动服务 ./minibuddy.exe）
 python tests/integration_test.py
 python tests/build_acceptance.py
 python tests/periph_acceptance.py
+python tests/project_acceptance.py
 python tests/agent_build_fix_test.py     # 自动在 8090/8091 端口拉起独立服务
 ```

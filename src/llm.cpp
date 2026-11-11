@@ -356,6 +356,30 @@ std::optional<json> LlmClient::repair_build(const json& files, const json& diagn
     return chat(kRepairPrompt, user);
 }
 
+// ---------- 现有工程：跨文件修改计划 ----------
+const char* kEditPlanPrompt = R"(你是 STM32 嵌入式工程的代码修改助手。下面给出工程结构、关键符号与源码，以及用户的修改需求。
+请输出最小改动的 JSON 计划，只输出 JSON 对象，不要 markdown 围栏或解释文字。格式：
+{"supported":true,"analysis":"方案与根因（一句话）","risk":"风险（可为空）",
+ "files":["涉及的文件"],
+ "patches":[{"file":"Core/Src/main.c","find":"从文件中逐字复制的原片段","replace":"替换后的代码","reason":"原因"}],
+ "new_files":[{"path":"Core/Inc/app_key.h","content":"完整文件内容","reason":"原因"}]}
+规则：
+1. 只做满足需求的最小改动，禁止整文件重写，禁止修改与需求无关的代码；
+2. find 必须从给定源码中逐字复制（含缩进），且在文件中唯一；
+3. 需要新增模块时用 new_files，路径为工程内相对路径，只允许 .c/.h/.cpp/.hpp；
+4. 保留原有业务逻辑（例如已有的 LED 闪烁逻辑不能被删除）；
+5. 若构建配置使用通配符收集源文件（如 file(GLOB ... *.c)），新增 .c 文件不需要修改构建配置；
+6. 最多涉及 8 个文件、12 个 patch、6 个新文件；
+7. 需求超出 STM32F1 工程能力（换芯片/平台、删除工程、烧录等）时输出：
+   {"supported":false,"reason":"具体限制说明"})";
+
+std::optional<json> LlmClient::plan_edits(const std::string& instruction,
+                                          const std::string& context) {
+    if (instruction.empty() || context.empty()) return std::nullopt;
+    std::string user = "## 用户需求\n" + instruction + "\n\n" + context;
+    return chat(kEditPlanPrompt, user);
+}
+
 // ---------- 硬件故障诊断 ----------
 const char* kDiagnosePrompt = R"(你是嵌入式硬件调试诊断专家。用户描述了单片机系统的故障现象，同时给出了一个候选原因列表。
 请基于故障现象，输出一个 JSON 对象，不要多余文字。字段：

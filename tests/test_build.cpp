@@ -1,6 +1,6 @@
 // ============================================================
 // 构建引擎测试（真实执行，不是 mock）
-//   编译：g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/periph.cpp -o tests/test_build.exe -lwinhttp -lws2_32
+//   编译：g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/periph.cpp src/project.cpp -o tests/test_build.exe -lwinhttp -lws2_32
 //   运行：tests/test_build.exe            仅跑确定性用例（不调用大模型）
 //         tests/test_build.exe --llm      额外跑「真实大模型修复」用例（需要 config.json 中的 key）
 //
@@ -337,10 +337,12 @@ int main(int argc, char** argv) {
     std::cout << "\n[T7] 构建分析工具（build_error_analyze）\n";
     {
         ToolRegistry reg;
-        check(reg.names().size() == 12, "工具注册表含 12 个工具",
+        check(reg.names().size() == 16, "工具注册表含 16 个工具",
               std::to_string(reg.names().size()));
         Tool* an = reg.get("build_error_analyze");
         check(an != nullptr, "build_error_analyze 已注册");
+        check(reg.get("project_scan") != nullptr && reg.get("project_apply") != nullptr,
+              "工程修改工具已注册");
         if (an) {
             ToolResult ar = an->run(json{{"task_id", "test_build_fail"}, {"use_llm", false}});
             check(ar.ok, "分析工具可解析失败构建日志", one_line(ar.error));

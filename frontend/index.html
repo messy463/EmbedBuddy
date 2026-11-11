@@ -476,6 +476,7 @@
     <div class="nav-item" data-view="steps"><span class="ico">☰</span><span class="txt">步骤与事件</span></div>
     <div class="nav-item" data-view="result"><span class="ico">◇</span><span class="txt">成品</span></div>
     <div class="nav-item" data-view="build"><span class="ico">⚙</span><span class="txt">构建验证</span></div>
+    <div class="nav-item" data-view="project"><span class="ico">✎</span><span class="txt">工程修改</span></div>
     <div class="nav-item" data-view="datasheet"><span class="ico">◈</span><span class="txt">原理图助手</span></div>
     <div class="nav-item" data-view="resources"><span class="ico">🔗</span><span class="txt">资源导航</span></div>
     <div class="nav-item" data-view="debug"><span class="ico">⌕</span><span class="txt">调试诊断</span></div>
@@ -545,6 +546,33 @@
     <!-- 视图：构建验证 -->
     <div class="view" id="view-build">
       <div id="build-view"></div>
+    </div>
+
+    <!-- 视图：工程修改 -->
+    <div class="view" id="view-project">
+      <div class="panel">
+        <div class="panel-title">导入现有 STM32 工程</div>
+        <div class="row" style="margin-top:0">
+          <input id="proj-path" placeholder="本地工程目录，例如 data/sample_project"
+                 style="flex:1;border:1.5px solid var(--border);border-radius:10px;padding:10px 13px;font-size:13px;font-family:inherit;outline:none;background:var(--surface-2);color:var(--text)">
+          <button class="btn btn-primary" id="proj-import">导入目录</button>
+        </div>
+        <div class="row">
+          <input type="file" id="proj-zip" accept=".zip" style="font-size:12.5px;color:var(--text-2)">
+          <button class="btn" id="proj-zip-import">导入 ZIP</button>
+        </div>
+        <div id="proj-info" style="margin-top:10px"></div>
+      </div>
+
+      <div class="panel" id="proj-modify-panel" style="display:none">
+        <div class="panel-title">用一句话修改工程</div>
+        <textarea id="proj-instruction" placeholder="例如：在我现有 STM32F103 工程中增加按键控制 LED 的功能，每次按下改变 LED 状态，同时通过串口输出状态。"></textarea>
+        <div class="row">
+          <button class="btn btn-primary" id="proj-submit">分析并生成修改计划</button>
+          <button class="chip" data-pi="增加按键控制 LED，每次按下翻转 LED 状态，并通过 USART1 输出当前状态">示例：按键 + 串口</button>
+        </div>
+        <div id="proj-plan" style="margin-top:12px"></div>
+      </div>
     </div>
 
     <!-- 视图：原理图助手 -->
@@ -704,7 +732,10 @@
     clearTimeout(timer);
     fetch('/api/task/' + taskId).then(r => r.json()).then(task => {
       currentTask = task;
-      if (task.status === 'waiting_confirm') { showConfirmModal(taskId, task.summary || '检测到危险操作'); runBtn.disabled = false; return; }
+      if (task.status === 'waiting_confirm') {
+        if (task.project_mode) { showProjectPlan(task); runBtn.disabled = false; return; }
+        showConfirmModal(taskId, task.summary || '检测到危险操作'); runBtn.disabled = false; return;
+      }
       renderProgress(task);
       renderStepNav(task.steps || []);
       renderDAG(task.steps || []);
@@ -714,7 +745,8 @@
       refreshBuild(taskId);          // 实时构建进度（编译期间也能看到）
       if (task.status === 'done') {
         statusEl.textContent = '完成：' + (task.summary || '');
-        renderResult(task); runBtn.disabled = false; loadMemory();
+        if (task.project_mode) renderProjectResult(task); else renderResult(task);
+        runBtn.disabled = false; loadMemory();
         refreshBuild(taskId, true);
         return;
       }
@@ -723,6 +755,12 @@
         statusEl.textContent = (task.status === 'cancelled' ? '已取消：' : '失败：') + (task.summary || '');
         runBtn.disabled = false;
         refreshBuild(taskId, true);
+        if (task.project_mode) {
+          $('result').innerHTML = '<div class="panel"><div class="result-head"><h2>工程修改未执行</h2>' +
+            '<span class="vb-badge vb-fail">' + (task.status === 'cancelled' ? '已取消' : '已拒绝 / 失败') + '</span></div>' +
+            '<div style="color:var(--red);font-size:13px">' + esc(task.summary || '') + '</div>' +
+            '<div class="empty" style="margin-top:8px">工程未被修改。</div></div>';
+        }
         return;
       }
       timer = setTimeout(() => poll(taskId), 400);
@@ -1092,6 +1130,140 @@
       html += '<div class="panel"><div class="panel-title">构建日志（尾部）</div><pre style="max-height:320px;overflow:auto;font-size:11.5px;white-space:pre-wrap">' + esc(r.log_tail) + '</pre></div>';
     }
     el.innerHTML = html;
+  }
+
+  // ============ 工程修改（导入现有工程） ============
+  let currentProjectId = null, currentProjectTask = null;
+
+  async function importProject(path) {
+    if (!path) { alert('请输入工程目录路径'); return; }
+    $('proj-info').innerHTML = '<div class="empty">正在导入并分析工程…</div>';
+    try {
+      const res = await fetch('/api/project/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) });
+      const d = await res.json();
+      if (!d.ok) { $('proj-info').innerHTML = '<div class="empty">导入失败：' + esc(d.error || '') + '</div>'; return; }
+      currentProjectId = d.project_id;
+      renderProjectInfo(d.info || {});
+      $('proj-modify-panel').style.display = 'block';
+      switchView('project');
+    } catch (e) { $('proj-info').innerHTML = '<div class="empty">导入失败：' + esc(e.message) + '</div>'; }
+  }
+
+  function renderProjectInfo(info) {
+    const files = info.files || [], syms = info.symbols || [];
+    let html = '<div class="build-meta">' +
+      '<div>工程：<b>' + esc(info.name || '-') + '</b></div>' +
+      '<div>MCU：<b>' + esc(info.mcu || '-') + '</b></div>' +
+      '<div>构建体系：<b>' + esc(info.build_system || '-') + '</b></div>' +
+      '<div>文件：<b>' + files.length + '</b> 个 · 符号 <b>' + syms.length + '</b> 个</div>' +
+      '</div>';
+    html += '<div style="font-size:12px;color:var(--text-3);margin-top:8px">' +
+      files.slice(0, 12).map(f => '<code>' + esc(f.path) + '</code>').join(' · ') +
+      (files.length > 12 ? ' …' : '') + '</div>';
+    $('proj-info').innerHTML = html;
+  }
+
+  async function importProjectZip(file) {
+    if (!file) { alert('请选择 ZIP 文件'); return; }
+    $('proj-info').innerHTML = '<div class="empty">正在上传并解压工程…</div>';
+    const fd = new FormData();
+    fd.append('file', file);
+    try {
+      const res = await fetch('/api/project/import', { method: 'POST', body: fd });
+      const d = await res.json();
+      if (!d.ok) { $('proj-info').innerHTML = '<div class="empty">导入失败：' + esc(d.error || '') + '</div>'; return; }
+      currentProjectId = d.project_id;
+      renderProjectInfo(d.info || {});
+      $('proj-modify-panel').style.display = 'block';
+      switchView('project');
+    } catch (e) { $('proj-info').innerHTML = '<div class="empty">导入失败：' + esc(e.message) + '</div>'; }
+  }
+
+  async function submitProjectTask() {
+    if (!currentProjectId) { alert('请先导入工程'); return; }
+    const instruction = $('proj-instruction').value.trim();
+    if (!instruction) { alert('请输入修改需求'); return; }
+    $('proj-plan').innerHTML = '<div class="empty">正在分析工程并生成修改计划…</div>';
+    try {
+      const res = await fetch('/api/project/' + currentProjectId + '/task', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instruction })
+      });
+      const d = await res.json();
+      if (!d.ok) { $('proj-plan').innerHTML = '<div class="empty">提交失败：' + esc(d.error || '') + '</div>'; return; }
+      currentProjectTask = d.task_id;
+      switchView('pipeline');
+      poll(d.task_id);
+    } catch (e) { $('proj-plan').innerHTML = '<div class="empty">提交失败：' + esc(e.message) + '</div>'; }
+  }
+
+  async function showProjectPlan(task) {
+    currentProjectTask = task;
+    const plan = (task.spec && task.spec.edit_plan) || {};
+    let diff = '';
+    try { diff = await (await fetch('/api/task/' + task.id + '/diff')).text(); } catch (e) {}
+    const files = plan.files || [];
+    let html = '<div class="panel"><div class="result-head"><h2>修改计划（待确认）</h2>' +
+      '<span class="vb-badge vb-warn">尚未应用</span></div>';
+    html += '<div class="build-meta"><div>涉及文件：<b>' + files.length + '</b></div>' +
+      '<div>补丁：<b>' + (plan.patch_count || 0) + '</b> 处</div>' +
+      '<div>新增文件：<b>' + (plan.new_file_count || 0) + '</b> 个</div></div>';
+    if (plan.analysis) html += '<div style="margin:8px 0;font-size:13px"><b>方案：</b>' + esc(plan.analysis) + '</div>';
+    if (plan.risk) html += '<div style="color:var(--amber);font-size:12.5px">风险：' + esc(plan.risk) + '</div>';
+    html += '<div style="margin-top:8px;font-size:12.5px">' + files.map(f => '<code>' + esc(f) + '</code>').join(' · ') + '</div>';
+    html += '<div class="panel-title" style="margin-top:14px">修改前后 Diff</div>' +
+      '<pre style="max-height:420px;overflow:auto;font-size:11.5px;white-space:pre">' + esc(diff) + '</pre>';
+    html += '<div class="row" style="justify-content:flex-end"><button class="btn-ghost" id="plan-cancel">取消</button>' +
+      '<button class="btn btn-primary" id="plan-confirm">确认应用并编译</button></div></div>';
+    $('proj-plan').innerHTML = html;
+    switchView('project');
+    $('plan-confirm').onclick = async () => {
+      $('plan-confirm').disabled = true;
+      await fetch('/api/confirm/' + task.id, { method: 'POST' });
+      $('proj-plan').innerHTML = '<div class="empty">已确认，正在应用修改并编译…</div>';
+      switchView('pipeline');
+      poll(task.id);
+    };
+    $('plan-cancel').onclick = async () => {
+      await fetch('/api/cancel/' + task.id, { method: 'POST' });
+      $('proj-plan').innerHTML = '<div class="empty">已取消，工程未被修改</div>';
+    };
+  }
+
+  function renderProjectResult(task) {
+    const spec = task.spec || {};
+    const applied = spec.apply_result || {};
+    const exp = spec.export || {};
+    const comp = (task.steps || []).find(s => s.tool === 'compile_invoker');
+    const changed = applied.changed_files || [];
+    let html = '<div class="panel"><div class="result-head"><h2>工程修改结果</h2>' +
+      verifyChip(comp && comp.data) + '<span class="vb-badge vb-skip">未烧录 · 未真机验证</span>';
+    if (exp.zip_path) html += '<a class="dl" href="/api/zip/' + esc(task.id) + '">⬇ 下载工程 ZIP</a>';
+    html += '<a class="dl" href="/api/task/' + esc(task.id) + '/diff" target="_blank">查看 Diff</a>';
+    html += '<a class="dl" href="/api/task/' + esc(task.id) + '/changes" target="_blank">变更清单</a>';
+    html += '<a class="dl" href="/api/task/' + esc(task.id) + '/report" target="_blank">修改报告</a>';
+    html += '<span class="dl" id="dl-revert">撤销修改</span>';
+    html += '</div>';
+    html += '<div class="build-meta"><div>修改文件：<b>' + changed.length + '</b> 个</div>' +
+      '<div>补丁：<b>' + (applied.patch_count || 0) + '</b> 处</div>' +
+      '<div>新增文件：<b>' + (applied.new_file_count || 0) + '</b> 个</div></div>';
+    if (applied.analysis) html += '<div style="margin:8px 0;font-size:13px"><b>方案：</b>' + esc(applied.analysis) + '</div>';
+    html += '<div style="margin-top:8px"><b style="font-size:13px">变更文件</b><ul style="font-size:12.5px;margin:6px 0 0;padding-left:20px">' +
+      changed.map(f => '<li>' + esc(f) + '</li>').join('') + '</ul></div></div>';
+    if (comp && comp.data && comp.data.verification) {
+      html += '<div class="panel"><div class="panel-title">编译验证摘要</div>' +
+        '<div class="build-meta"><div>等级：<b>' + esc(comp.data.level_label || '') + '</b></div>' +
+        '<div>尝试：<b>' + (comp.data.attempts || 0) + '</b> 次</div></div>' +
+        meterHtml('Flash', comp.data.flash) + meterHtml('RAM', comp.data.ram) + '</div>';
+    }
+    $('result').innerHTML = html;
+    if ($('dl-revert')) $('dl-revert').addEventListener('click', async () => {
+      if (!confirm('确认撤销本次修改？工程将恢复为导入时的快照。')) return;
+      const r = await (await fetch('/api/task/' + task.id + '/revert', { method: 'POST' })).json();
+      statusEl.textContent = r.ok ? '已撤销修改，工程恢复为导入快照' : '撤销失败';
+      if (r.ok) $('result').innerHTML = '<div class="panel"><div class="panel-title">已撤销修改</div>' +
+        '<div class="empty">工作副本已恢复为导入快照，修改版 ZIP/报告已删除。</div></div>';
+    });
   }
 
   function buildTree(paths) {
@@ -1533,6 +1705,14 @@
       $('llm-badge').classList.toggle('on', cfg.enabled && cfg.has_key);
     } catch (e) {}
   }
+
+  // ============ 工程修改：导入入口 ============
+  $('proj-import').addEventListener('click', () => importProject($('proj-path').value.trim()));
+  $('proj-zip-import').addEventListener('click', () => importProjectZip($('proj-zip').files[0]));
+  $('proj-submit').addEventListener('click', submitProjectTask);
+  document.querySelectorAll('[data-pi]').forEach(b => b.addEventListener('click', () => {
+    $('proj-instruction').value = b.dataset.pi;
+  }));
 
   init();
 </script>

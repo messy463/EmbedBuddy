@@ -1,6 +1,7 @@
 #include "common.h"
 #include "build.h"
 #include "periph.h"
+#include "project.h"
 #include "llm.h"
 #include <cmath>
 #include <sstream>
@@ -1308,6 +1309,9 @@ public:
         opt.platform = platform;
         opt.mcu = mcu;
         opt.max_fix_rounds = 3;
+        // 导入工程走受控 arm-direct 构建（工程自带的启动文件/链接脚本会被优先使用）
+        if (args.contains("strategy") && args["strategy"].is_string())
+            opt.strategy_override = args["strategy"].get<std::string>();
         if (const char* e = std::getenv("MINIBUDDY_ARM_TOOLCHAIN"))
             if (*e) opt.toolchain_dir = e;
         if (const char* e = std::getenv("MINIBUDDY_CUBE_FW_F1"))
@@ -1775,6 +1779,399 @@ public:
 };
 
 // ============================================================
+// 工程修改工具（仅在导入现有工程的任务中使用）
+// ============================================================
+namespace {
+
+std::string pj_read(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return "";
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+bool pj_write(const std::string& path, const std::string& content) {
+    std::error_code ec;
+    fs::path p(path);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.write(content.data(), (std::streamsize)content.size());
+    return f.good();
+}
+
+json pj_read_json(const std::string& path) {
+    std::string s = pj_read(path);
+    if (s.empty()) return json();
+    try { return json::parse(s); } catch (...) { return json(); }
+}
+
+} // namespace
+
+// ------------------------------------------------------------
+// project_scan：工程索引与代码理解
+// ------------------------------------------------------------
+class ProjectScanTool : public Tool {
+public:
+    std::string name() const override { return "project_scan"; }
+    std::string description() const override {
+        return "扫描导入的现有工程：文件索引、include 依赖、函数/宏符号、外设使用、构建体系（仅工程修改任务）";
+    }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string dir = args.value("project_dir", "");
+        std::string task_id = args.value("task_id", "");
+        if (dir.empty()) { r.ok = false; r.error = "缺少工程目录"; return r; }
+        ProjectIndex idx = scan_project(dir);
+        if (idx.files.empty()) {
+            r.ok = false;
+            r.error = "工程中没有可分析的文件：" + dir;
+            return r;
+        }
+        json full = idx.to_json();
+        if (!task_id.empty())
+            pj_write("output/" + task_id + "/index.json", full.dump(2));
+        // 状态里只返回摘要，避免轮询负载过大
+        json data = full;
+        if (data["files"].size() > 200) {
+            json arr = json::array();
+            int n = 0;
+            for (const auto& f : data["files"]) { if (n++ >= 200) break; arr.push_back(f); }
+            data["files"] = arr;
+            data["files_total"] = (int)idx.files.size();
+        }
+        if (data["symbols"].size() > 120) {
+            json arr = json::array();
+            int n = 0;
+            for (const auto& s : data["symbols"]) { if (n++ >= 120) break; arr.push_back(s); }
+            data["symbols"] = arr;
+            data["symbols_total"] = (int)idx.symbols.size();
+        }
+        r.data = data;
+        r.output = idx.summary();
+        return r;
+    }
+};
+
+// ------------------------------------------------------------
+// project_plan：生成跨文件修改计划 + Diff（不写工程）
+// ------------------------------------------------------------
+class ProjectPlanTool : public Tool {
+public:
+    std::string name() const override { return "project_plan"; }
+    std::string description() const override {
+        return "基于工程索引与大模型生成最小跨文件补丁计划，计算修改前后 Diff（仅工程修改任务）";
+    }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string task_id = args.value("task_id", "");
+        std::string dir = args.value("project_dir", "");
+        std::string instruction = args.value("instruction", "");
+        if (task_id.empty() || dir.empty() || instruction.empty()) {
+            r.ok = false;
+            r.error = "缺少 task_id / project_dir / instruction";
+            return r;
+        }
+        if (!LlmClient::enabled()) {
+            r.ok = false;
+            r.error = "大模型未启用，无法为现有工程生成修改计划";
+            return r;
+        }
+        ProjectIndex idx = scan_project(dir);
+        auto files = read_project_text(dir);
+        if (files.empty()) {
+            r.ok = false;
+            r.error = "工程中没有可读取的源码文件";
+            return r;
+        }
+        // 确定性拦截：换平台 / 删除工程 / 烧录等不合理需求
+        std::string limit_reason;
+        if (!instruction_allowed(instruction, idx, limit_reason)) {
+            r.ok = false;
+            r.error = limit_reason;
+            r.output = "拒绝修改：" + limit_reason;
+            r.data = {{"supported", false}, {"reason", limit_reason}};
+            pj_write("output/" + task_id + "/plan/plan.json", r.data.dump(2));
+            pj_write("output/" + task_id + "/plan/plan.md",
+                     "# 修改计划\n\n拒绝执行：" + limit_reason + "\n");
+            return r;
+        }
+        std::string ctx = project_context_for_llm(idx, files);
+        EditPlan plan;
+        std::string err;
+        bool plan_ok = false;
+        auto try_plan = [&](const std::string& extra_ctx) -> bool {
+            auto resp = LlmClient::plan_edits(instruction, ctx + extra_ctx);
+            if (!resp) { err = "大模型未返回有效的修改计划（网络或格式问题）"; return false; }
+            EditPlan p;
+            std::string e;
+            if (!parse_edit_plan(*resp, p, e)) { err = "修改计划解析失败：" + e; return false; }
+            if (!p.supported) { plan = p; return true; }   // 明确拒绝也是有效结果
+            if (!validate_edit_plan(p, files, e)) { err = e; return false; }
+            plan = p;
+            return true;
+        };
+        plan_ok = try_plan("");
+        for (int retry = 0; retry < 2 && !plan_ok; ++retry) {
+            std::string feedback;
+            feedback += "\n\n## 上一次修改计划被拒绝\n原因：" + err +
+                        "\n请重新输出完整 JSON 计划：find 必须逐字复制下面文件内容中的片段，且只做必要的最小修改。\n";
+            // 附带常见出错文件的完整内容，帮助模型精确复述
+            for (const auto& bf : idx.build_files) {
+                auto it = files.find(bf);
+                if (it != files.end())
+                    feedback += "\n### 文件: " + bf + "\n```\n" + it->second.substr(0, 6000) + "\n```\n";
+            }
+            auto it_main = files.find("Core/Src/main.c");
+            if (it_main != files.end())
+                feedback += "\n### 文件: Core/Src/main.c\n```c\n" +
+                            it_main->second.substr(0, 6000) + "\n```\n";
+            plan_ok = try_plan(feedback);
+        }
+        if (!plan_ok) {
+            r.ok = false;
+            r.error = err;
+            r.output = "生成修改计划失败：" + err;
+            return r;
+        }
+        std::string base = "output/" + task_id + "/plan/";
+        if (!plan.supported) {
+            pj_write(base + "plan.json", plan.to_json().dump(2));
+            pj_write(base + "plan.md", "# 修改计划\n\n不支持该需求：" + plan.reason + "\n");
+            r.ok = false;
+            r.error = plan.reason;
+            r.data = plan.to_json();
+            r.output = "拒绝修改：" + plan.reason;
+            return r;
+        }
+        if (!validate_edit_plan(plan, files, err)) {
+            r.ok = false;
+            r.error = "修改计划校验失败：" + err;
+            r.data = plan.to_json();
+            return r;
+        }
+        // 计算修改后的文件集合与 Diff（不落盘到工程）
+        auto after = files;
+        json report;
+        if (!apply_edit_plan(after, plan, err, &report)) {
+            r.ok = false;
+            r.error = "修改计划无法应用：" + err;
+            return r;
+        }
+        std::string diff = build_diff(files, after);
+        pj_write(base + "plan.json", plan.to_json().dump(2));
+        pj_write(base + "diff.patch", diff);
+        pj_write(base + "plan.md",
+                 "# 修改计划\n\n" + plan.analysis + "\n\n" + plan.summary() + "\n");
+        r.data = plan.to_json();
+        r.data["apply_preview"] = report;
+        r.data["diff"] = utf8_prefix(diff, 20000);
+        r.data["diff_path"] = base + "diff.patch";
+        r.data["plan_path"] = base + "plan.json";
+        r.data["patch_count"] = (int)plan.patches.size();
+        r.data["new_file_count"] = (int)plan.new_files.size();
+        std::ostringstream os;
+        os << "修改计划：涉及 " << plan.files.size() << " 个文件，补丁 "
+           << plan.patches.size() << " 处，新增文件 " << plan.new_files.size() << " 个\n";
+        if (!plan.analysis.empty()) os << "方案：" << plan.analysis << "\n";
+        if (!plan.risk.empty()) os << "风险：" << plan.risk << "\n";
+        os << "Diff 已生成（" << diff.size() << " 字节），等待确认后应用";
+        r.output = os.str();
+        return r;
+    }
+};
+
+// ------------------------------------------------------------
+// project_apply：应用补丁到工作副本
+// ------------------------------------------------------------
+class ProjectApplyTool : public Tool {
+public:
+    std::string name() const override { return "project_apply"; }
+    std::string description() const override {
+        return "把已确认的修改计划应用到工程工作副本，输出变更清单（仅工程修改任务）";
+    }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string task_id = args.value("task_id", "");
+        std::string input_dir = args.value("project_dir", "");
+        std::string work_dir = args.value("work_dir", "");
+        if (task_id.empty() || input_dir.empty() || work_dir.empty()) {
+            r.ok = false;
+            r.error = "缺少 task_id / project_dir / work_dir";
+            return r;
+        }
+        std::string plan_path = "output/" + task_id + "/plan/plan.json";
+        json pj = pj_read_json(plan_path);
+        if (!pj.is_object()) {
+            r.ok = false;
+            r.error = "找不到修改计划（请先生成计划）";
+            return r;
+        }
+        EditPlan plan;
+        std::string err;
+        if (!parse_edit_plan(pj, plan, err)) {
+            r.ok = false;
+            r.error = "修改计划解析失败：" + err;
+            return r;
+        }
+        if (!plan.supported) {
+            r.ok = false;
+            r.error = plan.reason;
+            return r;
+        }
+        auto files = read_project_text(input_dir);
+        json report;
+        if (!apply_edit_plan(files, plan, err, &report)) {
+            r.ok = false;
+            r.error = "应用补丁失败：" + err;
+            return r;
+        }
+        if (!copy_project_dir(input_dir, work_dir, err)) {
+            r.ok = false;
+            r.error = "创建工作副本失败：" + err;
+            return r;
+        }
+        for (const auto& f : report.value("changed_files", json::array())) {
+            std::string rel = f.get<std::string>();
+            auto it = files.find(rel);
+            if (it == files.end()) continue;
+            if (!write_project_file(work_dir, rel, it->second, err)) {
+                r.ok = false;
+                r.error = "写入修改文件失败：" + err;
+                return r;
+            }
+        }
+        json changes = json{{"task_id", task_id},
+                            {"changed_files", report["changed_files"]},
+                            {"patch_count", report["patch_count"]},
+                            {"new_file_count", report["new_file_count"]},
+                            {"analysis", plan.analysis},
+                            {"instruction", args.value("instruction", "")}};
+        pj_write("output/" + task_id + "/changes.json", changes.dump(2));
+        std::ostringstream md;
+        md << "# 代码变更清单\n\n";
+        md << "- 需求：" << args.value("instruction", "") << "\n";
+        md << "- 修改文件：" << report["changed_files"].size() << " 个\n";
+        if (!plan.analysis.empty()) md << "- 方案：" << plan.analysis << "\n";
+        md << "\n| 文件 | 补丁 | 说明 |\n|---|---|---|\n";
+        for (const auto& p : plan.patches) {
+            md << "| " << p.file << " | 修改 | " << p.reason << " |\n";
+        }
+        for (const auto& n : plan.new_files) {
+            md << "| " << n.path << " | 新增 | " << n.reason << " |\n";
+        }
+        pj_write("output/" + task_id + "/CHANGES.md", md.str());
+        r.data = changes;
+        r.data["work_dir"] = work_dir;
+        r.output = "已应用补丁：" + std::to_string(plan.patches.size()) + " 处，新增文件 " +
+                   std::to_string(plan.new_files.size()) + " 个，工作副本位于 " + work_dir;
+        return r;
+    }
+};
+
+// ------------------------------------------------------------
+// project_export：打包修改后的工程 + 修改报告
+// ------------------------------------------------------------
+class ProjectExportTool : public Tool {
+public:
+    std::string name() const override { return "project_export"; }
+    std::string description() const override {
+        return "导出修改后的工程 ZIP、Diff、变更清单与修改报告（仅工程修改任务）";
+    }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string task_id = args.value("task_id", "");
+        std::string work_dir = args.value("work_dir", "");
+        std::string project_name = args.value("project_name", "project");
+        std::string instruction = args.value("instruction", "");
+        if (task_id.empty() || work_dir.empty()) {
+            r.ok = false;
+            r.error = "缺少 task_id / work_dir";
+            return r;
+        }
+        std::error_code ec;
+        if (!fs::is_directory(work_dir, ec)) {
+            r.ok = false;
+            r.error = "工程工作副本不存在：" + work_dir;
+            return r;
+        }
+        std::vector<std::pair<std::string, std::string>> files;
+        for (fs::recursive_directory_iterator it(work_dir, ec), end; it != end; it.increment(ec)) {
+            if (!it->is_regular_file()) continue;
+            std::string rel = fs::relative(it->path(), work_dir, ec).generic_string();
+            if (ec) continue;
+            std::string content = pj_read(it->path().string());
+            if (content.size() > 2u * 1024 * 1024) continue;
+            files.emplace_back(rel, content);
+        }
+        if (files.empty()) { r.ok = false; r.error = "工作副本为空，无法导出"; return r; }
+        std::string zip = make_zip(files);
+        std::string zip_path = "output/" + task_id + "/project.zip";
+        if (!pj_write(zip_path, zip)) { r.ok = false; r.error = "写入 ZIP 失败"; return r; }
+
+        // 变更清单 / diff
+        json changes = pj_read_json("output/" + task_id + "/changes.json");
+        std::string diff = pj_read("output/" + task_id + "/plan/diff.patch");
+        pj_write("output/" + task_id + "/diff.patch", diff);
+        std::string changes_md = pj_read("output/" + task_id + "/CHANGES.md");
+
+        // 编译结果
+        json build = pj_read_json("output/" + task_id + "/build/build_report.json");
+
+        std::ostringstream rep;
+        rep << "# 工程修改报告\n\n";
+        rep << "- 工程：" << project_name << "\n";
+        rep << "- 需求：" << instruction << "\n";
+        rep << "- 修改文件：" << (changes.contains("changed_files")
+                                   ? (int)changes["changed_files"].size() : 0) << " 个\n";
+        rep << "- 补丁：" << changes.value("patch_count", 0) << " 处，新增文件 "
+            << changes.value("new_file_count", 0) << " 个\n\n";
+        rep << "## 修改方案\n\n" << changes.value("analysis", "") << "\n\n";
+        rep << "## 变更清单\n\n";
+        if (changes.contains("changed_files")) {
+            for (const auto& f : changes["changed_files"])
+                rep << "- " << f.get<std::string>() << "\n";
+        }
+        rep << "\n## 编译验证\n\n";
+        if (build.is_object() && build.contains("verification")) {
+            rep << "- 结论：" << (build.value("success", false) ? "通过" : "未通过")
+                << "（" << build.value("level_label", "") << "）\n";
+            rep << "- 构建尝试：" << build.value("attempts", 0) << " 次，AI 修复 "
+                << build.value("fix_rounds", 0) << " 轮\n";
+            if (build.contains("flash") && build["flash"].is_object())
+                rep << "- Flash：" << build["flash"].value("used", 0LL) << " B / "
+                    << build["flash"].value("limit", 0LL) << " B\n";
+            if (build.contains("ram") && build["ram"].is_object())
+                rep << "- RAM：" << build["ram"].value("used", 0LL) << " B / "
+                    << build["ram"].value("limit", 0LL) << " B\n";
+            rep << "- 烧录：未执行；真机验证：未执行\n";
+        } else {
+            rep << "（未找到构建报告）\n";
+        }
+        rep << "\n## 代码变更（Diff 摘要）\n\n```diff\n"
+            << utf8_prefix(diff, 6000) << "\n```\n";
+        rep << "\n## 回滚\n\n"
+            << "- 修改前快照：`output/<project>/input`\n"
+            << "- 接口：`POST /api/project/<project_id>/revert`\n";
+        std::string report_path = "output/" + task_id + "/MODIFY_REPORT.md";
+        pj_write(report_path, rep.str());
+        (void)changes_md;
+
+        r.data = {{"zip_path", zip_path}, {"zip_size", (long long)zip.size()},
+                  {"file_count", (int)files.size()},
+                  {"report_path", report_path},
+                  {"diff_path", "output/" + task_id + "/diff.patch"},
+                  {"changes_path", "output/" + task_id + "/CHANGES.md"},
+                  {"build_ok", build.value("success", false)},
+                  {"level", build.value("level", "")}};
+        r.output = "已导出工程：" + std::to_string(files.size()) + " 个文件，" +
+                   std::to_string(zip.size()) + " 字节；报告与 Diff 已生成";
+        return r;
+    }
+};
+
+// ============================================================
 // 工具注册表
 // ============================================================
 ToolRegistry::ToolRegistry() {
@@ -1790,6 +2187,10 @@ ToolRegistry::ToolRegistry() {
     add(std::make_shared<BuildErrorAnalyzeTool>());
     add(std::make_shared<DebugDiagnoseTool>());
     add(std::make_shared<BomGeneratorTool>());
+    add(std::make_shared<ProjectScanTool>());
+    add(std::make_shared<ProjectPlanTool>());
+    add(std::make_shared<ProjectApplyTool>());
+    add(std::make_shared<ProjectExportTool>());
 }
 void ToolRegistry::add(std::shared_ptr<Tool> t) { tools_[t->name()] = t; }
 Tool* ToolRegistry::get(const std::string& name) {

@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <set>
 #include <system_error>
+#include <chrono>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -397,6 +398,130 @@ int main() {
         }
         res.set_header("Content-Disposition", "attachment; filename=" + name);
         res.set_content(data, "application/octet-stream");
+    });
+
+    // ---------- 现有工程导入与修改 ----------
+    svr.Post("/api/project/import", [&](const httplib::Request& req, httplib::Response& res) {
+        std::string source;
+        bool is_zip = false;
+        if (req.is_multipart_form_data() && req.form.has_file("file")) {
+            auto file = req.form.get_file("file");
+            if (file.content.empty()) {
+                res.status = 400;
+                res.set_content(json{{"ok", false}, {"error", "上传文件为空"}}.dump(),
+                                "application/json; charset=utf-8");
+                return;
+            }
+            fs::create_directories("uploads");
+            auto ts = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch()).count();
+            source = "uploads/import_" + std::to_string(ts) + ".zip";
+            std::ofstream ofs(source, std::ios::binary);
+            ofs.write(file.content.data(), (std::streamsize)file.content.size());
+            ofs.close();
+            is_zip = true;
+        } else {
+            json body;
+            try { body = json::parse(req.body); } catch (...) {
+                res.status = 400;
+                res.set_content(json{{"ok", false}, {"error", "bad json"}}.dump(),
+                                "application/json; charset=utf-8");
+                return;
+            }
+            source = body.value("path", "");
+            is_zip = body.value("zip", false);
+            if (source.empty()) {
+                res.status = 400;
+                res.set_content(json{{"ok", false},
+                                     {"error", "请提供工程目录路径或上传 ZIP"}}.dump(),
+                                "application/json; charset=utf-8");
+                return;
+            }
+            std::string low = source;
+            for (auto& c : low) c = (char)std::tolower((unsigned char)c);
+            if (!is_zip && low.size() > 4 && low.substr(low.size() - 4) == ".zip") is_zip = true;
+        }
+        json info;
+        std::string id = agent.import_project(source, is_zip, info);
+        if (id.empty()) {
+            res.status = 422;
+            res.set_content(json{{"ok", false},
+                                 {"error", info.value("error", "工程导入失败")}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        res.set_content(json{{"ok", true}, {"project_id", id}, {"info", info}}.dump(),
+                        "application/json; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/project/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        json info = agent.project_info(req.matches[1].str());
+        if (info.contains("error")) res.status = 404;
+        res.set_content(info.dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Post(R"(/api/project/([a-zA-Z0-9_]+)/task)", [&](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try { body = json::parse(req.body); } catch (...) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", "bad json"}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        std::string instruction = body.value("instruction", "");
+        if (instruction.find_first_not_of(" \t\r\n") == std::string::npos) {
+            res.status = 400;
+            res.set_content(json{{"ok", false}, {"error", "instruction required"}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        std::string task_id = agent.submit_project(req.matches[1].str(), instruction);
+        if (task_id.empty()) {
+            res.status = 404;
+            res.set_content(json{{"ok", false}, {"error", "project not found"}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        res.set_content(json{{"ok", true}, {"task_id", task_id}}.dump(),
+                        "application/json; charset=utf-8");
+    });
+
+    // 修改计划 Diff / 变更清单 / 修改报告
+    svr.Get(R"(/api/task/([a-zA-Z0-9_]+)/diff)", [](const httplib::Request& req, httplib::Response& res) {
+        std::string id = req.matches[1].str();
+        std::string data = read_file("output/" + id + "/diff.patch");
+        if (data.empty()) data = read_file("output/" + id + "/plan/diff.patch");
+        if (data.empty()) {
+            res.status = 404;
+            res.set_content("diff not found", "text/plain; charset=utf-8");
+            return;
+        }
+        res.set_content(data, "text/plain; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/task/([a-zA-Z0-9_]+)/changes)", [](const httplib::Request& req, httplib::Response& res) {
+        std::string data = read_file("output/" + req.matches[1].str() + "/CHANGES.md");
+        if (data.empty()) {
+            res.status = 404;
+            res.set_content("changes not found", "text/plain; charset=utf-8");
+            return;
+        }
+        res.set_content(data, "text/markdown; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/task/([a-zA-Z0-9_]+)/report)", [](const httplib::Request& req, httplib::Response& res) {
+        std::string data = read_file("output/" + req.matches[1].str() + "/MODIFY_REPORT.md");
+        if (data.empty()) {
+            res.status = 404;
+            res.set_content("report not found", "text/plain; charset=utf-8");
+            return;
+        }
+        res.set_content(data, "text/markdown; charset=utf-8");
+    });
+
+    svr.Post(R"(/api/task/([a-zA-Z0-9_]+)/revert)", [&](const httplib::Request& req, httplib::Response& res) {
+        bool ok = agent.revert_project(req.matches[1].str());
+        res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
     });
 
     std::cout << "MiniEmbedBuddy listening on http://localhost:" << port << std::endl;

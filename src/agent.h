@@ -17,6 +17,11 @@ public:
     ~Agent();
 
     std::string submit(const std::string& input);
+    // ---- 现有工程导入与修改 ----
+    std::string import_project(const std::string& source, bool is_zip, json& info);
+    json project_info(const std::string& project_id);
+    std::string submit_project(const std::string& project_id, const std::string& instruction);
+    bool revert_project(const std::string& task_id);   // 撤销修改（恢复导入快照）
     bool confirm(const std::string& task_id);  // 危险操作二次确认后继续执行
     bool cancel(const std::string& task_id);   // 取消任务（异步安全）
     json status(const std::string& task_id);
@@ -27,6 +32,7 @@ public:
 
 private:
     void run(Task task);
+    void build_project_dag(Task& task);   // 工程修改任务步骤
     void understand(Task& task);   // 需求解析：识别 MCU/外设/逻辑/参数
     void plan(Task& task);         // LLM 规划优先，规则引擎降级
     bool build_llm_dag(Task& task, const json& dag);  // 用 LLM 输出的 DAG 构建步骤
@@ -57,6 +63,8 @@ private:
     ToolRegistry tools_;
     std::mutex mtx_;
     std::map<std::string, Task> tasks_;
+    std::map<std::string, json> projects_;   // project_id -> 工程元信息
+    std::atomic<int> proj_seq_{0};
     std::vector<json> memory_;     // 会话记忆（任务摘要）
     std::atomic<int> seq_{0};
     std::mutex queue_mtx_;

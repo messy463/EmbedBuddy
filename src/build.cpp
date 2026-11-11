@@ -1339,7 +1339,10 @@ namespace {
 OneBuild build_arm_direct(const Toolchain& tc, const FirmwarePackage& fw,
                           const BuildOptions& opt, const fs::path& wd,
                           const SourceFiles& sources, std::string& log,
-                          const std::function<void(const std::string&, int, int)>& progress) {
+                          const std::function<void(const std::string&, int, int)>& progress,
+                          const std::string& project_ld,
+                          const std::string& project_startup,
+                          const std::string& project_system) {
     OneBuild b;
     auto t0 = now_ms();
     long long flash_limit = 0, ram_limit = 0;
@@ -1397,15 +1400,16 @@ OneBuild build_arm_direct(const Toolchain& tc, const FirmwarePackage& fw,
         objs.push_back(obj);
     }
 
-    // 2) 系统初始化 + 启动文件
+    // 2) 系统初始化 + 启动文件（优先使用工程自带的文件）
     {
         std::string obj = "obj/90_system.o";
+        std::string src_name = project_system.empty() ? "system_stm32f1xx.c" : project_system;
         std::vector<std::string> args = common;
         args.push_back("-c");
-        args.push_back("system_stm32f1xx.c");
+        args.push_back(src_name);
         args.push_back("-o");
         args.push_back(obj);
-        log += "\n[compile] system_stm32f1xx.c\n[cmd] " + format_cmd(gcc, args) + "\n";
+        log += "\n[compile] " + src_name + "\n[cmd] " + format_cmd(gcc, args) + "\n";
         ProcResult pr = run_process(gcc, args, wd.generic_string(),
                                     opt.per_cmd_timeout_ms, opt.max_output_bytes);
         log += pr.joined();
@@ -1419,12 +1423,13 @@ OneBuild build_arm_direct(const Toolchain& tc, const FirmwarePackage& fw,
     }
     {
         std::string obj = "obj/91_startup.o";
+        std::string src_name = project_startup.empty() ? "startup_stm32f103xb.s" : project_startup;
         std::vector<std::string> args = common;
         args.push_back("-c");
-        args.push_back("startup_stm32f103xb.s");
+        args.push_back(src_name);
         args.push_back("-o");
         args.push_back(obj);
-        log += "\n[compile] startup_stm32f103xb.s\n[cmd] " + format_cmd(gcc, args) + "\n";
+        log += "\n[compile] " + src_name + "\n[cmd] " + format_cmd(gcc, args) + "\n";
         ProcResult pr = run_process(gcc, args, wd.generic_string(),
                                     opt.per_cmd_timeout_ms, opt.max_output_bytes);
         log += pr.joined();
@@ -1476,9 +1481,10 @@ OneBuild build_arm_direct(const Toolchain& tc, const FirmwarePackage& fw,
 
     // 4) 链接
     {
+        std::string ld_name = project_ld.empty() ? "STM32F103XB_FLASH.ld" : project_ld;
         std::vector<std::string> args = {
             "-mcpu=cortex-m3", "-mthumb",
-            "-T", "STM32F103XB_FLASH.ld",
+            "-T", ld_name,
             "--specs=nano.specs", "--specs=nosys.specs",
             "-Wl,--gc-sections", "-Wl,--print-memory-usage",
             "-Wl,-Map=fw.map",
@@ -1696,7 +1702,8 @@ std::string choose_strategy(const BuildOptions& opt, const Toolchain& tc,
     return "none";
 }
 
-void write_scaffold(const fs::path& wd, const FirmwarePackage& fw, SourceFiles& scaffold) {
+void write_scaffold(const fs::path& wd, const FirmwarePackage& fw, SourceFiles& scaffold,
+                    const std::set<std::string>& provided) {
     struct Item { std::string src; std::string dst; };
     const Item items[] = {
         {fw.startup, "startup_stm32f103xb.s"},
@@ -1706,6 +1713,7 @@ void write_scaffold(const fs::path& wd, const FirmwarePackage& fw, SourceFiles& 
     };
     for (const auto& it : items) {
         if (it.src.empty()) continue;
+        if (provided.count(it.dst)) continue;   // 工程自带同名文件 → 不覆盖
         std::string content = read_file(it.src);
         if (content.empty()) continue;
         write_file((wd / it.dst).generic_string(), content);
@@ -1800,11 +1808,30 @@ BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt
                           "stm32f1xx_hal_conf.h", "system_stm32f1xx.c", "BUILD.md"})
         current.erase(n);
 
+    // 工程自带的底层文件（启动文件/链接脚本/系统时钟/HAL 配置）优先使用，
+    // 导入的已有工程不应被 CubeF1 脚手架覆盖
+    std::string project_ld, project_startup, project_system, project_halconf;
+    std::set<std::string> provided_basenames;
+    for (const auto& kv : current) {
+        const std::string& n = kv.first;
+        std::string low = lower(n);
+        std::string base = fs::path(n).filename().string();
+        provided_basenames.insert(base);
+        if (ends_with(low, ".ld")) project_ld = n;
+        if (ends_with(low, ".s") && low.find("startup") != std::string::npos) project_startup = n;
+        if (ends_with(low, "system_stm32f1xx.c")) project_system = n;
+        if (ends_with(low, "stm32f1xx_hal_conf.h")) project_halconf = n;
+    }
+
     std::string log;
     log += "[build] 策略: " + br.strategy + "\n";
     log += "[build] 工具链: " + br.compiler + "\n";
     if (tc.arm_ok()) log += "[build] arm bin: " + tc.dir + "\n";
     log += "[build] 固件包: " + (fw.root.empty() ? std::string("未找到") : fw.root) + "\n";
+    if (!project_ld.empty()) log += "[build] 工程链接脚本: " + project_ld + "\n";
+    if (!project_startup.empty()) log += "[build] 工程启动文件: " + project_startup + "\n";
+    if (!project_system.empty()) log += "[build] 工程系统时钟: " + project_system + "\n";
+    if (!project_halconf.empty()) log += "[build] 工程 HAL 配置: " + project_halconf + "\n";
 
     // 4) 构建循环
     bool success = false;
@@ -1846,7 +1873,7 @@ BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt
                 br.attempt_log.push_back(att);
                 break;
             }
-            write_scaffold(wd, fw, scaffold);
+            write_scaffold(wd, fw, scaffold, provided_basenames);
             // 覆盖生成 BUILD.md
             std::string build_md = scaffold_template(br.compiler,
                                                      fw.root.empty() ? "未找到" : fw.root,
@@ -1862,7 +1889,8 @@ BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt
                                0, 0, n > 0 ? (msg + " (" + std::to_string(i) + "/" + std::to_string(n) + ")") : msg,
                                br.strategy);
             };
-            one = build_arm_direct(tc, fw, opt, wd, current, log, cb);
+            one = build_arm_direct(tc, fw, opt, wd, current, log, cb,
+                                   project_ld, project_startup, project_system);
         } else if (br.strategy == "host-syntax") {
             write_host_stubs(wd, opt.platform == "arduino" || opt.platform == "esp32");
             one = build_host_syntax(tc, opt, wd, current, log);

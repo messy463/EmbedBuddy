@@ -27,6 +27,13 @@
 | GET | `/api/build/:id/log` | 下载构建日志 |
 | GET | `/api/build/:id/report` | 下载验证报告（Markdown） |
 | GET | `/api/artifact/:id/:name` | 下载构建产物（elf/hex/bin/map） |
+| POST | `/api/project/import` | 导入现有工程（目录路径或 ZIP） |
+| GET | `/api/project/:id` | 导入工程信息（文件/符号/外设/构建体系） |
+| POST | `/api/project/:id/task` | 提交对现有工程的修改需求 |
+| GET | `/api/task/:id/diff` | 下载修改前后 Diff |
+| GET | `/api/task/:id/changes` | 下载代码变更清单 |
+| GET | `/api/task/:id/report` | 下载工程修改报告 |
+| POST | `/api/task/:id/revert` | 撤销修改（恢复导入快照） |
 
 ---
 
@@ -75,6 +82,12 @@
 | `spec.logic` | string | 组合逻辑：`blink` / `timer_blink` / `exti_toggle` / `exti_toggle_report` / `poll_toggle` / `pwm_sweep` / `usart_only` |
 | `spec.components` | array | 组件实例 `[{id,name,role,params,pins,resources}]` |
 | `spec.component_issues` | array | 组件校验结果（`{severity,code,message,suggestion}`） |
+| `project_mode` | boolean | 是否为「修改现有工程」任务 |
+| `project_id` | string | 导入工程 ID |
+| `spec.edit_plan` | object | 修改计划（生成后、确认前）：`{supported,analysis,risk,files,patches,new_files,patch_count,new_file_count,diff}` |
+| `spec.apply_result` | object | 应用结果：`{changed_files,patch_count,new_file_count}` |
+| `spec.export` | object | 交付物路径：`{zip_path,report_path,diff_path,changes_path}` |
+| `reverted` | boolean | 是否已撤销修改 |
 | `status` | string | `running` / `waiting_confirm` / `done` |
 | `need_confirm` | boolean | 是否需要危险操作二次确认 |
 | `confirmed` | boolean | 是否已确认 |
@@ -250,6 +263,105 @@ multipart/form-data 上传，字段 `file`（PDF 文件）。
 ```
 
 未配置大模型时返回 `422 {"error": "讲解失败：请先配置并启用大模型"}`。
+
+---
+
+## 现有工程导入与修改
+
+### 1. 导入 `POST /api/project/import`
+
+两种方式：
+
+```json
+{ "path": "data/sample_project" }
+```
+
+或 `multipart/form-data` 上传 `file`（.zip）。
+
+响应：
+
+```json
+{
+  "ok": true,
+  "project_id": "proj_1",
+  "info": {
+    "name": "sample_project", "mcu": "STM32F103C8T6", "platform": "stm32",
+    "build_system": "cmake",
+    "files": [ { "path": "Core/Src/main.c", "kind": "source", "lines": 47 } ],
+    "symbols": [ { "name": "LED_Toggle", "kind": "function",
+                   "file": "Core/Src/led.c", "line": 39 } ],
+    "headers": { "Core/Src/main.c": ["Core/Inc/main.h", "Core/Inc/led.h"] },
+    "peripheral_usage": { "GPIOC": ["Core/Inc/led.h"] }
+  }
+}
+```
+
+ZIP 会先校验条目名（拒绝绝对路径/盘符/`..`），再解压并二次校验落盘路径；非法压缩包返回 `422`。
+
+### 2. 提交修改需求 `POST /api/project/:id/task`
+
+```json
+{ "instruction": "在我现有 STM32F103 工程中增加按键控制 LED 的功能，每次按下改变 LED 状态，同时通过串口输出状态。" }
+```
+
+响应 `{ "ok": true, "task_id": "task_97" }`。
+
+任务流程：`扫描 → 生成计划 →（等待确认）→ 应用 → 编译 → 导出`。
+
+- 计划生成后任务状态为 `waiting_confirm`，`spec.edit_plan` 含分析、涉及文件与 Diff
+- 确认：`POST /api/confirm/:id`；取消：`POST /api/cancel/:id`（工程不会被修改）
+- 推荐先 `GET /api/task/:id/diff` 展示 Diff 再确认
+
+### 3. 交付物
+
+| 接口 | 内容 |
+|------|------|
+| `GET /api/zip/:id` | 修改后工程 ZIP |
+| `GET /api/task/:id/diff` | `diff.patch`（统一 diff） |
+| `GET /api/task/:id/changes` | `CHANGES.md`（变更清单） |
+| `GET /api/task/:id/report` | `MODIFY_REPORT.md`（含编译结论、Flash/RAM、未烧录声明） |
+
+### 4. 撤销修改 `POST /api/task/:id/revert`
+
+把工作副本恢复为导入时的快照，并删除修改版 ZIP 与报告，响应 `{ "ok": true }`。
+
+> 不合理需求（更换芯片/平台、删除工程、烧录、描述过短）会在计划阶段被确定性拒绝：任务 `failed`，`summary` 说明限制，工程目录零改动。
+
+**GET** `/api/peripherals?mcu=STM32F103C8T6`
+
+返回组件库、平台适配能力（真实芯片引脚/复用表，不虚构）：
+
+```json
+{
+  "matched_platform": "stm32f1",
+  "platforms": [
+    { "id": "stm32f1", "name": "STM32F1 系列（HAL）", "implemented": true },
+    { "id": "esp32", "name": "ESP32（预留）", "implemented": false },
+    { "id": "nxp", "name": "NXP（预留）", "implemented": false },
+    { "id": "ti", "name": "TI（预留）", "implemented": false }
+  ],
+  "components": [
+    { "id": "gpio_out", "name": "GPIO 输出", "category": "gpio",
+      "description": "推挽输出，用于 LED、继电器等开关量控制",
+      "requires": [], "defaults": { "active_low": false, "initial": 0 },
+      "resources": ["1 个 GPIO 引脚", "GPIOx 时钟"] },
+    { "id": "exti", "name": "外部中断 EXTI", "category": "interrupt",
+      "requires": ["gpio_in"], "defaults": { "trigger": "rising", "debounce_ms": 20 },
+      "resources": ["EXTI 线（与引脚号相同）", "NVIC 中断通道"] }
+  ],
+  "capabilities": {
+    "platform": "stm32f1", "mcu": "STM32F103C8T6", "core": "Cortex-M3",
+    "flash_kb": 64, "ram_kb": 20, "system_clock_hz": 72000000, "timer_clock_hz": 72000000,
+    "pins": ["PA0", "PA1", "..."],
+    "usart": [ { "instance": "USART1", "tx": "PA9", "rx": "PA10" } ],
+    "pwm": [ { "instance": "TIM2", "channel": 1, "pin": "PA0" } ],
+    "timer_instances": ["TIM2", "TIM3", "TIM4"],
+    "constraints": ["PA13/PA14 为 SWD 调试口，不分配为普通 GPIO", "..."]
+  }
+}
+```
+
+> 组件组合由内核在需求解析阶段完成：`spec.mode="component"`、`spec.components`、`spec.logic`、`spec.assigns` 会随任务状态一并返回。
 
 ---
 

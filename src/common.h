@@ -75,6 +75,8 @@ struct Task {
     std::string summary;
     bool need_confirm = false;   // 是否需要危险操作二次确认
     bool confirmed = false;      // 用户是否已确认
+    bool project_mode = false;   // 是否为"修改现有工程"任务
+    std::string project_id;      // 导入工程 ID（project_mode 时有效）
     std::shared_ptr<std::atomic<bool>> cancel_flag;  // 跨线程取消标志（execute 循环轮询）
     int max_steps = 30;          // 最大执行步骤数（防止无限循环）
     int max_replans = 2;         // 最大重新规划次数

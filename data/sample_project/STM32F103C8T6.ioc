@@ -1,0 +1,15 @@
+#MicroXplorer Configuration settings - do not modify
+File.Version=6
+KeepUserPlacement=false
+Mcu.Family=STM32F1
+Mcu.IP0=NVIC
+Mcu.IP1=RCC
+Mcu.IP2=SYS
+Mcu.Name=STM32F103C8Tx
+Mcu.Package=LQFP48
+Mcu.Pin0=PC13-ANTI_TAMP
+Mcu.UserName=STM32F103C8Tx
+MxCube.Version=6.9.2
+ProjectManager.DeviceId=STM32F103C8Tx
+ProjectManager.ProjectName=sample_stm32f103
+ProjectManager.TargetToolchain=CMake
