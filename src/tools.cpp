@@ -1,0 +1,1619 @@
+#include "common.h"
+#include "llm.h"
+#include <cmath>
+#include <sstream>
+#include <iomanip>
+#include <filesystem>
+#include <fstream>
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <mutex>
+#include <set>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <regex>
+
+namespace mwb {
+
+namespace fs = std::filesystem;
+
+// ============================================================
+// 通用辅助
+// ============================================================
+static std::string replace_all(std::string s, const std::string& from, const std::string& to) {
+    if (from.empty()) return s;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return s;
+}
+
+static std::string html_escape(std::string s) {
+    s = replace_all(std::move(s), "&", "&amp;");
+    s = replace_all(std::move(s), "<", "&lt;");
+    s = replace_all(std::move(s), ">", "&gt;");
+    s = replace_all(std::move(s), "\"", "&quot;");
+    s = replace_all(std::move(s), "'", "&#39;");
+    return s;
+}
+
+static bool ends_with(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+static std::string to_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return s;
+}
+
+static long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// ============================================================
+// 极简 ZIP（store 模式，无压缩）+ CRC32
+// ============================================================
+static uint32_t crc32(const std::string& s) {
+    static std::once_flag flag;
+    static uint32_t table[256];
+    std::call_once(flag, [] {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+    });
+    uint32_t c = 0xFFFFFFFFu;
+    for (unsigned char b : s) c = table[(c ^ b) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+static void put_u16(std::string& out, uint16_t v) {
+    out.push_back((char)(v & 0xFF));
+    out.push_back((char)((v >> 8) & 0xFF));
+}
+static void put_u32(std::string& out, uint32_t v) {
+    out.push_back((char)(v & 0xFF));
+    out.push_back((char)((v >> 8) & 0xFF));
+    out.push_back((char)((v >> 16) & 0xFF));
+    out.push_back((char)((v >> 24) & 0xFF));
+}
+
+static std::string make_zip(const std::vector<std::pair<std::string, std::string>>& files) {
+    std::string zip;
+    std::vector<uint32_t> offsets;
+    for (const auto& [name, content] : files) {
+        offsets.push_back((uint32_t)zip.size());
+        uint32_t crc = crc32(content);
+        put_u32(zip, 0x04034b50);        // local header
+        put_u16(zip, 20);                // version needed
+        put_u16(zip, 0x0800);            // flags: UTF-8
+        put_u16(zip, 0);                 // method: store
+        put_u16(zip, 0);                 // time
+        put_u16(zip, 0x21);              // date 1980-01-01
+        put_u32(zip, crc);
+        put_u32(zip, (uint32_t)content.size());
+        put_u32(zip, (uint32_t)content.size());
+        put_u16(zip, (uint16_t)name.size());
+        put_u16(zip, 0);                 // extra len
+        zip += name;
+        zip += content;
+    }
+    size_t cd_start = zip.size();
+    for (size_t i = 0; i < files.size(); ++i) {
+        const auto& [name, content] = files[i];
+        uint32_t crc = crc32(content);
+        put_u32(zip, 0x02014b50);        // central dir header
+        put_u16(zip, 20);
+        put_u16(zip, 20);
+        put_u16(zip, 0x0800);
+        put_u16(zip, 0);
+        put_u16(zip, 0);
+        put_u16(zip, 0x21);
+        put_u32(zip, crc);
+        put_u32(zip, (uint32_t)content.size());
+        put_u32(zip, (uint32_t)content.size());
+        put_u16(zip, (uint16_t)name.size());
+        put_u16(zip, 0);
+        put_u16(zip, 0);
+        put_u16(zip, 0);
+        put_u16(zip, 0);
+        put_u32(zip, 0);
+        put_u32(zip, offsets[i]);
+        zip += name;
+    }
+    size_t cd_size = zip.size() - cd_start;
+    put_u32(zip, 0x06054b50);            // end of central dir
+    put_u16(zip, 0);
+    put_u16(zip, 0);
+    put_u16(zip, (uint16_t)files.size());
+    put_u16(zip, (uint16_t)files.size());
+    put_u32(zip, (uint32_t)cd_size);
+    put_u32(zip, (uint32_t)cd_start);
+    put_u16(zip, 0);
+    return zip;
+}
+
+// ============================================================
+// 板卡信息库
+// ============================================================
+static const json& board_db() {
+    static const json db = json::parse(R"JSON({
+  "arduino_uno": {
+    "name": "Arduino Uno",
+    "mcu": "ATmega328P",
+    "match": ["arduino", "uno", "atmega328", "avr"],
+    "voltage": "5V",
+    "logic": "5V",
+    "framework": "arduino",
+    "platform": "arduino",
+    "onboard_led": "D13",
+    "digital_pins": ["D0","D1","D2","D3","D4","D5","D6","D7","D8","D9","D10","D11","D12","D13"],
+    "analog_pins": ["A0","A1","A2","A3","A4","A5"],
+    "pwm_pins": ["D3","D5","D6","D9","D10","D11"],
+    "uart": ["D0(RX)", "D1(TX)"],
+    "i2c": ["A4(SDA)", "A5(SCL)"],
+    "spi": ["D11(MOSI)", "D12(MISO)", "D13(SCK)", "D10(SS)"],
+    "notes": ["D0/D1 与串口共用，烧录时勿占用", "A4/A5 为 I2C 默认引脚"]
+  },
+  "stm32f103c8t6": {
+    "name": "STM32F103C8T6 (Blue Pill)",
+    "mcu": "STM32F103C8T6",
+    "match": ["stm32f103", "bluepill", "blue pill", "c8t6", "f103c8"],
+    "voltage": "3.3V",
+    "logic": "3.3V（PB3/PB4/PA15 等少数引脚 5V 容忍）",
+    "framework": "stm32cube",
+    "platform": "stm32",
+    "onboard_led": "PC13",
+    "digital_pins": ["PA0","PA1","PA2","PA3","PA4","PA5","PA6","PA7","PA8","PA9","PA10","PA11","PA12","PA13","PA14","PA15","PB0","PB1","PB3","PB4","PB5","PB6","PB7","PB8","PB9","PB10","PB11","PB12","PB13","PB14","PB15","PC13","PC14","PC15"],
+    "analog_pins": ["PA0","PA1","PA2","PA3","PA4","PA5","PA6","PA7","PB0","PB1"],
+    "pwm_pins": ["PA0","PA1","PA2","PA3","PA6","PA7","PA8","PA9","PA10","PA11","PB0","PB1","PB6","PB7","PB8","PB9"],
+    "uart": ["PA9(TX1)", "PA10(RX1)", "PA2(TX2)", "PA3(RX2)", "PB10(TX3)", "PB11(RX3)"],
+    "i2c": ["PB6(SCL1)", "PB7(SDA1)", "PB10(SCL2)", "PB11(SDA2)"],
+    "spi": ["PA5(SCK1)", "PA6(MISO1)", "PA7(MOSI1)", "PB13(SCK2)", "PB14(MISO2)", "PB15(MOSI2)"],
+    "notes": ["工作电压 3.3V，接 5V 器件需电平转换", "PB3/PB4/PA15 为 JTAG 复用，作普通 GPIO 需重映射", "PC13/PC14/PC15 仅 2MHz 驱动能力"]
+  },
+  "esp32_devkit": {
+    "name": "ESP32 DevKit V1",
+    "mcu": "ESP32",
+    "match": ["esp32", "esp32dev", "devkit"],
+    "voltage": "3.3V",
+    "logic": "3.3V",
+    "framework": "arduino",
+    "platform": "esp32",
+    "onboard_led": "GPIO2",
+    "digital_pins": ["GPIO2","GPIO4","GPIO5","GPIO18","GPIO19","GPIO21","GPIO22","GPIO23","GPIO25","GPIO26","GPIO27","GPIO32","GPIO33"],
+    "analog_pins": ["GPIO32","GPIO33","GPIO34","GPIO35"],
+    "pwm_pins": ["GPIO2","GPIO4","GPIO5","GPIO18","GPIO19","GPIO21","GPIO22","GPIO23","GPIO25","GPIO26","GPIO27"],
+    "uart": ["GPIO1(TX0)", "GPIO3(RX0)"],
+    "i2c": ["GPIO21(SDA)", "GPIO22(SCL)"],
+    "spi": ["GPIO18(SCK)", "GPIO19(MISO)", "GPIO23(MOSI)", "GPIO5(SS)"],
+    "notes": ["工作电压 3.3V，不可将 5V 信号直接接入 GPIO", "GPIO34/35 仅输入，不能作为输出", "GPIO0/2/12/15 等引脚可能影响启动模式"]
+  }
+})JSON");
+    return db;
+}
+
+json find_board(const std::string& mcu) {
+    std::string low = to_lower(mcu);
+    for (const auto& [key, val] : board_db().items()) {
+        for (const auto& m : val["match"]) {
+            if (low.find(to_lower(m.get<std::string>())) != std::string::npos)
+                return val;
+        }
+    }
+    return json();
+}
+
+// ============================================================
+// 工具 1：board_info_query —— 查询板卡
+// ============================================================
+class BoardInfoQueryTool : public Tool {
+public:
+    std::string name() const override { return "board_info_query"; }
+    std::string description() const override { return "查询开发板参数、引脚映射、支持外设"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string mcu = args.value("mcu", "");
+        json board = find_board(mcu);
+        if (board.is_null()) {
+            r.ok = false;
+            r.error = "未识别的板卡型号: " + mcu;
+            return r;
+        }
+        r.data = board;
+        std::ostringstream os;
+        os << "[板卡] " << board["name"].get<std::string>() << "\n";
+        os << "  MCU      : " << board["mcu"].get<std::string>() << "\n";
+        os << "  工作电压 : " << board["voltage"].get<std::string>() << "\n";
+        os << "  逻辑电平 : " << board["logic"].get<std::string>() << "\n";
+        os << "  板载 LED : " << board["onboard_led"].get<std::string>() << "\n";
+        os << "  数字引脚 : " << board["digital_pins"].size() << " 个\n";
+        os << "  模拟引脚 : " << board["analog_pins"].size() << " 个\n";
+        os << "  PWM 引脚 : " << board["pwm_pins"].size() << " 个\n";
+        os << "  UART     : " << join(board["uart"]) << "\n";
+        os << "  I2C      : " << join(board["i2c"]) << "\n";
+        os << "  SPI      : " << join(board["spi"]) << "\n";
+        os << "  注意     :\n";
+        for (auto& n : board["notes"]) os << "    - " << n.get<std::string>() << "\n";
+        r.output = os.str();
+        return r;
+    }
+private:
+    static std::string join(const json& arr) {
+        std::string s;
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (i) s += ", ";
+            s += arr[i].get<std::string>();
+        }
+        return s;
+    }
+};
+
+// ============================================================
+// 工具 2：pin_validate —— 引脚冲突与硬件风险校验
+// ============================================================
+class PinValidateTool : public Tool {
+public:
+    std::string name() const override { return "pin_validate"; }
+    std::string description() const override { return "引脚冲突校验、复用冲突与电压/驱动风险检查"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string mcu = args.value("mcu", "");
+        json board = find_board(mcu);
+        if (board.is_null()) {
+            r.ok = false;
+            r.error = "未识别的板卡型号: " + mcu;
+            return r;
+        }
+        json assigns = args.value("assigns", json::array());
+
+        json results = json::array();
+        std::map<std::string, std::string> used;   // pin -> 外设名
+        std::map<std::string, std::string> special; // pin -> 复用功能
+
+        // 构建复用功能映射
+        for (auto& s : board.value("uart", json::array()))
+            special[pin_of(s.get<std::string>())] = "UART";
+        for (auto& s : board.value("i2c", json::array()))
+            special[pin_of(s.get<std::string>())] = "I2C";
+        for (auto& s : board.value("spi", json::array()))
+            special[pin_of(s.get<std::string>())] = "SPI";
+
+        for (auto& a : assigns) {
+            std::string name = a.value("name", "?");
+            std::string pin = a.value("pin", "");
+            std::string load = to_lower(a.value("load", "low"));
+            std::string voltage = a.value("voltage", "");
+            json item = {{"name", name}, {"pin", pin}};
+
+            // 1) 引脚合法性
+            if (pin.empty()) {
+                item["level"] = "warn";
+                item["msg"] = name + " 未指定引脚，需确认";
+                results.push_back(item);
+                continue;
+            }
+            // 2) 冲突检查
+            if (used.count(pin)) {
+                item["level"] = "error";
+                item["msg"] = "引脚冲突：" + pin + " 已被 " + used[pin] + " 占用";
+                results.push_back(item);
+                continue;
+            }
+            used[pin] = name;
+            // 3) 复用冲突
+            if (special.count(pin)) {
+                item["level"] = "warn";
+                item["msg"] = pin + " 为 " + special[pin] + " 复用引脚，作普通 GPIO 需注意重映射";
+                results.push_back(item);
+                continue;
+            }
+            // 4) 电压风险
+            std::string logic = board.value("logic", "");
+            if (!voltage.empty() && logic.find(voltage) == std::string::npos &&
+                !voltage.empty() && voltage != board.value("voltage", "")) {
+                item["level"] = "warn";
+                item["msg"] = name + " 电压 " + voltage + " 与板卡逻辑 " + logic + " 不匹配，需电平转换";
+                results.push_back(item);
+                continue;
+            }
+            // 5) 功率负载
+            if (load == "high") {
+                item["level"] = "warn";
+                item["msg"] = name + " 为大功率/感性负载，GPIO 不可直接驱动，需三极管/MOSFET + 续流二极管";
+                results.push_back(item);
+                continue;
+            }
+            item["level"] = "ok";
+            item["msg"] = name + " @ " + pin + " 校验通过";
+            results.push_back(item);
+        }
+
+        r.data = results;
+        std::ostringstream os;
+        int n_ok = 0, n_warn = 0, n_err = 0;
+        for (auto& it : results) {
+            std::string lv = it.value("level", "ok");
+            if (lv == "ok") n_ok++;
+            else if (lv == "warn") n_warn++;
+            else n_err++;
+            os << "[" << (lv == "ok" ? "OK" : lv == "warn" ? "WARN" : "ERROR")
+               << "] " << it["msg"].get<std::string>() << "\n";
+        }
+        os << "\n校验结果：通过 " << n_ok << "，警告 " << n_warn << "，错误 " << n_err;
+        r.output = os.str();
+        return r;
+    }
+private:
+    static std::string pin_of(const std::string& s) {
+        // "PA9(TX1)" -> "PA9"
+        auto p = s.find('(');
+        return p == std::string::npos ? s : s.substr(0, p);
+    }
+};
+
+// ============================================================
+// 工具 3：firmware_codegen —— 固件代码生成
+// ============================================================
+struct HalPin { std::string port; std::string pin; std::string clk; };
+static HalPin pin_to_hal(const std::string& pin) {
+    std::string p = pin;
+    std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c){ return std::toupper(c); });
+    if (p.empty() || p[0] != 'P') { HalPin h; h.port = "GPIOB"; h.pin = "GPIO_PIN_0"; h.clk = "__HAL_RCC_GPIOB_CLK_ENABLE()"; return h; }
+    char port_ch = p[1];
+    int num = std::stoi(p.substr(2));
+    HalPin h;
+    h.port = std::string("GPIO") + port_ch;
+    h.pin = "GPIO_PIN_" + std::to_string(num);
+    h.clk = "__HAL_RCC_" + h.port + "_CLK_ENABLE()";
+    return h;
+}
+static int arduino_pin(const std::string& pin) {
+    std::string p = pin;
+    std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c){ return std::toupper(c); });
+    if (p.rfind("GPIO", 0) == 0) return std::stoi(p.substr(4));
+    if (p[0] == 'D') return std::stoi(p.substr(1));
+    if (p[0] == 'A') return 14 + std::stoi(p.substr(1));  // A0=14
+    return 13;
+}
+
+class FirmwareCodegenTool : public Tool {
+public:
+    std::string name() const override { return "firmware_codegen"; }
+    std::string description() const override { return "生成单片机 C 代码（外设初始化、主逻辑、传感器驱动）"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string platform = args.value("platform", "stm32");
+        json spec = args.value("spec", json::object());
+        if (platform == "arduino" || platform == "esp32") gen_arduino(r, spec);
+        else gen_stm32(r, spec);
+        return r;
+    }
+
+private:
+    static json find_assign(const json& spec, const std::string& name) {
+        for (auto& a : spec.value("assigns", json::array()))
+            if (a.value("name", "") == name) return a;
+        return json();
+    }
+
+    static void gen_arduino(ToolResult& r, const json& spec) {
+        json assigns = spec.value("assigns", json::array());
+        bool has_dht = false;
+        for (auto& a : assigns) {
+            std::string n = a.value("name", "");
+            if (n == "DHT11") has_dht = true;
+        }
+        std::string led_pin = std::to_string(arduino_pin(find_assign(spec, "led").value("pin", "D13")));
+        long long period_ms = spec.value("params", json::object()).value("period_ms", 500LL);
+
+        std::string code;
+        if (has_dht) {
+            std::string dht = std::to_string(arduino_pin(find_assign(spec, "DHT11").value("pin", "D2")));
+            std::string buz = std::to_string(arduino_pin(find_assign(spec, "buzzer").value("pin", "D3")));
+            double thresh = spec.value("params", json::object()).value("threshold", 35.0);
+            code = R"(#include <DHT.h>
+
+#define DHTPIN   {{DHT}}
+#define DHTTYPE  DHT11
+#define BUZZER   {{BUZ}}
+
+DHT dht(DHTPIN, DHTTYPE);
+
+void setup() {
+    Serial.begin(115200);
+    pinMode(BUZZER, OUTPUT);
+    dht.begin();
+}
+
+void loop() {
+    float t = dht.readTemperature();
+    if (isnan(t)) {
+        Serial.println("DHT11 read failed");
+        delay(1000);
+        return;
+    }
+    Serial.print("Temperature: ");
+    Serial.println(t);
+    if (t > {{THRESH}}) digitalWrite(BUZZER, HIGH);   // 高温报警
+    else                 digitalWrite(BUZZER, LOW);
+    delay(1000);
+}
+)";
+            code = replace_all(code, "{{DHT}}", dht);
+            code = replace_all(code, "{{BUZ}}", buz);
+            std::ostringstream th; th << std::fixed << std::setprecision(1) << thresh;
+            code = replace_all(code, "{{THRESH}}", th.str());
+            r.files.emplace_back("src/main.ino", code);
+            r.output = "已生成 Arduino 工程源码：DHT11 温湿度采集 + 高温蜂鸣器报警";
+        } else {
+            code = R"(const int LED_PIN = {{LED}};
+
+void setup() {
+    pinMode(LED_PIN, OUTPUT);
+}
+
+void loop() {
+    digitalWrite(LED_PIN, HIGH);
+    delay({{MS}});
+    digitalWrite(LED_PIN, LOW);
+    delay({{MS}});
+}
+)";
+            code = replace_all(code, "{{LED}}", led_pin);
+            code = replace_all(code, "{{MS}}", std::to_string(period_ms));
+            r.files.emplace_back("src/main.ino", code);
+            r.output = "已生成 Arduino 工程源码：LED 闪烁";
+        }
+    }
+
+    static void gen_stm32(ToolResult& r, const json& spec) {
+        json assigns = spec.value("assigns", json::array());
+        bool has_dht = false;
+        for (auto& a : assigns) {
+            std::string n = a.value("name", "");
+            if (n == "DHT11") has_dht = true;
+        }
+        if (has_dht) gen_stm32_dht(r, spec);
+        else gen_stm32_led(r, spec);
+    }
+
+    static void gen_stm32_led(ToolResult& r, const json& spec) {
+        HalPin led = pin_to_hal(find_assign(spec, "led").value("pin", "PC13"));
+        long long ms = spec.value("params", json::object()).value("period_ms", 500LL);
+        std::string main_c = R"(#include "stm32f1xx_hal.h"
+
+void SystemClock_Config(void);
+void Error_Handler(void);
+
+#define LED_PORT {{LED_PORT}}
+#define LED_PIN  {{LED_PIN}}
+
+int main(void) {
+    HAL_Init();
+    SystemClock_Config();
+
+    GPIO_InitTypeDef gpio = {0};
+    {{LED_CLK}};
+    gpio.Pin = LED_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(LED_PORT, &gpio);
+
+    while (1) {
+        HAL_GPIO_TogglePin(LED_PORT, LED_PIN);
+        HAL_Delay({{MS}});
+    }
+}
+
+void SystemClock_Config(void) {
+    RCC_OscInitTypeDef osc = {0};
+    RCC_ClkInitTypeDef clk = {0};
+    osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+    osc.HSEState = RCC_HSE_ON;
+    osc.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+    osc.HSIState = RCC_HSI_ON;
+    osc.PLL.PLLState = RCC_PLL_ON;
+    osc.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+    osc.PLL.PLLMUL = RCC_PLL_MUL9;
+    if (HAL_RCC_OscConfig(&osc) != HAL_OK) Error_Handler();
+    clk.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    clk.AHBCLKDivider = RCC_SYSCLK_DIV1;
+    clk.APB1CLKDivider = RCC_HCLK_DIV2;
+    clk.APB2CLKDivider = RCC_HCLK_DIV1;
+    if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_2) != HAL_OK) Error_Handler();
+}
+
+void Error_Handler(void) { __disable_irq(); while (1) {} }
+)";
+        main_c = replace_all(main_c, "{{LED_PORT}}", led.port);
+        main_c = replace_all(main_c, "{{LED_PIN}}", led.pin);
+        main_c = replace_all(main_c, "{{LED_CLK}}", led.clk);
+        main_c = replace_all(main_c, "{{MS}}", std::to_string(ms));
+        r.files.emplace_back("src/main.c", main_c);
+        r.output = "已生成 STM32 HAL 工程源码：LED 闪烁";
+    }
+
+    static void gen_stm32_dht(ToolResult& r, const json& spec) {
+        HalPin dht = pin_to_hal(find_assign(spec, "DHT11").value("pin", "PB0"));
+        HalPin buz = pin_to_hal(find_assign(spec, "buzzer").value("pin", "PB1"));
+        double thresh = spec.value("params", json::object()).value("threshold", 35.0);
+
+        std::string dht_h = R"(#ifndef __DHT11_H
+#define __DHT11_H
+#include "stm32f1xx_hal.h"
+#include <stdint.h>
+
+#define DHT11_GPIO_PORT  {{DHT_PORT}}
+#define DHT11_GPIO_PIN   {{DHT_PIN}}
+
+typedef struct {
+    uint8_t humi_int;
+    uint8_t humi_dec;
+    uint8_t temp_int;
+    uint8_t temp_dec;
+    uint8_t ok;
+} DHT11_Data_t;
+
+DHT11_Data_t DHT11_Read(void);
+#endif
+)";
+        dht_h = replace_all(dht_h, "{{DHT_PORT}}", dht.port);
+        dht_h = replace_all(dht_h, "{{DHT_PIN}}", dht.pin);
+
+        std::string dht_c = R"(#include "dht11.h"
+
+static void DWT_Delay_us(uint32_t us) {
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    uint32_t start = DWT->CYCCNT;
+    uint32_t cycles = us * (SystemCoreClock / 1000000);
+    while ((DWT->CYCCNT - start) < cycles) { }
+}
+
+static void DHT11_SetOut(void) {
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin = DHT11_GPIO_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_OD;   // 开漏，配合上拉实现单总线
+    gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+    HAL_GPIO_Init(DHT11_GPIO_PORT, &gpio);
+}
+
+static void DHT11_SetIn(void) {
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin = DHT11_GPIO_PIN;
+    gpio.Mode = GPIO_MODE_INPUT;
+    gpio.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(DHT11_GPIO_PORT, &gpio);
+}
+
+static uint8_t DHT11_ReadByte(void) {
+    uint8_t val = 0;
+    for (int i = 0; i < 8; ++i) {
+        val <<= 1;
+        uint32_t t = 0;
+        while (HAL_GPIO_ReadPin(DHT11_GPIO_PORT, DHT11_GPIO_PIN) == GPIO_PIN_RESET)
+            if (++t > 100) return 0;
+        DWT_Delay_us(30);
+        if (HAL_GPIO_ReadPin(DHT11_GPIO_PORT, DHT11_GPIO_PIN) == GPIO_PIN_SET) val |= 1;
+        t = 0;
+        while (HAL_GPIO_ReadPin(DHT11_GPIO_PORT, DHT11_GPIO_PIN) == GPIO_PIN_SET)
+            if (++t > 100) break;
+    }
+    return val;
+}
+
+DHT11_Data_t DHT11_Read(void) {
+    DHT11_Data_t d = {0};
+    uint8_t buf[5] = {0};
+    DHT11_SetOut();
+    HAL_GPIO_WritePin(DHT11_GPIO_PORT, DHT11_GPIO_PIN, GPIO_PIN_RESET);
+    HAL_Delay(18);                       // 起始信号拉低 18ms
+    HAL_GPIO_WritePin(DHT11_GPIO_PORT, DHT11_GPIO_PIN, GPIO_PIN_SET);
+    DWT_Delay_us(30);                    // 拉高 30us
+    DHT11_SetIn();
+    if (HAL_GPIO_ReadPin(DHT11_GPIO_PORT, DHT11_GPIO_PIN) == GPIO_PIN_RESET) {
+        uint32_t t = 0;
+        while (HAL_GPIO_ReadPin(DHT11_GPIO_PORT, DHT11_GPIO_PIN) == GPIO_PIN_RESET)
+            if (++t > 200) return d;     // 等待响应低电平
+        t = 0;
+        while (HAL_GPIO_ReadPin(DHT11_GPIO_PORT, DHT11_GPIO_PIN) == GPIO_PIN_SET)
+            if (++t > 200) return d;     // 等待响应高电平
+        for (int i = 0; i < 5; ++i) buf[i] = DHT11_ReadByte();
+        if ((uint8_t)(buf[0] + buf[1] + buf[2] + buf[3]) == buf[4]) {
+            d.ok = 1;
+            d.humi_int = buf[0]; d.humi_dec = buf[1];
+            d.temp_int = buf[2]; d.temp_dec = buf[3];
+        }
+    }
+    return d;
+}
+)";
+
+        std::string main_c = R"(#include "stm32f1xx_hal.h"
+#include "dht11.h"
+#include <stdio.h>
+
+void SystemClock_Config(void);
+void Error_Handler(void);
+
+#define BUZZER_PORT {{BZ_PORT}}
+#define BUZZER_PIN  {{BZ_PIN}}
+#define TEMP_THRESHOLD {{THRESH}}   /* 摄氏度 */
+
+int main(void) {
+    HAL_Init();
+    SystemClock_Config();
+    {{DHT_CLK}};
+    {{BZ_CLK}};
+
+    GPIO_InitTypeDef gpio = {0};
+    gpio.Pin = BUZZER_PIN;
+    gpio.Mode = GPIO_MODE_OUTPUT_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(BUZZER_PORT, &gpio);
+
+    while (1) {
+        DHT11_Data_t d = DHT11_Read();
+        if (d.ok) {
+            float t = d.temp_int + d.temp_dec * 0.1f;
+            if (t > TEMP_THRESHOLD) HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, GPIO_PIN_SET);  /* 报警 */
+            else                    HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, GPIO_PIN_RESET);
+        }
+        HAL_Delay(1000);
+    }
+}
+
+void SystemClock_Config(void) {
+    RCC_OscInitTypeDef osc = {0};
+    RCC_ClkInitTypeDef clk = {0};
+    osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+    osc.HSEState = RCC_HSE_ON;
+    osc.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+    osc.HSIState = RCC_HSI_ON;
+    osc.PLL.PLLState = RCC_PLL_ON;
+    osc.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+    osc.PLL.PLLMUL = RCC_PLL_MUL9;
+    if (HAL_RCC_OscConfig(&osc) != HAL_OK) Error_Handler();
+    clk.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+    clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+    clk.AHBCLKDivider = RCC_SYSCLK_DIV1;
+    clk.APB1CLKDivider = RCC_HCLK_DIV2;
+    clk.APB2CLKDivider = RCC_HCLK_DIV1;
+    if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_2) != HAL_OK) Error_Handler();
+}
+
+void Error_Handler(void) { __disable_irq(); while (1) {} }
+)";
+        std::ostringstream th; th << std::fixed << std::setprecision(1) << thresh;
+        main_c = replace_all(main_c, "{{BZ_PORT}}", buz.port);
+        main_c = replace_all(main_c, "{{BZ_PIN}}", buz.pin);
+        main_c = replace_all(main_c, "{{THRESH}}", th.str());
+        main_c = replace_all(main_c, "{{DHT_CLK}}", dht.clk);
+        main_c = replace_all(main_c, "{{BZ_CLK}}", buz.clk);
+
+        r.files.emplace_back("src/main.c", main_c);
+        r.files.emplace_back("src/dht11.h", dht_h);
+        r.files.emplace_back("src/dht11.c", dht_c);
+        r.output = "已生成 STM32 HAL 工程源码：DHT11 单总线驱动 + 高温蜂鸣器报警";
+    }
+};
+
+// ============================================================
+// 工具 4：project_assemble —— 组装工程目录结构
+// ============================================================
+class ProjectAssembleTool : public Tool {
+public:
+    std::string name() const override { return "project_assemble"; }
+    std::string description() const override { return "组装 PlatformIO/HAL 工程目录结构"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string platform = args.value("platform", "stm32");
+        std::string mcu = args.value("mcu", "");
+        json codefiles = args.value("codefiles", json::array());
+
+        std::string pio;
+        if (platform == "arduino") {
+            pio = "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\n";
+        } else if (platform == "esp32") {
+            pio = "[env:esp32dev]\nplatform = espressif32\nboard = esp32dev\nframework = arduino\n";
+        } else {
+            pio = "[env:bluepill_f103c8]\nplatform = ststm32\nboard = bluepill_f103c8\nframework = stm32cube\n";
+        }
+
+        std::vector<std::pair<std::string, std::string>> out;
+        out.emplace_back("platformio.ini", pio);
+        std::set<std::string> dirs;
+        for (auto& f : codefiles) {
+            std::string name = f["name"].get<std::string>();   // 如 src/main.c
+            std::string content = f["content"].get<std::string>();
+            out.emplace_back(name, content);
+            size_t p = name.rfind('/');
+            if (p != std::string::npos) dirs.insert(name.substr(0, p));
+        }
+
+        for (auto& [n, c] : out) r.files.emplace_back(n, c);
+        r.data["directories"] = dirs;
+        r.data["platform"] = platform;
+
+        std::ostringstream os;
+        os << "工程目录结构（" << (platform == "arduino" || platform == "esp32" ? "Arduino/PlatformIO" : "STM32 HAL/PlatformIO") << "）：\n";
+        os << "├─ platformio.ini\n";
+        for (auto& [n, c] : out) {
+            if (n != "platformio.ini") os << "├─ " << n << "\n";
+        }
+        r.output = os.str();
+        return r;
+    }
+};
+
+// ============================================================
+// 工具 5：hardware_doc_generator —— 接线文档与器件清单
+// ============================================================
+class HardwareDocGeneratorTool : public Tool {
+public:
+    std::string name() const override { return "hardware_doc_generator"; }
+    std::string description() const override { return "生成 wiring.md 接线文档、硬件清单与注意事项"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string mcu = args.value("mcu", "");
+        json board = find_board(mcu);
+        if (board.is_null()) {
+            r.ok = false;
+            r.error = "未识别的板卡型号: " + mcu;
+            return r;
+        }
+        json assigns = args.value("assigns", json::array());
+        json spec = args.value("spec", json::object());
+        double thresh = spec.value("params", json::object()).value("threshold", 35.0);
+
+        std::ostringstream os;
+        os << "# 硬件接线说明（" << board.value("name", mcu) << "）\n\n";
+        os << "## 引脚接线表\n\n| 器件 | 引脚 | 板卡引脚 | 说明 |\n|------|------|---------|------|\n";
+        for (auto& a : assigns) {
+            std::string name = a.value("name", "?");
+            std::string pin = a.value("pin", "");
+            std::string desc = a.value("desc", "");
+            std::string device_pin = a.value("device_pin", "-");
+            os << "| " << name << " | " << device_pin << " | " << pin << " | " << desc << " |\n";
+        }
+        os << "\n## 硬件清单\n\n| 器件 | 数量 | 备注 |\n|------|------|------|\n";
+        for (auto& a : assigns) {
+            std::string name = a.value("name", "?");
+            if (name == "buzzer")
+                os << "| 有源蜂鸣器 | 1 | 需 S8050 三极管驱动 + 1k 基极电阻 + 续流二极管 |\n";
+            else if (name == "DHT11")
+                os << "| DHT11 温湿度模块 | 1 | 3 脚（VCC/DATA/GND），DATA 需 4.7k~10k 上拉 |\n";
+            else if (name == "led")
+                os << "| LED | 1 | 串 220Ω~1k 限流电阻 |\n";
+        }
+        os << "| 杜邦线 | 若干 | - |\n| 面包板 | 1 | 可选 |\n";
+        os << "\n## 注意事项\n\n";
+        for (auto& n : board.value("notes", json::array()))
+            os << "- " << n.get<std::string>() << "\n";
+        os << "- 蜂鸣器/电机等感性负载**不可直接接 GPIO**，须经三极管/MOSFET 驱动并加续流二极管。\n";
+        os << "- DHT11 上电后需稳定 1s 再读取，读取间隔建议 ≥1s。\n";
+        if (thresh > 0) os << "- 温度阈值 " << thresh << " ℃，超过则蜂鸣器报警。\n";
+
+        std::string doc = os.str();
+        r.files.emplace_back("wiring.md", doc);
+        r.output = "已生成 wiring.md 接线文档";
+        return r;
+    }
+};
+
+// ============================================================
+// 工具 6：file_reader —— 读取上传文件
+// ============================================================
+class FileReaderTool : public Tool {
+public:
+    std::string name() const override { return "file_reader"; }
+    std::string description() const override { return "读取用户上传的已有代码/ioc 配置文件"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        json paths = args.value("paths", json::array());
+        std::ostringstream os;
+        int read = 0;
+        for (auto& p : paths) {
+            std::string path = p.get<std::string>();
+            std::ifstream f(path, std::ios::binary);
+            if (!f) { os << "（未找到 " << path << "）\n"; continue; }
+            std::ostringstream ss; ss << f.rdbuf();
+            std::string content = ss.str();
+            r.files.emplace_back(path, content);
+            os << "已读取 " << path << "（" << content.size() << " 字节）\n";
+            read++;
+        }
+        if (read == 0) os << "未检测到上传文件，本次任务基于内置板卡库与需求解析结果继续。\n";
+        r.output = os.str();
+        return r;
+    }
+};
+
+// ============================================================
+// 工具 7：file_writer —— 沙箱写入工程文件 + ZIP 打包
+// ============================================================
+class FileWriterTool : public Tool {
+public:
+    std::string name() const override { return "file_writer"; }
+    std::string description() const override { return "沙箱内写入工程文件并打包 ZIP"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string task_id = args.value("task_id", "demo");
+        json files = args.value("files", json::array());
+
+        std::string base = "output/" + task_id + "/project";
+        std::error_code ec;
+        if (!fs::create_directories(base, ec) && ec) {
+            r.ok = false;
+            r.error = "无法创建工程目录: " + ec.message();
+            return r;
+        }
+
+        std::vector<std::pair<std::string, std::string>> for_zip;
+        std::ostringstream os;
+        os << "文件已写入沙箱 output/" << task_id << "/project/\n";
+        for (auto& f : files) {
+            std::string path = f["name"].get<std::string>();      // 相对路径，如 src/main.c
+            std::string content = f["content"].get<std::string>();
+            if (content.empty()) {
+                r.ok = false;
+                r.error = "文件内容为空: " + path;
+                return r;
+            }
+            if (content.find("{{") != std::string::npos || content.find("}}") != std::string::npos) {
+                r.ok = false;
+                r.error = "文件仍包含未替换模板变量: " + path;
+                return r;
+            }
+            // 目录沙箱：只接受相对路径，拒绝绝对路径、盘符和 .. 穿越
+            fs::path relative(path);
+            if (path.empty() || relative.is_absolute() || relative.has_root_name() ||
+                relative.has_root_directory() || relative.lexically_normal().generic_string() != path ||
+                path.find('\\') != std::string::npos) {
+                os << "  [拒绝] 非法路径: " << path << "\n";
+                continue;
+            }
+            std::string full = base + "/" + path;
+            fs::create_directories(fs::path(full).parent_path(), ec);
+            if (ec) {
+                r.ok = false;
+                r.error = "无法创建文件目录 " + path + ": " + ec.message();
+                return r;
+            }
+            std::ofstream ofs(full, std::ios::binary);
+            if (!ofs) {
+                r.ok = false;
+                r.error = "无法写入文件: " + path;
+                return r;
+            }
+            ofs << content;
+            if (!ofs.good()) {
+                r.ok = false;
+                r.error = "写入文件失败: " + path;
+                return r;
+            }
+            ofs.close();
+            for_zip.emplace_back(path, content);
+            os << "  - " << path << " (" << content.size() << " 字节)\n";
+        }
+        // 打包 ZIP
+        std::string zip = make_zip(for_zip);
+        std::string zip_path = "output/" + task_id + "/project.zip";
+        std::ofstream zf(zip_path, std::ios::binary);
+        if (!zf) {
+            r.ok = false;
+            r.error = "无法创建 ZIP 文件: " + zip_path;
+            return r;
+        }
+        zf << zip;
+        if (!zf.good()) {
+            r.ok = false;
+            r.error = "写入 ZIP 文件失败: " + zip_path;
+            return r;
+        }
+        zf.close();
+        os << "已打包 ZIP: " << zip_path << "（" << zip.size() << " 字节，含 " << for_zip.size() << " 个文件）\n";
+
+        r.output = os.str();
+        r.data["zip_path"] = zip_path;
+        r.data["zip_size"] = (long long)zip.size();
+        return r;
+    }
+};
+
+// ============================================================
+// 工具 8：report_exporter —— 生成回放 HTML 报告
+// ============================================================
+class ReportExporterTool : public Tool {
+public:
+    std::string name() const override { return "report_exporter"; }
+    std::string description() const override { return "生成 Agent 执行回放 HTML 报告"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string task_id = args.value("task_id", "demo");
+        std::string input = args.value("input", "");
+        json events = args.value("events", json::array());
+        json steps = args.value("steps", json::array());
+
+        std::string html = R"(<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>MiniEmbedBuddy 回放报告</title>
+<style>
+body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f5f6f8;color:#1f2329;margin:0;padding:24px}
+.wrap{max-width:820px;margin:0 auto}
+h1{font-size:20px;margin:0 0 4px}.sub{color:#6b7280;font-size:13px;margin-bottom:18px}
+.card{background:#fff;border:1px solid #e3e5e9;border-radius:12px;padding:16px;margin-bottom:14px}
+.bar{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+button{background:#185fa5;color:#fff;border:none;border-radius:8px;padding:8px 16px;font-size:13px;cursor:pointer}
+button:disabled{opacity:.4;cursor:not-allowed}
+.ev{display:flex;gap:10px;padding:8px 0;border-bottom:1px solid #f0f0f2;font-size:13px}
+.ev .t{color:#9ca3af;font-family:monospace;font-size:12px;width:64px;flex-shrink:0}
+.tag{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;margin-right:8px;flex-shrink:0}
+.plan{background:#e6f1fb;color:#185fa5}.start{background:#faeeda;color:#ba7517}
+.done{background:#e1f5ee;color:#1d9e75}.fail{background:#faece7;color:#d85a30}.art{background:#f1efe8;color:#5f5e5a}
+pre{background:#fafbfc;border:1px solid #e3e5e9;border-radius:8px;padding:10px;font-size:12px;overflow-x:auto;white-space:pre-wrap}
+</style></head><body><div class="wrap">
+<h1>MiniEmbedBuddy · 执行回放报告</h1>
+<div class="sub">任务：{{INPUT}}</div>
+<div class="card"><div class="bar">
+<button id="play">播放</button><button id="reset">重置</button>
+<span id="prog" style="font-size:13px;color:#6b7280"></span>
+</div><div id="timeline"></div></div>
+</div>
+<script>
+const EVENTS = {{EVENTS}};
+let idx = 0, timer = null;
+const T = (e) => { const d=new Date(e.ts); const m=String(d.getMinutes()).padStart(2,'0'); const s=String(d.getSeconds()).padStart(2,'0'); return m+':'+s+'.'+String(e.ts%1000).padStart(3,'0'); };
+function showOne(e){
+  const E = (s) => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');
+  const el=document.createElement('div'); el.className='ev';
+  const cls = e.type==='plan'?'plan':e.type==='step_start'||e.type==='tool_call'?'start':e.type==='step_done'?'done':e.type==='step_fail'?'fail':'art';
+  let msg = '<span class="tag '+E(cls)+'">'+E(e.type)+'</span><b>'+E(e.message)+'</b>';
+  if(e.payload && e.payload.summary) msg += '<span style="color:#6b7280"> — '+E(e.payload.summary)+'</span>';
+  el.innerHTML = '<span class="t">'+T(e)+'</span><div>'+msg+'</div>';
+  document.getElementById('timeline').appendChild(el);
+  document.getElementById('prog').textContent = (idx)+' / '+EVENTS.length;
+}
+document.getElementById('play').onclick=()=>{ timer=setInterval(()=>{ if(idx>=EVENTS.length){clearInterval(timer);return;} showOne(EVENTS[idx++]); },600); };
+document.getElementById('reset').onclick=()=>{ clearInterval(timer); idx=0; document.getElementById('timeline').innerHTML=''; document.getElementById('prog').textContent='0 / '+EVENTS.length; };
+</script></body></html>)";
+
+        html = replace_all(html, "{{INPUT}}", html_escape(input));
+        std::string event_json = events.dump();
+        // Prevent user supplied text from terminating the inline script.
+        event_json = replace_all(std::move(event_json), "<", "\\u003c");
+        event_json = replace_all(std::move(event_json), ">", "\\u003e");
+        event_json = replace_all(std::move(event_json), "&", "\\u0026");
+        html = replace_all(html, "{{EVENTS}}", event_json);
+
+        r.files.emplace_back("report.html", html);
+        r.output = "已生成回放报告 report.html（含 " + std::to_string(events.size()) + " 条事件）";
+        return r;
+    }
+};
+
+// ============================================================
+// 工具 9：compile_invoker —— 编译验证闭环（语法检查 + LLM 自动修复）
+// ============================================================
+class CompileInvokerTool : public Tool {
+public:
+    std::string name() const override { return "compile_invoker"; }
+    std::string description() const override { return "编译/语法验证生成的代码，报错自动回传大模型修复"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string platform = args.value("platform", "stm32");
+        std::string task_id = args.value("task_id", "demo");
+        json codefiles = args.value("codefiles", json::array());
+        if (codefiles.empty()) { r.ok = false; r.error = "无代码文件可验证"; return r; }
+        bool is_arduino = (platform == "arduino" || platform == "esp32");
+
+        // 1. 建 build 目录，写 stub 头文件 + 代码
+        std::string builddir = "output/" + task_id + "/build";
+        std::error_code ec;
+        fs::remove_all(builddir, ec);
+        fs::create_directories(builddir, ec);
+        if (is_arduino) {
+            write_file(builddir + "/Arduino.h", arduino_stub());
+            write_file(builddir + "/DHT.h", dht_stub());
+        } else {
+            write_file(builddir + "/stm32f1xx_hal.h", stm32_stub());
+        }
+        std::map<std::string, std::string> files;
+        for (auto& f : codefiles) {
+            std::string name = f["name"].get<std::string>();
+            std::string content = f["content"].get<std::string>();
+            files[name] = content;
+            write_file(builddir + "/" + name, content);
+        }
+
+        // 2. 检测工具链
+        std::string cc = detect_compiler(is_arduino);
+        std::string mode = cc.empty() ? "unavailable"
+                          : (cc == "arduino-cli" || cc == "pio") ? "toolchain" : "syntax";
+
+        // 3. 编译 → 失败 → LLM 修复 → 重试
+        json log_entries = json::array();
+        int attempts = 0;
+        bool success = false;
+        bool fixed_any = false;
+        std::string last_log;
+        const int max_retry = 3;
+
+        while (attempts <= max_retry) {
+            attempts++;
+            auto [rc, out] = compile(builddir, is_arduino, cc, files);
+            last_log = out;
+            log_entries.push_back({{"attempt", attempts}, {"rc", rc}, {"output", out}});
+            if (rc == 0) { success = true; break; }
+            if (mode == "unavailable") break;
+            if (!LlmClient::enabled()) break;   // 无 LLM，无法修复
+            if (attempts > max_retry) break;
+            bool fixed = repair_files(files, out, builddir);
+            if (fixed) fixed_any = true;
+            else break;   // 无法修复则停止
+        }
+
+        // 4. 输出报告 + 返回最终代码（供 project_assemble 使用）
+        std::ostringstream os;
+        os << "编译验证";
+        if (mode == "toolchain") os << "（真实编译）";
+        else if (mode == "syntax") os << "（语法检查，本机交叉编译器未安装，使用 gcc/g++ + 嵌入式 stub 头文件）";
+        else os << "（不可用：本机未检测到任何编译器）";
+        os << "\n编译器: " << (cc.empty() ? "无" : cc) << "\n";
+        os << "结果: " << (success ? "通过 ✓" : (mode == "unavailable" ? "跳过（无编译器）" : "未通过 ✗")) << "\n";
+        os << "尝试次数: " << attempts << (fixed_any ? "（含 LLM 自动修复）" : "") << "\n";
+        if (!success && !last_log.empty()) os << "\n最后输出:\n" << utf8_prefix(last_log, 2000);
+
+        r.data = {{"mode", mode}, {"success", success}, {"attempts", attempts},
+                  {"compiler", cc}, {"log", log_entries}, {"fixed", fixed_any}};
+        for (auto& [name, content] : files) r.files.emplace_back(name, content);
+        r.output = os.str();
+        return r;
+    }
+
+private:
+    static void write_file(const std::string& path, const std::string& content) {
+        std::error_code ec;
+        fs::create_directories(fs::path(path).parent_path(), ec);
+        std::ofstream f(path, std::ios::binary);
+        if (f) f << content;
+    }
+    static bool probe(const std::string& cmd) {
+        std::string log = "_probe.log";
+        std::string full = cmd + " --version > \"" + log + "\" 2>&1";
+        int rc = std::system(full.c_str());
+        std::remove(log.c_str());
+        return rc == 0;
+    }
+    static std::string detect_compiler(bool is_arduino) {
+        if (is_arduino) {
+            if (probe("arduino-cli")) return "arduino-cli";
+            if (probe("pio")) return "pio";
+        }
+        if (probe("g++")) return "g++";
+        if (probe("gcc")) return "gcc";
+        if (probe("clang")) return "clang";
+        if (probe("clang++")) return "clang++";
+        return "";
+    }
+    static std::pair<int, std::string> compile(const std::string& builddir, bool is_arduino,
+                                               const std::string& cc,
+                                               const std::map<std::string, std::string>& files) {
+        std::string cmd;
+        if (is_arduino) {
+            if (cc == "arduino-cli")
+                cmd = "cd \"" + builddir + "\" && arduino-cli compile --fqbn arduino:avr:uno .";
+            else if (cc == "pio")
+                cmd = "cd \"" + builddir + "\" && pio run";
+            else
+                cmd = "cd \"" + builddir + "\" && " + cc + " -fsyntax-only -include Arduino.h -I. -x c++ src/main.ino";
+        } else {
+            std::string srcs;
+            for (auto& [name, _] : files)
+                if (ends_with(name, ".c")) srcs += " \"" + name + "\"";
+            cmd = "cd \"" + builddir + "\" && " + cc + " -fsyntax-only -I. -x c" + srcs;
+        }
+        // 重定向到 build 目录内的相对文件名（cd 后写入），再从 exe 目录按 builddir 相对路径读取
+        std::string full = cmd + " > _compile.log 2>&1";
+        int rc = std::system(full.c_str());
+        std::ifstream f(builddir + "/_compile.log", std::ios::binary);
+        std::ostringstream ss;
+        if (f) ss << f.rdbuf();
+        return {rc, ss.str()};
+    }
+    static std::set<std::string> error_files(const std::string& log) {
+        std::set<std::string> s;
+        std::regex re(R"(([A-Za-z0-9_./\\-]+\.(?:c|h|ino|cpp|hpp)):\d+)");
+        for (std::sregex_iterator it(log.begin(), log.end(), re), end; it != end; ++it)
+            s.insert((*it)[1].str());
+        return s;
+    }
+    static bool repair_files(std::map<std::string, std::string>& files, const std::string& log,
+                             const std::string& builddir) {
+        std::set<std::string> errs = error_files(log);
+        if (errs.empty()) {
+            if (files.count("src/main.c")) errs.insert("src/main.c");
+            else if (files.count("src/main.ino")) errs.insert("src/main.ino");
+        }
+        bool any = false;
+        for (auto& name : errs) {
+            auto it = files.find(name);
+            if (it == files.end()) continue;
+            auto fixed = LlmClient::fix_code(it->second, log);
+            if (fixed && !fixed->empty() && *fixed != it->second) {
+                it->second = *fixed;
+                write_file(builddir + "/" + it->first, *fixed);
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    static std::string stm32_stub() { return R"(#ifndef __STM32F1XX_HAL_STUB_H__
+#define __STM32F1XX_HAL_STUB_H__
+#include <stdint.h>
+typedef int32_t HAL_StatusTypeDef;
+#define HAL_OK ((HAL_StatusTypeDef)0)
+typedef enum { GPIO_PIN_RESET = 0, GPIO_PIN_SET } GPIO_PinState;
+#define GPIO_PIN_0  ((uint16_t)0x0001)
+#define GPIO_PIN_1  ((uint16_t)0x0002)
+#define GPIO_PIN_2  ((uint16_t)0x0004)
+#define GPIO_PIN_3  ((uint16_t)0x0008)
+#define GPIO_PIN_4  ((uint16_t)0x0010)
+#define GPIO_PIN_5  ((uint16_t)0x0020)
+#define GPIO_PIN_6  ((uint16_t)0x0040)
+#define GPIO_PIN_7  ((uint16_t)0x0080)
+#define GPIO_PIN_8  ((uint16_t)0x0100)
+#define GPIO_PIN_9  ((uint16_t)0x0200)
+#define GPIO_PIN_10 ((uint16_t)0x0400)
+#define GPIO_PIN_11 ((uint16_t)0x0800)
+#define GPIO_PIN_12 ((uint16_t)0x1000)
+#define GPIO_PIN_13 ((uint16_t)0x2000)
+#define GPIO_PIN_14 ((uint16_t)0x4000)
+#define GPIO_PIN_15 ((uint16_t)0x8000)
+#define GPIO_PIN_All ((uint16_t)0xFFFF)
+#define GPIO_MODE_OUTPUT_PP  0x01U
+#define GPIO_MODE_OUTPUT_OD  0x11U
+#define GPIO_MODE_INPUT      0x00U
+#define GPIO_NOPULL          0x00U
+#define GPIO_PULLUP          0x01U
+#define GPIO_PULLDOWN        0x02U
+#define GPIO_SPEED_FREQ_LOW  0x02U
+#define GPIO_SPEED_FREQ_HIGH 0x03U
+typedef struct { uint32_t Pin; uint32_t Mode; uint32_t Pull; uint32_t Speed; } GPIO_InitTypeDef;
+#define GPIOA ((void*)0x40010800)
+#define GPIOB ((void*)0x40010C00)
+#define GPIOC ((void*)0x40011000)
+#define GPIOD ((void*)0x40011400)
+#define GPIOE ((void*)0x40011800)
+#define __HAL_RCC_GPIOA_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOB_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOC_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOD_CLK_ENABLE() ((void)0)
+#define __HAL_RCC_GPIOE_CLK_ENABLE() ((void)0)
+HAL_StatusTypeDef HAL_Init(void);
+void HAL_Delay(uint32_t Delay);
+void HAL_GPIO_Init(void* GPIOx, GPIO_InitTypeDef* GPIO_Init);
+void HAL_GPIO_WritePin(void* GPIOx, uint16_t GPIO_Pin, GPIO_PinState PinState);
+GPIO_PinState HAL_GPIO_ReadPin(void* GPIOx, uint16_t GPIO_Pin);
+void HAL_GPIO_TogglePin(void* GPIOx, uint16_t GPIO_Pin);
+typedef struct {
+    uint32_t OscillatorType; uint32_t HSEState; uint32_t HSEPredivValue; uint32_t HSIState;
+    struct { uint32_t PLLState; uint32_t PLLSource; uint32_t PLLMUL; } PLL;
+} RCC_OscInitTypeDef;
+typedef struct {
+    uint32_t ClockType; uint32_t SYSCLKSource; uint32_t AHBCLKDivider;
+    uint32_t APB1CLKDivider; uint32_t APB2CLKDivider;
+} RCC_ClkInitTypeDef;
+HAL_StatusTypeDef HAL_RCC_OscConfig(RCC_OscInitTypeDef* osc);
+HAL_StatusTypeDef HAL_RCC_ClockConfig(RCC_ClkInitTypeDef* clk, uint32_t FLatency);
+#define RCC_OSCILLATORTYPE_HSE 0x01U
+#define RCC_HSE_ON 0x01U
+#define RCC_HSE_PREDIV_DIV1 0x00U
+#define RCC_HSI_ON 0x01U
+#define RCC_PLL_ON 0x01U
+#define RCC_PLLSOURCE_HSE 0x01U
+#define RCC_PLL_MUL9 0x07U
+#define RCC_CLOCKTYPE_HCLK 0x01U
+#define RCC_CLOCKTYPE_SYSCLK 0x02U
+#define RCC_CLOCKTYPE_PCLK1 0x04U
+#define RCC_CLOCKTYPE_PCLK2 0x08U
+#define RCC_SYSCLKSOURCE_PLLCLK 0x02U
+#define RCC_SYSCLK_DIV1 0x00U
+#define RCC_HCLK_DIV1 0x00U
+#define RCC_HCLK_DIV2 0x04U
+#define FLASH_LATENCY_2 0x02U
+typedef struct { volatile uint32_t DEMCR; } CoreDebug_TypeDef;
+typedef struct { volatile uint32_t CTRL; volatile uint32_t CYCCNT; } DWT_TypeDef;
+#define CoreDebug ((CoreDebug_TypeDef*)0xE000EDF0UL)
+#define CoreDebug_DEMCR_TRCENA_Msk (1UL << 24)
+#define DWT ((DWT_TypeDef*)0xE0001000UL)
+#define DWT_CTRL_CYCCNTENA_Msk (1UL << 0)
+extern uint32_t SystemCoreClock;
+#define __disable_irq() ((void)0)
+#endif
+)"; }
+    static std::string arduino_stub() { return R"(#ifndef ARDUINO_H
+#define ARDUINO_H
+#include <math.h>
+#define HIGH 0x1
+#define LOW 0x0
+#define INPUT 0x0
+#define OUTPUT 0x1
+void pinMode(int pin, int mode);
+void digitalWrite(int pin, int value);
+void delay(unsigned long ms);
+class HardwareSerial {
+public:
+    void begin(unsigned long baud);
+    void print(const char* s);
+    void print(float v);
+    void println(const char* s);
+    void println(float v);
+};
+extern HardwareSerial Serial;
+#endif
+)"; }
+    static std::string dht_stub() { return R"(#ifndef DHT_H
+#define DHT_H
+#define DHT11 11
+#define DHT22 22
+class DHT {
+public:
+    DHT(int pin, int type);
+    void begin();
+    float readTemperature(bool S = false, bool force = false);
+    float readHumidity(bool force = false);
+};
+#endif
+)"; }
+};
+
+// ============================================================
+// 工具 10：debug_diagnose —— 硬件故障诊断助手
+// ============================================================
+class DebugDiagnoseTool : public Tool {
+public:
+    std::string name() const override { return "debug_diagnose"; }
+    std::string description() const override { return "按故障现象诊断硬件问题，给出排查步骤与修复建议"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string symptom = args.value("symptom", "");
+        if (symptom.empty()) { r.ok = false; r.error = "请提供故障现象描述"; return r; }
+
+        // 1. 知识库匹配
+        json candidates = json::array();
+        std::vector<std::string> matched;
+        std::string low = to_lower(symptom);
+        for (const auto& kb : fault_db()) {
+            bool hit = false;
+            for (auto& kw : kb["keywords"]) {
+                if (low.find(kw.get<std::string>()) != std::string::npos) { hit = true; break; }
+            }
+            if (hit) {
+                matched.push_back(kb["name"].get<std::string>());
+                for (auto& c : kb.value("causes", json::array())) candidates.push_back(c);
+            }
+        }
+
+        // 2. LLM 增强（可选）
+        json result;
+        if (LlmClient::enabled()) {
+            auto llm = LlmClient::diagnose(symptom, candidates);
+            if (llm) result = *llm;
+        }
+        if (!result.contains("likely_causes")) {
+            result["likely_causes"] = candidates.empty() ? json::array() : candidates;
+        }
+
+        // 3. 若知识库未命中，给通用兜底
+        if (matched.empty()) {
+            result["matched_fault"] = "未匹配到已知故障库，以下为通用排查思路";
+        } else {
+            std::string names;
+            for (size_t i = 0; i < matched.size(); ++i) { if (i) names += "、"; names += matched[i]; }
+            result["matched_fault"] = names;
+        }
+
+        r.data = result;
+        std::ostringstream os;
+        os << "故障现象: " << symptom << "\n\n";
+        os << "匹配故障类型: " << result.value("matched_fault", "通用") << "\n\n";
+        os << "【最可能原因】\n";
+        auto causes = result.value("likely_causes", json::array());
+        for (size_t i = 0; i < causes.size(); ++i) {
+            auto& c = causes[i];
+            os << (i + 1) << ". " << c.value("reason", "?");
+            if (!c.value("explanation", "").empty()) os << " —— " << c["explanation"].get<std::string>();
+            os << "\n";
+        }
+        if (causes.empty()) os << "（无法确定，建议按下方通用步骤排查）\n";
+        os << "\n【排查步骤（先易后难）】\n";
+        auto steps = result.value("steps", json::array());
+        for (size_t i = 0; i < steps.size(); ++i) {
+            auto& s = steps[i];
+            os << (i + 1) << ". " << s.value("step", "?");
+            if (!s.value("method", "").empty()) os << " → " << s["method"].get<std::string>();
+            os << "\n";
+        }
+        os << "\n【修复建议】\n";
+        auto sugg = result.value("suggestions", json::array());
+        for (size_t i = 0; i < sugg.size(); ++i) os << "- " << sugg[i].get<std::string>() << "\n";
+        if (sugg.empty()) os << "- 建议按排查步骤逐项验证，缩小故障范围\n";
+        r.output = os.str();
+        return r;
+    }
+private:
+    static const json& fault_db() {
+        static const json db = json::parse(R"JSON([
+  {
+    "name": "串口乱码/无输出",
+    "keywords": ["乱码", "串口", "uart", "usart", "波特率", "无输出", "打印", "printf"],
+    "causes": [
+      {"reason": "波特率不匹配", "explanation": "单片机实际波特率与上位机设置不一致，最常见原因"},
+      {"reason": "晶振/时钟配置错误", "explanation": "系统时钟未按预期配置，导致外设时钟分频计算错误"},
+      {"reason": "引脚复用未配置", "explanation": "TX/RX 未重映射到 USART，或复用时钟未使能"}
+    ],
+    "steps": [
+      {"step": "核对波特率", "method": "确认代码 USART 初始化波特率与串口助手一致，常见 9600/115200"},
+      {"step": "检查时钟树", "method": "确认 SystemClock_Config 使能了正确的外部晶振，HSE 频率与板载晶振一致"},
+      {"step": "检查引脚复用", "method": "确认 TX/RX 引脚与 USART 复用映射一致，且对应 GPIO 时钟已使能"},
+      {"step": "用示波器看波形", "method": "测 TX 引脚有无信号、位宽是否与波特率对应"}
+    ],
+    "suggestions": ["优先怀疑波特率，其次时钟树", "打印一个已知字符验证发送路径", "检查 GND 是否共地"]
+  },
+  {
+    "name": "I2C 无应答",
+    "keywords": ["i2c", "iic", "无应答", "nack", "sda", "scl", "应答"],
+    "causes": [
+      {"reason": "上拉电阻缺失或阻值不当", "explanation": "I2C 是开漏总线，必须外接 4.7k~10k 上拉电阻"},
+      {"reason": "从机地址错误", "explanation": "7 位地址左移或读写位处理错误导致地址不匹配"},
+      {"reason": "总线时序/速度过高", "explanation": "SCL 频率超过从机支持范围"}
+    ],
+    "steps": [
+      {"step": "检查上拉电阻", "method": "用万用表确认 SDA/SCL 到 VCC 之间有 4.7k~10k 电阻"},
+      {"step": "核对从机地址", "method": "用 I2C 扫描例程扫描总线，确认从机实际地址"},
+      {"step": "降低 SCL 频率", "method": "先降到 100kHz 测试，确认是否时序问题"},
+      {"step": "逐器件排查", "method": "总线上只挂一个从机，排除地址冲突"}
+    ],
+    "suggestions": ["I2C 无应答 90% 是上拉电阻或地址问题", "用逻辑分析仪抓 SDA/SCL 波形最直观"]
+  },
+  {
+    "name": "HardFault 死机",
+    "keywords": ["hardfault", "hard fault", "死机", "崩溃", "硬件错误", "跑飞"],
+    "causes": [
+      {"reason": "空指针/野指针访问", "explanation": "解引用了 NULL 或已释放的指针"},
+      {"reason": "栈溢出", "explanation": "局部变量过大或递归过深，压垮了栈空间"},
+      {"reason": "访问非法地址/未对齐", "explanation": "访问了未映射的外设地址或非对齐的内存"}
+    ],
+    "steps": [
+      {"step": "定位触发点", "method": "在 HardFault_Handler 中读取堆栈，反推出出错的 PC 与 LR 寄存器"},
+      {"step": "检查指针", "method": "检查所有指针是否初始化、是否越界写数组"},
+      {"step": "加大栈空间", "method": "临时增大启动文件里的 Stack_Size，排除栈溢出"},
+      {"step": "二分法隔离", "method": "注释掉部分代码，逐步缩小出错范围"}
+    ],
+    "suggestions": ["开启编译器的 -Wall -Wextra 告警并清零", "重点检查 memcpy/memset 的长度参数"]
+  },
+  {
+    "name": "定时器中断不触发",
+    "keywords": ["定时器", "中断", "timer", "不触发", "不进中断", "tim"],
+    "causes": [
+      {"reason": "中断未使能", "explanation": "NVIC 未使能定时器中断，或全局中断被屏蔽"},
+      {"reason": "定时器未启动", "explanation": "漏调 HAL_TIM_Base_Start_IT 使能更新中断"},
+      {"reason": "中断处理函数名错误", "explanation": "IRQ 处理函数名与启动文件中的向量表名称不一致"}
+    ],
+    "steps": [
+      {"step": "确认中断使能", "method": "检查 HAL_NVIC_EnableIRQ 是否调用、优先级是否配置"},
+      {"step": "确认定时器启动", "method": "检查是否调用了 HAL_TIM_Base_Start_IT 或 Start_IT"},
+      {"step": "核对中断函数名", "method": "对照启动文件，确认 TIMx_IRQHandler 名称完全一致"},
+      {"step": "打断点验证", "method": "在中断函数入口打断点，看是否进入"}
+    ],
+    "suggestions": ["PSC/ARR 计算错误会导致周期异常，先验证周期", "确认没有别处调用了 HAL_TIM_Base_Stop_IT"]
+  },
+  {
+    "name": "ADC 读数漂移/不准",
+    "keywords": ["adc", "漂移", "不准", "读数", "采样", "模拟"],
+    "causes": [
+      {"reason": "参考电压不稳定", "explanation": "VREF 未接滤波电容或电源纹波大"},
+      {"reason": "采样时间过短", "explanation": "采样保持时间不足，输入阻抗高时误差大"},
+      {"reason": "未做平均滤波", "explanation": "单次采样受噪声影响大"}
+    ],
+    "steps": [
+      {"step": "检查参考电压", "method": "VREF+ 引脚加 100nF+1uF 去耦，确认与电源稳定"},
+      {"step": "加长采样时间", "method": "增大 ADC 采样周期，或降低分频"},
+      {"step": "加数字滤波", "method": "多次采样取平均或中值滤波"},
+      {"step": "检查输入阻抗", "method": "高阻信号源需加运放缓冲或加长采样时间"}
+    ],
+    "suggestions": ["软件滤波是最快见效的手段", "检查是否受 GPIO 数字信号串扰"]
+  },
+  {
+    "name": "GPIO 输出不工作",
+    "keywords": ["gpio", "点不亮", "led不亮", "不亮", "无输出", "电平", "拉不"],
+    "causes": [
+      {"reason": "GPIO 时钟未使能", "explanation": "忘记使能对应端口的 RCC 时钟"},
+      {"reason": "引脚配置错误", "explanation": "推挽/开漏、上拉/下拉、复用模式配置不当"},
+      {"reason": "驱动能力不足", "explanation": "直接驱动 LED/蜂鸣器等负载电流不足"}
+    ],
+    "steps": [
+      {"step": "使能时钟", "method": "确认 __HAL_RCC_GPIOx_CLK_ENABLE 已调用"},
+      {"step": "核对引脚号", "method": "确认宏展开后的引脚与原理图一致"},
+      {"step": "万用表测电平", "method": "测 GPIO 输出高/低电平是否变化，区分软硬件问题"},
+      {"step": "检查负载", "method": "大电流负载需三极管/MOSFET 驱动，GPIO 只能灌/拉小电流"}
+    ],
+    "suggestions": ["先测引脚电压，确认是软件还是硬件问题", "确认板载 LED 是高电平还是低电平点亮"]
+  },
+  {
+    "name": "程序下载/烧录失败",
+    "keywords": ["下载", "烧录", "烧写", "stlink", "swd", "jtag", "无法下载", "连接不上", "下载失败"],
+    "causes": [
+      {"reason": "SWD 引脚被占用", "explanation": "PA13/PA14 被配置为普通 GPIO 或被禁用"},
+      {"reason": "接线/供电问题", "explanation": "SWDIO/SWCLK/GND/VCC 接线错误或未供电"},
+      {"reason": "芯片被锁/读保护", "explanation": "开启了 RDP 读保护，需解除"}
+    ],
+    "steps": [
+      {"step": "检查接线", "method": "确认 SWDIO/SWCLK/GND 三线连接正确且共地"},
+      {"step": "检查供电", "method": "确认目标板 3.3V 供电正常"},
+      {"step": "复位后重连", "method": "按住复位再点连接，避开 SWD 被禁用窗口"},
+      {"step": "解除读保护", "method": "若被锁，用 ST-Link Utility 解除 RDP"}
+    ],
+    "suggestions": ["若程序里禁用了 SWD，需用复位方式进入 BootLoader", "检查是否误开读保护"]
+  },
+  {
+    "name": "DHT11 读取失败",
+    "keywords": ["dht11", "dht", "温湿度", "读不到", "255", "失败", "nan", "湿度"],
+    "causes": [
+      {"reason": "时序不符合要求", "explanation": "单总线时序敏感，起始信号或读时序偏差导致失败"},
+      {"reason": "上拉电阻缺失", "explanation": "DATA 线需 4.7k~10k 上拉到 VCC"},
+      {"reason": "读取间隔过短", "explanation": "DHT11 需间隔 ≥1s，过频读取会失败"}
+    ],
+    "steps": [
+      {"step": "检查上拉电阻", "method": "确认 DATA 线有 4.7k~10k 上拉"},
+      {"step": "检查读取间隔", "method": "两次读取间隔至少 1 秒"},
+      {"step": "校验时序", "method": "用逻辑分析仪看起始信号（拉低≥18ms）与响应时序"},
+      {"step": "做校验和判断", "method": "校验 buf[0..3] 之和是否等于 buf[4]"}
+    ],
+    "suggestions": ["数据全 255 通常是上拉缺失或线序接反", "确保供电 3.3~5V 稳定"]
+  }
+])JSON");
+        return db;
+    }
+};
+
+// ============================================================
+// 工具 11：bom_generator —— BOM 物料清单
+// ============================================================
+class BomGeneratorTool : public Tool {
+public:
+    std::string name() const override { return "bom_generator"; }
+    std::string description() const override { return "生成带参考价的物料清单 BOM 表"; }
+    ToolResult run(const json& args) override {
+        ToolResult r;
+        std::string platform = args.value("platform", "stm32");
+        json assigns = args.value("assigns", json::array());
+
+        json items = json::array();
+        auto add = [&](const std::string& name, const std::string& param,
+                       const std::string& pkg, int qty, const std::string& price,
+                       const std::string& note) {
+            items.push_back({{"name", name}, {"param", param}, {"pkg", pkg},
+                             {"qty", qty}, {"price", price}, {"note", note}});
+        };
+
+        // 板卡本体
+        if (platform == "arduino")
+            add("Arduino Uno 开发板", "ATmega328P", "DIP", 1, "20.00", "主控板");
+        else if (platform == "esp32")
+            add("ESP32 DevKit 开发板", "ESP32-WROOM-32", "模块", 1, "25.00", "主控板");
+        else
+            add("STM32F103C8T6 核心板", "Blue Pill", "模块", 1, "15.00", "主控板");
+
+        // 根据外设分配元件
+        for (auto& a : assigns) {
+            std::string n = a.value("name", "");
+            if (n == "led")
+                add("发光二极管 LED", "5mm 红/绿", "直插", 1, "0.05", "指示"),
+                add("限流电阻", "220Ω", "直插", 1, "0.01", "串 LED");
+            else if (n == "DHT11")
+                add("DHT11 温湿度模块", "3 脚 VCC/DATA/GND", "模块", 1, "5.00", "传感器"),
+                add("上拉电阻", "4.7kΩ", "直插", 1, "0.01", "DATA 上拉");
+            else if (n == "buzzer") {
+                add("有源蜂鸣器", "5V/3.3V", "直插", 1, "0.80", "报警");
+                add("三极管 S8050", "NPN", "TO-92", 1, "0.05", "驱动蜂鸣器");
+                add("基极电阻", "1kΩ", "直插", 1, "0.01", "三极管基极");
+                add("续流二极管 1N4148", "开关二极管", "DO-35", 1, "0.03", "反并蜂鸣器");
+            } else if (n == "key")
+                add("轻触按键", "6x6mm", "直插", 1, "0.10", "输入"),
+                add("下拉电阻", "10kΩ", "直插", 1, "0.01", "按键下拉");
+        }
+        add("面包板", "MB-102", "830 孔", 1, "5.00", "可选");
+        add("杜邦线", "公对母/母对母", "40P", 1, "3.00", "若干");
+
+        // 计算总价
+        double total = 0;
+        for (auto& it : items) {
+            double price = 0, qty = it.value("qty", 1);
+            try { price = std::stod(it.value("price", "0")); } catch (...) {}
+            total += price * qty;
+        }
+
+        // 生成 BOM.md
+        std::ostringstream md;
+        md << "# 物料清单（BOM）\n\n";
+        md << "> 参考价来自电商平台大致区间，实际以采购为准。\n\n";
+        md << "| 序号 | 名称 | 参数 | 封装 | 数量 | 参考单价(¥) | 小计(¥) | 备注 |\n";
+        md << "|------|------|------|------|------|------------|---------|------|\n";
+        int idx = 1;
+        for (auto& it : items) {
+            double price = 0; try { price = std::stod(it.value("price", "0")); } catch (...) {}
+            int qty = it.value("qty", 1);
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.2f", price * qty);
+            md << "| " << idx++ << " | " << it.value("name", "") << " | " << it.value("param", "")
+               << " | " << it.value("pkg", "") << " | " << qty << " | " << it.value("price", "")
+               << " | " << buf << " | " << it.value("note", "") << " |\n";
+        }
+        char tb[32];
+        std::snprintf(tb, sizeof(tb), "%.2f", total);
+        md << "| | **合计** | | | | | **" << tb << "** | |\n";
+
+        r.files.emplace_back("bom.md", md.str());
+        r.data = {{"items", items}, {"total", total}, {"currency", "CNY"}};
+
+        std::ostringstream os;
+        os << "已生成物料清单，共 " << items.size() << " 项，参考总价 ¥" << std::fixed << std::setprecision(2) << total << "\n";
+        os << "主要器件:\n";
+        for (auto& it : items) os << "  - " << it.value("name", "") << " ×" << it.value("qty", 1)
+                                  << "（¥" << it.value("price", "") << "/个）\n";
+        r.output = os.str();
+        return r;
+    }
+};
+
+// ============================================================
+// 工具注册表
+// ============================================================
+ToolRegistry::ToolRegistry() {
+    add(std::make_shared<BoardInfoQueryTool>());
+    add(std::make_shared<PinValidateTool>());
+    add(std::make_shared<FirmwareCodegenTool>());
+    add(std::make_shared<ProjectAssembleTool>());
+    add(std::make_shared<HardwareDocGeneratorTool>());
+    add(std::make_shared<FileReaderTool>());
+    add(std::make_shared<FileWriterTool>());
+    add(std::make_shared<ReportExporterTool>());
+    add(std::make_shared<CompileInvokerTool>());
+    add(std::make_shared<DebugDiagnoseTool>());
+    add(std::make_shared<BomGeneratorTool>());
+}
+void ToolRegistry::add(std::shared_ptr<Tool> t) { tools_[t->name()] = t; }
+Tool* ToolRegistry::get(const std::string& name) {
+    auto it = tools_.find(name);
+    return it == tools_.end() ? nullptr : it->second.get();
+}
+json ToolRegistry::list() const {
+    json arr = json::array();
+    for (auto& kv : tools_) {
+        arr.push_back({{"name", kv.second->name()}, {"description", kv.second->description()}});
+    }
+    return arr;
+}
+std::vector<std::string> ToolRegistry::names() const {
+    std::vector<std::string> v;
+    for (auto& kv : tools_) v.push_back(kv.first);
+    return v;
+}
+
+} // namespace mwb

@@ -1,0 +1,10 @@
+#MicroXplorer Project settings configuration
+#此文件模拟 CubeMX 生成的 .ioc 工程配置文件，供 file_reader 工具演示读取
+File.Version=6
+Mcu.Name=STM32F103C(8-B)
+Mcu.Package=LQFP48
+Mcu.Pin0=PC13
+Mcu.Pin1=PB0
+Mcu.Pin2=PB1
+ProjectManager.ProjectName=embed_demo
+ProjectManager.TargetToolchain=Makefile

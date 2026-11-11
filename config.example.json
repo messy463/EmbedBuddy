@@ -1,0 +1,10 @@
+{
+  "llm": {
+    "api_key": "",
+    "enabled": false,
+    "host": "https://api.deepseek.com",
+    "model": "deepseek-chat",
+    "path": "/chat/completions"
+  },
+  "port": 8080
+}

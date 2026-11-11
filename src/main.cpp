@@ -1,0 +1,309 @@
+#include "agent.h"
+#include "llm.h"
+#include "library.h"
+#include "httplib.h"
+#include <fstream>
+#include <sstream>
+#include <cstdlib>
+#include <cstdio>
+#include <iostream>
+#include <filesystem>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+using namespace mwb;
+namespace fs = std::filesystem;
+
+static std::string read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return "";
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// 调用 Python 脚本提取 PDF 文本
+static std::string extract_pdf_text(const std::string& path) {
+    std::string cmd = "python extract_pdf.py \"" + path + "\"";
+    FILE* f = _popen(cmd.c_str(), "rb");
+    if (!f) return "";
+    std::string out;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    _pclose(f);
+    return out;
+}
+
+static void use_executable_directory() {
+#ifdef _WIN32
+    wchar_t path[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::error_code ec;
+        fs::current_path(fs::path(std::wstring(path, len)).parent_path(), ec);
+    }
+#endif
+}
+
+int main() {
+    use_executable_directory();
+    int port = 8080;
+    if (!std::getenv("PORT")) {
+        std::ifstream config("config.json");
+        if (config) {
+            try { port = json::parse(config).value("port", 8080); } catch (...) { port = 8080; }
+        }
+    }
+    if (const char* env = std::getenv("PORT")) {
+        char* end = nullptr;
+        long parsed = std::strtol(env, &end, 10);
+        if (!end || *end != '\0' || parsed < 1 || parsed > 65535) {
+            std::cerr << "Invalid PORT, expected 1..65535" << std::endl;
+            return 2;
+        }
+        port = static_cast<int>(parsed);
+    }
+    if (port < 1 || port > 65535) {
+        std::cerr << "Invalid configured port, expected 1..65535" << std::endl;
+        return 2;
+    }
+
+    Agent agent;
+    Library library;
+    httplib::Server svr;
+
+    svr.Get("/api/health", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(json{{"ok", true}, {"service", "MiniEmbedBuddy"},
+                             {"port", port}, {"cwd", fs::current_path().string()}}.dump(),
+                        "application/json; charset=utf-8");
+    });
+
+    svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
+        std::string html = read_file("frontend/index.html");
+        if (html.empty()) {
+            res.status = 404;
+            res.set_content("frontend/index.html not found", "text/plain");
+            return;
+        }
+        res.set_content(html, "text/html; charset=utf-8");
+    });
+
+    svr.Get("/api/tools", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(agent.tools().dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Get("/api/config", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(agent.llm_config().dump(), "application/json; charset=utf-8");
+    });
+
+    // ---------- 大模型 API 配置管理 ----------
+    svr.Get("/api/llm", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(LlmClient::get_config().dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/llm", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try { body = json::parse(req.body); } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad json\"}", "application/json");
+            return;
+        }
+        bool ok = LlmClient::update_config(body);
+        res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/llm/test", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(LlmClient::test_connection().dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Post("/api/task", [&](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try { body = json::parse(req.body); } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad json\"}", "application/json");
+            return;
+        }
+        if (!body.is_object() || (body.contains("input") && !body["input"].is_string())) {
+            res.status = 400;
+            res.set_content("{\"error\":\"input must be a string\"}", "application/json");
+            return;
+        }
+        std::string input = body.value("input", "");
+        if (input.find_first_not_of(" \t\r\n") == std::string::npos) {
+            res.status = 400;
+            res.set_content("{\"error\":\"empty input\"}", "application/json");
+            return;
+        }
+        if (input.size() > 8000) {
+            res.status = 413;
+            res.set_content("{\"error\":\"input too long (max 8000 bytes)\"}", "application/json");
+            return;
+        }
+        std::string id = agent.submit(input);
+        res.set_content(json{{"task_id", id}}.dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/task/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        std::string id = req.matches[1];
+        json result = agent.status(id);
+        if (result.contains("error")) res.status = 404;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Post(R"(/api/confirm/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        std::string id = req.matches[1];
+        bool ok = agent.confirm(id);
+        res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Get("/api/memory", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(agent.memory().dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/zip/([a-zA-Z0-9_]+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::string id = req.matches[1];
+        std::string data = read_file("output/" + id + "/project.zip");
+        if (data.empty()) {
+            res.status = 404;
+            res.set_content("zip not found", "text/plain");
+            return;
+        }
+        res.set_header("Content-Disposition", "attachment; filename=project.zip");
+        res.set_content(data, "application/zip");
+    });
+
+    // ---------- 个人项目学习库 ----------
+    svr.Get("/api/library", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(library.list().dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/library", [&](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try { body = json::parse(req.body); } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad json\"}", "application/json");
+            return;
+        }
+        if (!body.is_object() || (body.contains("title") && !body["title"].is_string())) {
+            res.status = 400;
+            res.set_content("{\"error\":\"title must be a string\"}", "application/json");
+            return;
+        }
+        if (body.value("title", "").empty()) {
+            res.status = 400;
+            res.set_content("{\"error\":\"title required\"}", "application/json");
+            return;
+        }
+        res.set_content(library.create(body).dump(), "application/json; charset=utf-8");
+    });
+    svr.Get(R"(/api/library/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        json result = library.get(req.matches[1]);
+        if (result.contains("error")) res.status = 404;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Delete(R"(/api/library/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        bool ok = library.remove(req.matches[1]);
+        res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post(R"(/api/library/save/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        std::string id = req.matches[1];
+        json task = agent.status(id);
+        if (task.contains("error") || task.value("status", "") != "done") {
+            res.status = 400;
+            res.set_content("{\"error\":\"task not done\"}", "application/json");
+            return;
+        }
+        json entry = library.save_from_task(task);
+        res.set_content(entry.dump(), "application/json; charset=utf-8");
+    });
+
+    // ---------- 原理图助手（PDF 芯片手册解析） ----------
+    svr.Post("/api/datasheet", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!req.is_multipart_form_data() || !req.form.has_file("file")) {
+            res.status = 400;
+            res.set_content("{\"error\":\"no file\"}", "application/json");
+            return;
+        }
+        auto file = req.form.get_file("file");
+        if (file.content.empty()) {
+            res.status = 400;
+            res.set_content("{\"error\":\"empty file\"}", "application/json");
+            return;
+        }
+        fs::create_directories("uploads");
+        std::string path = "uploads/datasheet.pdf";
+        std::ofstream ofs(path, std::ios::binary);
+        ofs.write(file.content.data(), (std::streamsize)file.content.size());
+        ofs.close();
+
+        std::string text = extract_pdf_text(path);
+        json result;
+        result["filename"] = file.filename;
+        if (text.empty() || text.rfind("ERROR", 0) == 0) {
+            res.status = 422;
+            res.set_content(json{{"error", "PDF 文本提取失败，请安装 Python pypdf：python -m pip install pypdf"}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        result["text_chars"] = (long long)text.size();
+        result["preview"] = text.size() > 1500 ? text.substr(0, 1500) : text;
+
+        auto summary = LlmClient::summarize_datasheet(text);
+        if (summary) {
+            result["summary"] = *summary;
+            result["parsed_by_llm"] = true;
+        } else {
+            result["parsed_by_llm"] = false;
+            result["summary"] = json{{"summary", "LLM 解析失败，请检查 config.json 配置后重试"}};
+        }
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+
+    // ---------- 硬件故障诊断助手 ----------
+    svr.Post("/api/debug", [&](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try { body = json::parse(req.body); } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad json\"}", "application/json");
+            return;
+        }
+        std::string symptom = body.value("symptom", "");
+        if (symptom.find_first_not_of(" \t\r\n") == std::string::npos) {
+            res.status = 400;
+            res.set_content("{\"error\":\"symptom required\"}", "application/json");
+            return;
+        }
+        res.set_content(agent.diagnose(symptom).dump(), "application/json; charset=utf-8");
+    });
+
+    // ---------- 代码行级讲解 ----------
+    svr.Post("/api/explain", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try { body = json::parse(req.body); } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad json\"}", "application/json");
+            return;
+        }
+        std::string code = body.value("code", "");
+        int line = body.value("line", 0);
+        if (code.empty() || line <= 0) {
+            res.status = 400;
+            res.set_content("{\"error\":\"code and line required\"}", "application/json");
+            return;
+        }
+        auto exp = LlmClient::explain_line(code, line);
+        if (!exp) {
+            res.status = 422;
+            res.set_content(json{{"error", "讲解失败：请先配置并启用大模型"}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        res.set_content((*exp).dump(), "application/json; charset=utf-8");
+    });
+
+    std::cout << "MiniEmbedBuddy listening on http://localhost:" << port << std::endl;
+    if (!svr.listen("127.0.0.1", port)) {
+        std::cerr << "Failed to bind port " << port << std::endl;
+        return 1;
+    }
+    return 0;
+}
