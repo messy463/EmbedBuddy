@@ -306,7 +306,7 @@
   .copy-btn:hover { filter: brightness(1.1); }
   .result-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
   .result-head h2 { font-size: 15px; margin: 0; font-weight: 600; }
-  .dl { font-size: 12.5px; color: var(--primary); cursor: pointer; border: 1px solid var(--primary); border-radius: 9px; padding: 6px 14px; background: transparent; transition: all .18s; }
+  .dl { font-size: 12.5px; color: var(--primary); cursor: pointer; border: 1px solid var(--primary); border-radius: 9px; padding: 6px 14px; background: transparent; transition: all .18s; text-decoration: none; display: inline-block; }
   .dl:hover { background: var(--primary-soft); }
   .report-frame { width: 100%; height: 480px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-solid); }
 
@@ -359,6 +359,39 @@
 
   /* ============ BOM ============ */
   .bom-total { font-size: 14px; font-weight: 700; color: var(--amber); margin: 10px 0; }
+  .bom-link { color: var(--primary); text-decoration: none; border-bottom: 1px dashed var(--primary); }
+  .bom-link:hover { color: var(--text); border-bottom-style: solid; }
+
+  /* ============ 醒目仿真入口 ============ */
+  .sim-dropdown { position: relative; }
+  .sim-btn {
+    background: linear-gradient(135deg, #2563eb, #8b5cf6); color: #fff; border: none;
+    border-radius: 10px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+    font-family: inherit; box-shadow: 0 2px 8px rgba(99,102,241,.35);
+    display: flex; align-items: center; gap: 4px; transition: all .18s; white-space: nowrap;
+  }
+  .sim-btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
+  .sim-menu {
+    display: none; position: absolute; top: calc(100% + 8px); right: 0;
+    background: var(--surface-solid); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: var(--shadow-lg); min-width: 250px; padding: 8px; z-index: 50;
+  }
+  .sim-dropdown:hover .sim-menu, .sim-dropdown.open .sim-menu { display: block; animation: fade .15s ease; }
+  .sim-menu a { display: flex; flex-direction: column; padding: 9px 12px; border-radius: 8px; text-decoration: none; color: var(--text); font-size: 13px; transition: background .15s; }
+  .sim-menu a:hover { background: var(--primary-soft); }
+  .sim-menu a b { font-weight: 600; }
+  .sim-menu a span { font-size: 11.5px; color: var(--text-3); margin-top: 1px; }
+
+  /* ============ 外部资源 ============ */
+  .res-sec-title { font-size: 14px; font-weight: 700; margin: 20px 0 10px; display: flex; align-items: center; gap: 8px; }
+  .res-sec-title:first-child { margin-top: 0; }
+  .res-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+  .res-card { border: 1px solid var(--border); border-radius: 12px; padding: 14px; background: var(--surface-2); text-decoration: none; color: var(--text); transition: all .18s; display: block; }
+  .res-card:hover { border-color: var(--primary); transform: translateY(-2px); box-shadow: var(--shadow-lg); }
+  .res-card b { font-size: 14px; }
+  .res-card .d { font-size: 12px; color: var(--text-3); margin-top: 3px; }
+  .res-card .ext { font-size: 11px; color: var(--primary); margin-left: 4px; }
+  @media (max-width: 560px) { .res-grid { grid-template-columns: 1fr; } }
 
 
   /* ============ 响应式 ============ */
@@ -386,6 +419,15 @@
   <div class="logo">M</div>
   <h1>MiniEmbedBuddy<span>单片机快速工程生成 Agent</span></h1>
   <div class="head-right">
+    <div class="sim-dropdown" id="sim-dropdown">
+      <button class="sim-btn" id="sim-btn">⚡ 在线仿真 ▾</button>
+      <div class="sim-menu">
+        <a href="https://wokwi.com" target="_blank" rel="noopener"><b>Wokwi</b><span>Arduino / ESP32 / STM32 在线仿真</span></a>
+        <a href="https://www.tinkercad.com/circuits" target="_blank" rel="noopener"><b>Tinkercad Circuits</b><span>Autodesk 在线电路仿真</span></a>
+        <a href="https://pro.lceda.cn" target="_blank" rel="noopener"><b>嘉立创 EDA 专业版</b><span>在线原理图 + PCB 设计</span></a>
+        <a href="https://www.falstad.com/circuit/" target="_blank" rel="noopener"><b>Falstad</b><span>交互式电路仿真</span></a>
+      </div>
+    </div>
     <div class="badge" id="llm-badge"><span class="dot-off"></span>检测中…</div>
     <button class="theme-btn" id="llm-config-btn" title="大模型 API 配置" style="width:auto;padding:0 12px;font-size:12.5px;font-weight:600">API</button>
     <button class="theme-btn" id="theme-btn" title="切换主题">◐</button>
@@ -399,6 +441,7 @@
     <div class="nav-item" data-view="steps"><span class="ico">☰</span><span class="txt">步骤与事件</span></div>
     <div class="nav-item" data-view="result"><span class="ico">◇</span><span class="txt">成品</span></div>
     <div class="nav-item" data-view="datasheet"><span class="ico">◈</span><span class="txt">原理图助手</span></div>
+    <div class="nav-item" data-view="resources"><span class="ico">🔗</span><span class="txt">资源导航</span></div>
     <div class="nav-item" data-view="debug"><span class="ico">⌕</span><span class="txt">调试诊断</span></div>
     <div class="nav-item" data-view="library"><span class="ico">▤</span><span class="txt">学习库</span></div>
     <div class="nav-item" data-view="memory"><span class="ico">◷</span><span class="txt">会话记忆</span></div>
@@ -466,6 +509,14 @@
           <button class="btn btn-primary" id="pdf-upload">解析手册</button>
         </div>
         <div id="datasheet-result" style="margin-top:14px"></div>
+      </div>
+    </div>
+
+    <!-- 视图：资源导航 -->
+    <div class="view" id="view-resources">
+      <div class="panel">
+        <div class="panel-title">外部资源导航</div>
+        <div id="resources"></div>
       </div>
     </div>
 
@@ -577,7 +628,7 @@
         (cfg.enabled ? (cfg.model + (cfg.has_key ? ' · 已配置' : ' · 未配 Key')) : '规则引擎');
       if (cfg.enabled && cfg.has_key) $('llm-badge').classList.add('on');
     } catch (e) { $('llm-badge').textContent = '未知'; }
-    loadMemory(); loadLibrary();
+    loadMemory(); loadLibrary(); renderResources();
   }
 
   document.querySelectorAll('.chip[data-t]').forEach(b => b.addEventListener('click', () => { inputEl.value = b.dataset.t; inputEl.focus(); }));
@@ -747,6 +798,7 @@
     const report = (task.steps || []).find(s => s.tool === 'report_exporter');
     const compile = (task.steps || []).find(s => s.tool === 'compile_invoker');
     const bom = (task.steps || []).find(s => s.tool === 'bom_generator');
+    const board = (task.steps || []).find(s => s.tool === 'board_info_query');
     const files = (assemble && assemble.files) ? assemble.files : [];
     const el = $('result');
     if (!files.length && !report) { el.innerHTML = ''; return; }
@@ -763,11 +815,18 @@
     }
     html += '<span class="dl" id="dl-zip">⬇ 下载 ZIP</span>';
     html += '<span class="dl" id="dl-save">保存到学习库</span>';
+    if (board && board.data && board.data.vendor_url) {
+      html += '<a class="dl" href="' + esc(board.data.vendor_url) + '" target="_blank" rel="noopener">🏭 ' + esc(board.data.vendor || '芯片官网') + '</a>';
+      if (board.data.datasheet_url) html += '<a class="dl" href="' + esc(board.data.datasheet_url) + '" target="_blank" rel="noopener">📄 数据手册</a>';
+    }
     if (report && report.files && report.files.length) html += '<span class="dl" id="dl-report">回放报告</span>';
     html += '</div><div class="filetree">' + esc(buildTree(files.map(f => f.name))) + '</div><div class="tabs">' + tabs + '</div><div style="position:relative"><pre class="codeview" id="codeview"></pre><button class="copy-btn" id="copy-btn">复制</button></div></div>';
     if (bom && bom.data && bom.data.items && bom.data.items.length) {
-      html += '<div class="panel"><div class="panel-title">物料清单（BOM）</div><table class="table"><thead><tr><th>名称</th><th>参数</th><th>封装</th><th>数量</th><th>参考单价</th><th>备注</th></tr></thead><tbody>';
-      bom.data.items.forEach(it => { html += '<tr><td>' + esc(it.name) + '</td><td>' + esc(it.param) + '</td><td>' + esc(it.pkg) + '</td><td>' + it.qty + '</td><td>¥' + it.price + '</td><td>' + esc(it.note) + '</td></tr>'; });
+      html += '<div class="panel"><div class="panel-title">物料清单（BOM）</div><div style="font-size:12px;color:var(--text-3);margin-bottom:8px">点击带下划线的元件名可跳转官网 / 立创商城采购</div><table class="table"><thead><tr><th>名称</th><th>参数</th><th>封装</th><th>数量</th><th>参考单价</th><th>备注</th></tr></thead><tbody>';
+      bom.data.items.forEach(it => {
+        const nm = it.url ? '<a class="bom-link" href="' + esc(it.url) + '" target="_blank" rel="noopener">' + esc(it.name) + '</a>' : esc(it.name);
+        html += '<tr><td>' + nm + '</td><td>' + esc(it.param) + '</td><td>' + esc(it.pkg) + '</td><td>' + it.qty + '</td><td>¥' + it.price + '</td><td>' + esc(it.note) + '</td></tr>';
+      });
       html += '</tbody></table><div class="bom-total">参考总价：¥' + (bom.data.total ? Number(bom.data.total).toFixed(2) : '0.00') + '</div></div>';
     }
     if (report && report.files && report.files.length) html += '<div class="panel"><div class="panel-title">执行回放</div><iframe class="report-frame" id="report-frame"></iframe></div>';
@@ -1067,6 +1126,42 @@
     try { await fetch('/api/library/save/' + currentTaskId, { method: 'POST' }); statusEl.textContent = '已保存到学习库'; loadLibrary(); }
     catch (e) { statusEl.textContent = '保存失败：' + e.message; }
   }
+
+  // ============ 外部资源导航 ============
+  const RESOURCES = {
+    sim: [
+      { name: 'Wokwi', d: 'Arduino / ESP32 / STM32 在线仿真', url: 'https://wokwi.com' },
+      { name: 'Tinkercad Circuits', d: 'Autodesk 在线电路仿真', url: 'https://www.tinkercad.com/circuits' },
+      { name: '嘉立创 EDA 专业版', d: '在线原理图 + PCB 设计', url: 'https://pro.lceda.cn' },
+      { name: 'Falstad 电路仿真', d: '交互式电路仿真', url: 'https://www.falstad.com/circuit/' }
+    ],
+    shop: [
+      { name: '立创商城', d: '元器件一站式采购', url: 'https://www.szlcsc.com' },
+      { name: '得捷电子 Digi-Key', d: '海外元器件采购', url: 'https://www.digikey.cn' },
+      { name: '贸泽电子 Mouser', d: '海外元器件采购', url: 'https://www.mouser.cn' }
+    ],
+    chip: [
+      { name: 'ST 意法半导体', d: 'STM32 系列官网', url: 'https://www.st.com' },
+      { name: 'TI 德州仪器', d: '模拟 / 电源 / MCU', url: 'https://www.ti.com.cn' },
+      { name: 'Microchip 微芯', d: 'AVR / PIC', url: 'https://www.microchip.com' },
+      { name: '乐鑫 Espressif', d: 'ESP32 / ESP8266', url: 'https://www.espressif.com' },
+      { name: 'NXP 恩智浦', d: 'LPC / i.MX', url: 'https://www.nxp.com.cn' },
+      { name: '瑞萨 Renesas', d: 'RL78 / RX', url: 'https://www.renesas.cn' }
+    ]
+  };
+  function renderResources() {
+    const el = $('resources');
+    if (!el) return;
+    const sec = (title, icon, items) => {
+      let html = '<div class="res-sec-title">' + icon + ' ' + title + '</div><div class="res-grid">';
+      items.forEach(r => { html += '<a class="res-card" href="' + r.url + '" target="_blank" rel="noopener"><b>' + esc(r.name) + '</b><span class="ext">↗</span><div class="d">' + esc(r.d) + '</div></a>'; });
+      html += '</div>';
+      return html;
+    };
+    el.innerHTML = sec('在线仿真', '⚡', RESOURCES.sim) + sec('元器件采购', '🛒', RESOURCES.shop) + sec('芯片官网', '🏭', RESOURCES.chip);
+  }
+  $('sim-btn').addEventListener('click', (e) => { e.stopPropagation(); $('sim-dropdown').classList.toggle('open'); });
+  document.addEventListener('click', () => $('sim-dropdown').classList.remove('open'));
 
   // ============ 调试诊断 ============
   function renderDebug(d, el) {

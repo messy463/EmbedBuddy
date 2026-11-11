@@ -164,3 +164,14 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 - 编译验证在无交叉编译器时降级为**语法检查**（g++/gcc + stub 头文件），结果如实标注，不等同于真实硬件编译。
 - LLM 生成的 C 代码不保证 100% 正确；核心价值在于 **Agent 调度与可观测执行流程**，而非零 bug 代码。
 - 安装 PlatformIO CLI 或 `arm-none-eabi-gcc` 后，`compile_invoker` 会自动升级为真实编译。
+
+## 十二、外部资源导航
+
+集成常用嵌入式开发外部资源，帮助快速定位与跳转：
+
+- **在线仿真（header 醒目入口 ⚡）**：Wokwi、Tinkercad Circuits、嘉立创 EDA 专业版、Falstad
+- **资源导航视图**（侧边栏「🔗 资源导航」）：
+  - 在线仿真：Wokwi / Tinkercad / 嘉立创 EDA / Falstad
+  - 元器件采购：立创商城 / 得捷 Digi-Key / 贸泽 Mouser
+  - 芯片官网：ST / TI / Microchip / 乐鑫 / NXP / 瑞萨
+- **元器件官网自动关联**：任务涉及芯片时，成品区自动附带「🏭 芯片官网 + 📄 数据手册」按钮；BOM 物料清单中每个元件名可点击，MCU/传感器跳转厂商官网，通用元件（LED/电阻/蜂鸣器等）跳转立创商城采购页。

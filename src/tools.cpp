@@ -214,6 +214,41 @@ json find_board(const std::string& mcu) {
 }
 
 // ============================================================
+// 元器件/芯片 官网链接库
+// ============================================================
+static const json& mcu_link_db() {
+    static const json db = json::parse(R"JSON({
+  "stm32f103c8t6": {
+    "name": "STM32F103C8T6",
+    "vendor": "ST 意法半导体",
+    "url": "https://www.st.com/zh/microcontrollers-microprocessors/stm32f103c8.html",
+    "datasheet": "https://www.st.com/resource/en/datasheet/stm32f103c8.pdf"
+  },
+  "atmega328p": {
+    "name": "ATmega328P",
+    "vendor": "Microchip 微芯",
+    "url": "https://www.microchip.com/en-us/product/ATmega328P",
+    "datasheet": "https://ww1.microchip.com/downloads/en/DeviceDoc/Atmel-7810-Automotive-Microcontrollers-ATmega328P_Datasheet.pdf"
+  },
+  "esp32": {
+    "name": "ESP32",
+    "vendor": "乐鑫 Espressif",
+    "url": "https://www.espressif.com/zh-hans/products/socs/esp32",
+    "datasheet": "https://www.espressif.com/sites/default/files/documentation/esp32_datasheet_cn.pdf"
+  }
+})JSON");
+    return db;
+}
+
+json find_mcu_link(const std::string& mcu) {
+    std::string low = to_lower(mcu);
+    for (const auto& [key, val] : mcu_link_db().items()) {
+        if (low.find(key) != std::string::npos) return val;
+    }
+    return json();
+}
+
+// ============================================================
 // 工具 1：board_info_query —— 查询板卡
 // ============================================================
 class BoardInfoQueryTool : public Tool {
@@ -230,9 +265,22 @@ public:
             return r;
         }
         r.data = board;
+        // 附加芯片官网链接
+        json link = find_mcu_link(mcu);
+        if (!link.is_null()) {
+            r.data["vendor"] = link.value("vendor", "");
+            r.data["vendor_url"] = link.value("url", "");
+            r.data["datasheet_url"] = link.value("datasheet", "");
+        }
         std::ostringstream os;
         os << "[板卡] " << board["name"].get<std::string>() << "\n";
         os << "  MCU      : " << board["mcu"].get<std::string>() << "\n";
+        if (!link.is_null()) {
+            os << "  厂商     : " << link.value("vendor", "") << "\n";
+            os << "  官网     : " << link.value("url", "") << "\n";
+            if (!link.value("datasheet", "").empty())
+                os << "  数据手册 : " << link.value("datasheet", "") << "\n";
+        }
         os << "  工作电压 : " << board["voltage"].get<std::string>() << "\n";
         os << "  逻辑电平 : " << board["logic"].get<std::string>() << "\n";
         os << "  板载 LED : " << board["onboard_led"].get<std::string>() << "\n";
@@ -1507,39 +1555,55 @@ public:
         json items = json::array();
         auto add = [&](const std::string& name, const std::string& param,
                        const std::string& pkg, int qty, const std::string& price,
-                       const std::string& note) {
+                       const std::string& note, const std::string& url = "") {
             items.push_back({{"name", name}, {"param", param}, {"pkg", pkg},
-                             {"qty", qty}, {"price", price}, {"note", note}});
+                             {"qty", qty}, {"price", price}, {"note", note}, {"url", url}});
         };
 
         // 板卡本体
         if (platform == "arduino")
-            add("Arduino Uno 开发板", "ATmega328P", "DIP", 1, "20.00", "主控板");
+            add("Arduino Uno 开发板", "ATmega328P", "DIP", 1, "20.00", "主控板",
+                "https://www.microchip.com/en-us/product/ATmega328P");
         else if (platform == "esp32")
-            add("ESP32 DevKit 开发板", "ESP32-WROOM-32", "模块", 1, "25.00", "主控板");
+            add("ESP32 DevKit 开发板", "ESP32-WROOM-32", "模块", 1, "25.00", "主控板",
+                "https://www.espressif.com/zh-hans/products/devkits");
         else
-            add("STM32F103C8T6 核心板", "Blue Pill", "模块", 1, "15.00", "主控板");
+            add("STM32F103C8T6 核心板", "Blue Pill", "模块", 1, "15.00", "主控板",
+                "https://www.st.com/zh/microcontrollers-microprocessors/stm32f103c8.html");
 
         // 根据外设分配元件
         for (auto& a : assigns) {
             std::string n = a.value("name", "");
-            if (n == "led")
-                add("发光二极管 LED", "5mm 红/绿", "直插", 1, "0.05", "指示"),
-                add("限流电阻", "220Ω", "直插", 1, "0.01", "串 LED");
-            else if (n == "DHT11")
-                add("DHT11 温湿度模块", "3 脚 VCC/DATA/GND", "模块", 1, "5.00", "传感器"),
-                add("上拉电阻", "4.7kΩ", "直插", 1, "0.01", "DATA 上拉");
-            else if (n == "buzzer") {
-                add("有源蜂鸣器", "5V/3.3V", "直插", 1, "0.80", "报警");
-                add("三极管 S8050", "NPN", "TO-92", 1, "0.05", "驱动蜂鸣器");
-                add("基极电阻", "1kΩ", "直插", 1, "0.01", "三极管基极");
-                add("续流二极管 1N4148", "开关二极管", "DO-35", 1, "0.03", "反并蜂鸣器");
-            } else if (n == "key")
-                add("轻触按键", "6x6mm", "直插", 1, "0.10", "输入"),
-                add("下拉电阻", "10kΩ", "直插", 1, "0.01", "按键下拉");
+            if (n == "led") {
+                add("发光二极管 LED", "5mm 红/绿", "直插", 1, "0.05", "指示",
+                    "https://so.szlcsc.com/global.html?k=LED");
+                add("限流电阻", "220Ω", "直插", 1, "0.01", "串 LED",
+                    "https://so.szlcsc.com/global.html?k=电阻");
+            } else if (n == "DHT11") {
+                add("DHT11 温湿度模块", "3 脚 VCC/DATA/GND", "模块", 1, "5.00", "传感器",
+                    "https://www.aosong.com/products-21.html");
+                add("上拉电阻", "4.7kΩ", "直插", 1, "0.01", "DATA 上拉",
+                    "https://so.szlcsc.com/global.html?k=电阻");
+            } else if (n == "buzzer") {
+                add("有源蜂鸣器", "5V/3.3V", "直插", 1, "0.80", "报警",
+                    "https://so.szlcsc.com/global.html?k=蜂鸣器");
+                add("三极管 S8050", "NPN", "TO-92", 1, "0.05", "驱动蜂鸣器",
+                    "https://so.szlcsc.com/global.html?k=S8050");
+                add("基极电阻", "1kΩ", "直插", 1, "0.01", "三极管基极",
+                    "https://so.szlcsc.com/global.html?k=电阻");
+                add("续流二极管 1N4148", "开关二极管", "DO-35", 1, "0.03", "反并蜂鸣器",
+                    "https://so.szlcsc.com/global.html?k=1N4148");
+            } else if (n == "key") {
+                add("轻触按键", "6x6mm", "直插", 1, "0.10", "输入",
+                    "https://so.szlcsc.com/global.html?k=轻触按键");
+                add("下拉电阻", "10kΩ", "直插", 1, "0.01", "按键下拉",
+                    "https://so.szlcsc.com/global.html?k=电阻");
+            }
         }
-        add("面包板", "MB-102", "830 孔", 1, "5.00", "可选");
-        add("杜邦线", "公对母/母对母", "40P", 1, "3.00", "若干");
+        add("面包板", "MB-102", "830 孔", 1, "5.00", "可选",
+            "https://so.szlcsc.com/global.html?k=面包板");
+        add("杜邦线", "公对母/母对母", "40P", 1, "3.00", "若干",
+            "https://so.szlcsc.com/global.html?k=杜邦线");
 
         // 计算总价
         double total = 0;
