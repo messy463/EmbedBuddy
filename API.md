@@ -40,6 +40,8 @@
 | GET | `/api/project/:id/files` | 导入工程文件列表（input/work） |
 | GET | `/api/project/:id/file?path=&base=` | 读取导入工程文件 |
 
+> 环境变量：`PORT`（端口）、`MINIBUDDY_LLM_API_KEY`（覆盖配置中的 Key）、`MINIBUDDY_NO_LLM=1`（强制关闭大模型，用于无 Key 降级验收）、`MINIBUDDY_ARM_TOOLCHAIN`（自定义工具链目录）、`MINIBUDDY_INJECT_FAULT`（测试故障注入）。
+
 ---
 
 ## 1. 提交任务

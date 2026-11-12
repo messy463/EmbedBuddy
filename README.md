@@ -14,11 +14,28 @@
 ### 编译与运行
 ```bash
 bash build.sh        # 一键编译（静态链接，产出 minibuddy.exe）
+copy config.example.json config.json   # 首次运行：填写 API Key（可留空，生成任务走规则引擎）
 ./minibuddy.exe      # 启动服务
 # 浏览器打开 http://localhost:8080  → MiniEmbedBuddy Studio 工作台
 ```
 
 Windows 用户也可以直接双击项目根目录的 `start.bat`。脚本会自动切换到正确的工程目录、启动服务并打开浏览器；黑色窗口需要保持打开。
+
+### 依赖清单
+
+| 依赖 | 版本 / 位置 | 必需性 |
+|------|-------------|--------|
+| Windows 10/11 x64 | — | 必需 |
+| MinGW-w64 g++ | 实测 15.2.0 | 必需（编译服务） |
+| `cpp-httplib` / `nlohmann/json` | 已内置 `include/` 单头文件 | 必需（无需包管理） |
+| Arm GNU Toolchain | 实测 13.3.1（`C:\ST\STM32CubeCLT_*\GNU-tools-for-STM32\bin`） | STM32 真实编译必需 |
+| STM32CubeF1 | 实测 V1.8.7（`%USERPROFILE%\STM32Cube\Repository\STM32Cube_FW_F1_*`） | STM32 真实编译必需 |
+| DeepSeek / OpenAI 兼容 Key | `config.json` 或 Studio「API」配置 | 可选（改工程/修复/讲解需要；无 Key 时生成任务降级） |
+| Python 3.10+ | 测试脚本 | 可选（验收测试） |
+| Microsoft Edge | 浏览器验收 CDP | 可选（`tests/studio_e2e.mjs`） |
+| pypdf | 原理图助手 PDF 解析 | 可选 |
+
+`config.json` 含密钥，已在 `.gitignore` 中；模板见 `config.example.json`。
 
 ### 答辩演示案例
 | 一句话输入 | 产出 |
@@ -147,6 +164,10 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 │       └── app.js    # 工作区、轮询、构建/成品/终端面板、导入与工具
 ├── data/sample.ioc   # 示例配置文件（供 file_reader 演示）
 ├── data/sample_project/  # 「导入现有工程 → AI 修改」验收样例工程
+├── tests/fixtures/broken_project/  # 故意含语法错误的工程（异常/修复验收）
+├── docs/screenshots/ # Studio 实机截图（答辩材料）
+├── FINAL_ACCEPTANCE.md  # 最终验收报告（516 项断言、异常矩阵、未测试清单）
+├── config.example.json  # 配置模板（config.json 含 Key，不提交）
 ├── config.json       # 端口与 LLM 配置
 ├── build.sh          # 一键编译
 └── output/           # 成品输出（运行时生成）
@@ -378,7 +399,7 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 - **错误定位**：构建诊断表点击某行 → 自动打开对应文件并滚动/高亮该行；编辑器行号标红
 - **编辑器**：自研轻量 C/C++ 高亮（关键字/类型/字符串/数字/注释/预处理/函数调用），无外部依赖
 - **深链接**：`#task=task_12`、`#project=proj_1`、`#task=task_12&tab=dag`，刷新不丢上下文
-- **原有能力全部保留**：原理图助手（PDF）、硬件调试诊断、学习库、资源导航、会话记忆、LLM 配置
+- **原有能力全部保留**：原理图助手（PDF）、硬件调试诊断、学习库（列表 + 保存）、资源导航、会话记忆、工具清单、行级 AI 代码讲解、LLM 配置
 
 ### 3. 前端架构
 
@@ -416,9 +437,10 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 | 外设验收测试 | `tests/periph_acceptance.py` | 三场景端到端 + 组件库接口 + ZIP/产物 + 旧模板回归（92 用例） |
 | 工程修改验收测试 | `tests/project_acceptance.py` | 导入 → 计划/Diff → 确认 → 编译 → 交付 → 回滚 → 不合理需求 → ZIP 导入（48 用例） |
 | Agent 闭环测试 | `tests/agent_build_fix_test.py` | 故障注入→AI 修复；工具链缺失→任务必须失败（11 用例，自动拉起独立服务进程） |
-| **Studio 浏览器验收** | `tests/studio_e2e.mjs` | Edge headless + CDP 真实点击：导入→审批 Diff→编译→ZIP→生成工程→响应式→控制台/网络（36 用例） |
+| **最终集成 / 异常验收** | `tests/final_integration.py` | 环境与接口、生成闭环、改工程闭环、非法输入/路径穿越/不支持需求/取消/损坏工程、无 Key 降级、无工具链（90 用例） |
+| **Studio 浏览器验收** | `tests/studio_e2e.mjs` | Edge headless + CDP 真实点击：导入→审批 Diff→编译→ZIP→生成工程→记忆/工具/学习库/讲解→响应式→控制台/网络（42 用例） |
 
-共 10 套测试、**420 项断言**，全部通过（`test_build` 的 `--llm` 会真实联网调用大模型）。
+共 11 套测试、**516 项断言**，全部通过（`test_build` 的 `--llm` 会真实联网调用大模型）。详见 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。
 
 运行方式：
 ```bash
@@ -443,7 +465,35 @@ python tests/build_acceptance.py
 python tests/periph_acceptance.py
 python tests/project_acceptance.py
 python tests/agent_build_fix_test.py     # 自动在 8090/8091 端口拉起独立服务
+python tests/final_integration.py        # 最终集成 + 异常验收（90 项，会自动拉起 8097/8098）
 
 # Studio 前端浏览器验收（Edge headless + CDP 真实点击）
 node tests/studio_e2e.mjs
 ```
+
+## 十八、最终验收与答辩
+
+完整报告见 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。核心结论：
+
+- **11 套测试 / 516 项断言全部通过**，0 失败
+- 生成任务 `task_162`：DHT11 报警工程，真实编译 `artifacts`，Flash 4352 B / RAM 1584 B
+- 改工程任务 `task_150`：修改 5 个文件，真实编译 `artifacts`，Flash 3888 B / RAM 1664 B，ZIP/报告/回滚全部验证
+- Studio 浏览器验收 42 项：**控制台 0 错误、0 未捕获异常、0 失败 API 请求**
+- 异常全覆盖：无 API Key、工具链缺失、任务取消、损坏工程、非法输入、ZIP 路径穿越、不支持需求
+
+### 答辩演示（约 6 分钟）
+
+1. `start.bat` 启动 → 打开 Studio，介绍四区布局
+2. 「导入工程」→ `data/sample_project` → 自动切「改工程」
+3. 输入“增加按键控制 LED……串口输出状态” → 观察 DAG/事件流
+4. 「修改对比」审核 Diff → 确认应用
+5. 「构建验证」看验证阶梯/Flash/RAM/产物 → 点击诊断跳转源码行
+6. 「成品」下载 ZIP / 修改报告 / 变更清单（可选演示撤销）
+7. 切「生成」模式演示 DHT11 报警工程
+8. 展示记忆 / 工具清单 / 学习库 / AI 讲解，最后运行 `python tests/final_integration.py` 摘要
+
+截图：`docs/screenshots/studio_3_plan.png`（计划与 Diff）、`studio_4_done.png`（交付）、`studio_6_generate.png`（DAG）、`studio_5_narrow.png`（响应式）。
+
+### 明确未测试
+
+真机烧录与硬件验证、Keil/IAR 构建、ESP32/NXP/TI 后端、多用户并发、真实移动端矩阵、在线裸编辑保存、>3000 文件超大工程。
