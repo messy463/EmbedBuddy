@@ -15,11 +15,15 @@
 
 ### 编译与运行
 ```bash
+# 编译前请先关闭正在运行的服务（Windows 不允许覆盖运行中的 exe）
 bash build.sh        # 一键编译（静态链接，产出 minibuddy.exe）
 copy config.example.json config.json   # 首次运行：填写 API Key（可留空，生成任务走规则引擎）
 ./minibuddy.exe      # 启动服务
+python check_env.py  # 可选：环境自检（工具链/配置/端口/前端）
 # 浏览器打开 http://localhost:8080  → MiniEmbedBuddy Studio 工作台
 ```
+
+> ⚠️ 不要直接双击 `frontend/index.html`：Studio 需要由服务托管，`file://` 下无法访问 `/api` 与 `/static`。请用 `start.bat` 或 `minibuddy.exe` 启动。
 
 Windows 用户也可以直接双击项目根目录的 `start.bat`。脚本会自动切换到正确的工程目录、启动服务并打开浏览器；黑色窗口需要保持打开。
 
@@ -167,6 +171,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 ├── data/sample.ioc   # 示例配置文件（供 file_reader 演示）
 ├── data/sample_project/  # 「导入现有工程 → AI 修改」验收样例工程
 ├── tests/fixtures/broken_project/  # 故意含语法错误的工程（异常/修复验收）
+├── check_env.py      # 环境自检（缺工具链/Key/端口占用时给出修复建议）
 ├── docs/screenshots/ # Studio 实机截图（答辩材料）
 ├── PROJECT_GUIDE.md     # 面向使用者的项目介绍与使用指南
 ├── FINAL_ACCEPTANCE.md  # 最终验收报告（516 项断言、异常矩阵、未测试清单）

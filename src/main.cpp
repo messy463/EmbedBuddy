@@ -85,6 +85,23 @@ int main() {
         return 2;
     }
 
+    // 端口占用预检：Windows 的 SO_REUSEADDR 允许两个进程绑定同一端口，
+    // 会出现“新实例也在监听、请求却被旧实例处理”的混乱，这里直接拦下。
+    {
+        httplib::Client probe("127.0.0.1", port);
+        probe.set_connection_timeout(0, 500000);
+        probe.set_read_timeout(0, 500000);
+        auto r = probe.Get("/api/health");
+        if (r) {
+            bool ours = r->status == 200 && r->body.find("MiniEmbedBuddy") != std::string::npos;
+            std::cerr << (ours
+                ? "MiniEmbedBuddy is already running on port "
+                : "Port is already in use by another HTTP service: ") << port << std::endl;
+            std::cerr << "Close the old process (or change port in config.json) and retry." << std::endl;
+            return 1;
+        }
+    }
+
     Agent agent;
     Library library;
     httplib::Server svr;
@@ -132,8 +149,16 @@ int main() {
     svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
         std::string html = read_file("frontend/index.html");
         if (html.empty()) {
-            res.status = 404;
-            res.set_content("frontend/index.html not found", "text/plain");
+            res.status = 500;
+            res.set_content(
+                "<!doctype html><meta charset='utf-8'>"
+                "<div style='font:15px/1.8 sans-serif;padding:40px;background:#0b111b;color:#d8e2ee'>"
+                "<h2 style='color:#f59e0b'>找不到 frontend/index.html</h2>"
+                "<p>请从完整工程目录运行 <b>minibuddy.exe</b>（不要只复制 exe 到其它目录）。</p>"
+                "<p>当前工作目录：<code>" + fs::current_path().string() + "</code></p>"
+                "<p>修复：在项目根目录执行 <code>bash build.sh</code>，再双击 <b>start.bat</b>。</p>"
+                "</div>",
+                "text/html; charset=utf-8");
             return;
         }
         res.set_content(html, "text/html; charset=utf-8");
@@ -346,10 +371,19 @@ int main() {
             res.set_content("{\"error\":\"code and line required\"}", "application/json");
             return;
         }
-        auto exp = LlmClient::explain_line(code, line);
+        if (!LlmClient::enabled()) {
+            res.status = 422;
+            res.set_content(json{{"error", "讲解需要大模型：请先在 API 配置中填写 Key"}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        // 大模型偶发返回非 JSON，重试最多 3 次，避免一次抖动就让前端报错
+        std::optional<json> exp;
+        for (int attempt = 0; attempt < 3 && !exp; ++attempt)
+            exp = LlmClient::explain_line(code, line);
         if (!exp) {
             res.status = 422;
-            res.set_content(json{{"error", "讲解失败：请先配置并启用大模型"}}.dump(),
+            res.set_content(json{{"error", "讲解失败：大模型多次返回异常，请稍后重试"}}.dump(),
                             "application/json; charset=utf-8");
             return;
         }

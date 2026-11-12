@@ -11,10 +11,26 @@ if exist "config.json" (
   echo [INFO] For project modification / AI repair, copy config.example.json to config.json and fill llm.api_key.
 )
 
+rem 如已在运行，只打开浏览器，避免重复启动
+powershell -NoProfile -Command "try { $r = Invoke-RestMethod ('http://127.0.0.1:%PORT%/api/health') -TimeoutSec 2; if ($r.ok) { exit 0 } } catch { }; exit 1"
+if not errorlevel 1 (
+  echo [INFO] MiniEmbedBuddy is already running on port %PORT%.
+  echo [INFO] Opening browser: http://127.0.0.1:%PORT%
+  start "" "http://127.0.0.1:%PORT%"
+  exit /b 0
+)
+
 if not exist "minibuddy.exe" (
   echo [ERROR] minibuddy.exe not found in:
   echo %CD%
   echo Run: bash build.sh
+  pause
+  exit /b 1
+)
+
+if not exist "frontend\index.html" (
+  echo [ERROR] frontend\index.html not found.
+  echo Please run start.bat from the complete project directory (frontend, config.example.json, src...).
   pause
   exit /b 1
 )

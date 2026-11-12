@@ -4,6 +4,26 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MiniEmbedBuddy Studio · 嵌入式 AI 工作台</title>
+<script>
+/* 直接双击 index.html（file://）时给出明确指引，避免“页面能开但功能全坏” */
+if (location.protocol === 'file:') {
+  document.addEventListener('DOMContentLoaded', function () {
+    var mask = document.createElement('div');
+    mask.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#070b12;color:#d8e2ee;' +
+      'font:14px/1.9 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;display:flex;' +
+      'align-items:center;justify-content:center;padding:40px;text-align:center';
+    mask.innerHTML = '<div style="max-width:620px">' +
+      '<h2 style="color:#38bdf8;margin:0 0 12px">请通过服务启动，不要直接双击 index.html</h2>' +
+      '<p>Studio 需要由 <b>minibuddy.exe</b> 托管，直接以 file:// 打开会加载不到样式与 /api 接口。</p>' +
+      '<p style="background:#101a28;border:1px solid #263a52;border-radius:10px;padding:14px;text-align:left">' +
+      '① 双击项目根目录的 <b>start.bat</b>（或命令行运行 <b>minibuddy.exe</b>）<br>' +
+      '② 浏览器访问 <b>http://localhost:8080</b></p>' +
+      '<p style="color:#9db0c6">首次使用请确认已执行 <b>bash build.sh</b> 生成 minibuddy.exe。</p>' +
+      '</div>';
+    document.body.appendChild(mask);
+  });
+}
+</script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2338bdf8'/%3E%3Ctext x='16' y='22' font-size='17' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%2304101d'%3EM%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/styles.css">
 </head>

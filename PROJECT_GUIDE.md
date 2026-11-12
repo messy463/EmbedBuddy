@@ -186,6 +186,10 @@ bash build.sh
 
 成功后生成 `minibuddy.exe`（约 6 MB，静态链接，无需 DLL）。
 
+> ⚠️ **编译前必须先关闭正在运行的服务**：Windows 不允许覆盖正在使用的 exe，否则会报
+> `cannot open output file minibuddy.exe: Permission denied`。
+> `build.sh` 会先检测并给出提示；也可执行 `taskkill /IM minibuddy.exe /F` 后再编译。
+
 ### 4.5 启动
 
 **方式一（推荐）：双击 `start.bat`**
@@ -205,6 +209,16 @@ http://localhost:8080
 ```
 
 ### 4.6 验证是否正常
+
+先运行环境自检（推荐）：
+
+```bash
+python check_env.py
+```
+
+它会逐项检查：`minibuddy.exe`、前端文件、`config.json`、API Key、服务端口、Studio 首页、静态资源、16 个工具、Arm 工具链、CubeF1、Edge、pypdf、`output/` 可写性，并给出修复建议。
+
+也可以直接请求健康检查：
 
 ```bash
 curl http://127.0.0.1:8080/api/health
@@ -630,6 +644,24 @@ A：编辑器用于查看/审核，不提供绕过验证的裸编辑保存；修
 **Q12：测试脚本会不会修改我的工程？**  
 A：测试导入的是副本（`data/sample_project`），不会修改源目录；所有产物在 `output/`。
 
+**Q13：双击 `frontend/index.html`，页面样式全无、按钮都没反应？**  
+A：Studio 必须由服务托管，不能以 `file://` 直接打开（浏览器会拦截 `/api` 与 `/static`）。请双击 `start.bat` 或运行 `minibuddy.exe`，访问 `http://localhost:8080`。直接双击 HTML 时页面也会显示同样的提示。
+
+**Q14：`bash build.sh` 报 `Permission denied` / `cannot open output file minibuddy.exe`？**  
+A：服务正在运行，exe 被占用。关闭服务窗口，或执行 `taskkill /IM minibuddy.exe /F`，再重新编译；`build.sh` 已内置检测并提示。
+
+**Q15：启动后立刻退出，或提示 `already running` / `Port is already in use`？**  
+A：该端口已有实例（或其它程序）在监听。`start.bat` 检测到已运行时会直接打开浏览器；如果是别的程序占用，请关闭它或修改 `config.json` 的 `port`。
+
+**Q16：把 `minibuddy.exe` 单独复制到别的电脑/目录，页面 404 或提示找不到 `frontend/index.html`？**  
+A：不能只复制 exe。请复制完整项目目录（至少包含 `frontend/`、`config.example.json`、`data/`），或在目标机重新 `git clone` + `bash build.sh`。
+
+**Q17：测试脚本报 `Connection refused` / `HTTP 404`？**  
+A：Python 验收测试需要先启动服务（8080）；`final_integration.py` 还需要 API Key 与 STM32 工具链；`studio_e2e.mjs` 还需要 Edge。先运行 `python check_env.py` 看缺什么，再按提示补齐。
+
+**Q18：`tests/test_build.exe --llm` 或 `project_acceptance.py` 部分失败？**  
+A：这些测试会真实调用大模型与工具链，属于“依赖不满足就失败”的测试，不是功能坏了。确认 `config.json` 的 Key 有效、`/api/toolchain` 显示工具链/固件包均可用。
+
 ---
 
 ## 12. 已知限制
@@ -637,6 +669,7 @@ A：测试导入的是副本（`data/sample_project`），不会修改源目录�
 | 限制 | 说明 |
 |------|------|
 | 仅 Windows | 依赖 WinHTTP 与 CreateProcessW |
+| 编译需停服务 | Windows 不允许覆盖运行中的 exe；`build.sh` 会提示 |
 | 不烧录 | 无 ST-Link/OpenOCD 集成，硬件验证需自行完成 |
 | 平台范围 | STM32F1 完整；ESP32/NXP/TI 未实现 |
 | Keil/IAR | 仅文件分析，不按原构建系统编译 |
