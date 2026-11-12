@@ -4,6 +4,8 @@
 
 复刻 WorkBuddy 内核：**一句话 → 自己拆步骤 → 调工具 → 交成品**。
 
+> 📖 面向使用者的完整介绍与操作手册（安装、配置、界面、场景教程、FAQ）：[`PROJECT_GUIDE.md`](PROJECT_GUIDE.md)
+
 ## 一、快速开始
 
 ### 环境要求
@@ -166,6 +168,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 ├── data/sample_project/  # 「导入现有工程 → AI 修改」验收样例工程
 ├── tests/fixtures/broken_project/  # 故意含语法错误的工程（异常/修复验收）
 ├── docs/screenshots/ # Studio 实机截图（答辩材料）
+├── PROJECT_GUIDE.md     # 面向使用者的项目介绍与使用指南
 ├── FINAL_ACCEPTANCE.md  # 最终验收报告（516 项断言、异常矩阵、未测试清单）
 ├── config.example.json  # 配置模板（config.json 含 Key，不提交）
 ├── config.json       # 端口与 LLM 配置
