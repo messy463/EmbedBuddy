@@ -39,6 +39,8 @@
 | GET | `/api/task/:id/file?path=` | 读取任务工作副本文件（编辑器） |
 | GET | `/api/project/:id/files` | 导入工程文件列表（input/work） |
 | GET | `/api/project/:id/file?path=&base=` | 读取导入工程文件 |
+| GET | `/api/deps` | 运行环境依赖检测（Python / pypdf / 工具链 / 固件包） |
+| POST | `/api/deps/install` | 授权安装轻量依赖（当前支持 pypdf） |
 
 > 环境变量：`PORT`（端口）、`MINIBUDDY_LLM_API_KEY`（覆盖配置中的 Key）、`MINIBUDDY_NO_LLM=1`（强制关闭大模型，用于无 Key 降级验收）、`MINIBUDDY_ARM_TOOLCHAIN`（自定义工具链目录）、`MINIBUDDY_INJECT_FAULT`（测试故障注入）。
 
@@ -303,7 +305,7 @@ multipart/form-data 上传，字段 `file`（PDF 文件）。
 }
 ```
 
-ZIP 会先校验条目名（拒绝绝对路径/盘符/`..`），再解压并二次校验落盘路径；非法压缩包返回 `422`。
+ZIP 会先校验条目名（拒绝绝对路径/盘符/`..`），支持 `stm32_xxx/` 这类目录条目，并自动把单层顶层目录当作工程根；解压后再校验落盘路径，非法压缩包返回 `422`。
 
 ### 2. 提交修改需求 `POST /api/project/:id/task`
 
@@ -407,6 +409,36 @@ ZIP 会先校验条目名（拒绝绝对路径/盘符/`..`），再解压并二�
 - `#task=task_121`：打开任务并恢复代码/构建/成品/Diff 视图
 - `#project=proj_9`：打开导入工程
 - `#task=task_121&tab=dag`：直接定位到某个工作区标签（`code/dag/diff/build/result`）
+
+---
+
+## 运行环境依赖（检测 / 授权安装）
+
+**GET** `/api/deps`
+
+```json
+{
+  "python":    { "ok": true,  "path": "C:/Python/python.exe", "version": "Python 3.14.0", "error": "" },
+  "pypdf":     { "ok": false, "version": "", "error": "未安装" },
+  "toolchain": { "ok": true,  "detail": "arm-none-eabi-gcc 13.3.1 ..." },
+  "firmware":  { "ok": true,  "detail": "C:/Users/.../STM32Cube_FW_F1_V1.8.7/..." },
+  "install_supported": ["pypdf"]
+}
+```
+
+**POST** `/api/deps/install`
+
+```json
+{ "name": "pypdf" }
+```
+
+后端执行 `python -m pip install --user --disable-pip-version-check pypdf`（失败时自动尝试 `ensurepip` / 非 `--user`），返回：
+
+```json
+{ "ok": true, "installed": true, "version": "7.0.1", "output": "Successfully installed pypdf-7.0.1", "error": "" }
+```
+
+仅支持白名单 `pypdf`；工具链/固件包体积大且需 ST 账号，不静默安装，前端「环境依赖」提供官方下载入口。
 
 ---
 

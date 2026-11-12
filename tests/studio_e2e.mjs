@@ -27,6 +27,62 @@ function check(cond, name, extra = '') {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+/* 构造最小 ZIP（store 模式，支持目录条目），用于验证“含 stm32_xxx/ 目录”的真实压缩包 */
+function storeZip(entries) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const e of entries) {
+    const name = Buffer.from(e.name, 'utf8');
+    const data = Buffer.from(e.data || '', 'utf8');
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(0, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    local.writeUInt16LE(0, 28);
+    const rec = Buffer.concat([local, name, data]);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(0, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(Buffer.concat([central, name]));
+    locals.push(rec);
+    offset += rec.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const parts = [...locals, cd];
+  const cdOffset = offset;
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+  parts.push(eocd);
+  return Buffer.concat(parts);
+}
+
 async function waitFor(fn, timeout = 30000, interval = 300) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeout) {
@@ -160,6 +216,47 @@ async function main() {
       '自动切换到「改工程」模式');
     await cdp.shot(path.join(OUT, '_studio_cdp_2_import.png'));
 
+    // ---------- 2b. ZIP 导入（含顶层目录条目，回归用户反馈） ----------
+    console.log('\n[2b] ZIP 导入（含 stm32_xxx/ 目录条目）');
+    const beforeProjects = await cdp.eval("document.querySelectorAll('#project-list .item').length");
+    const beforeHint = await cdp.eval("document.querySelector('#center-hint').textContent");
+    const zipB64 = storeZip([
+      { name: 'stm32_hal_ch1116/', data: '' },
+      { name: 'stm32_hal_ch1116/Core/Inc/main.h', data: '#ifndef __MAIN_H\n#define __MAIN_H\n#include "stm32f1xx_hal.h"\nvoid Error_Handler(void);\n#endif\n' },
+      { name: 'stm32_hal_ch1116/Core/Src/main.c', data: '#include "main.h"\nint main(void) { HAL_Init(); while (1) {} }\nvoid Error_Handler(void) {}\n' },
+      { name: 'stm32_hal_ch1116/CMakeLists.txt', data: 'cmake_minimum_required(VERSION 3.20)\nproject(stm32_hal_ch1116 C)\n' }
+    ]).toString('base64');
+    await cdp.eval("document.querySelector('#btn-import').click()");
+    await waitFor(async () => await cdp.eval("!!document.querySelector('#import-zip')"), 5000);
+    await cdp.eval(`(() => {
+      const bin = atob('${zipB64}');
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      const file = new File([arr], 'stm32_hal_ch1116.zip', { type: 'application/zip' });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      document.querySelector('#import-zip').files = dt.files;
+      return true;
+    })()`);
+    await cdp.eval("document.querySelectorAll('.modal-foot .btn')[1].click()");
+    const zipImported = await waitFor(async () => {
+      const hint = await cdp.eval("document.querySelector('#center-hint').textContent");
+      const n = await cdp.eval("document.querySelectorAll('#project-list .item').length");
+      return (/proj_/.test(hint) && hint !== beforeHint) || n > beforeProjects ? hint + ' / ' + n : null;
+    }, 30000);
+    check(!!zipImported, 'ZIP（含目录条目）导入成功', String(zipImported));
+    const zipTree = await cdp.eval("document.querySelectorAll('#file-tree .row.file').length");
+    check(zipTree >= 3, 'ZIP 工程文件树已加载', String(zipTree));
+
+    // 切回目录导入的样例工程，继续验证修改闭环
+    await cdp.eval(`(() => {
+      const el = [...document.querySelectorAll('#project-list .item')]
+        .find(e => e.textContent.includes('sample_project'));
+      if (el) el.click();
+      return !!el;
+    })()`);
+    await sleep(900);
+
     // ---------- 3. 提交修改需求 ----------
     console.log('\n[3] 提交自然语言修改需求');
     await cdp.eval(`(() => {
@@ -271,6 +368,14 @@ async function main() {
     const toolRows = await waitFor(async () => await cdp.eval(
       "document.querySelectorAll('.modal-mask.show table.tbl tbody tr').length"), 5000);
     check(toolRows >= 16, '工具清单弹窗展示全部工具', String(toolRows));
+    await cdp.eval("document.querySelector('#modal-close').click()");
+
+    await cdp.eval("document.querySelector('#btn-deps').click()");
+    const depRows = await waitFor(async () => await cdp.eval(
+      "document.querySelectorAll('.modal-mask.show .modal-body .row').length"), 8000);
+    check(depRows >= 4, '环境依赖弹窗展示 Python/pypdf/工具链/固件', String(depRows));
+    const depText = await cdp.eval("document.querySelector('.modal-mask.show .modal-body').textContent");
+    check(/Python/.test(depText) && /pypdf/.test(depText), '依赖状态来自 /api/deps');
     await cdp.eval("document.querySelector('#modal-close').click()");
 
     await cdp.eval("document.querySelector('#center-tabs button[data-tab=result]').click()");

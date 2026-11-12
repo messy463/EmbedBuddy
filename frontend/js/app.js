@@ -119,6 +119,7 @@ function bindSidebarTools() {
   $('#btn-resources').onclick = openResources;
   $('#btn-memory').onclick = openMemory;
   $('#btn-tools').onclick = openTools;
+  $('#btn-deps').onclick = openDeps;
 }
 
 /* ================= 终端 ================= */
@@ -869,28 +870,125 @@ function openDatasheet() {
           const f = ($('#ds-file').files || [])[0];
           const box = $('#ds-result');
           if (!f) { box.textContent = '请选择 PDF 文件'; return; }
-          box.textContent = '解析中…';
+          box.innerHTML = '<span class="muted">检查运行环境…</span>';
           try {
-            const res = await API.upload('/api/datasheet', f);
-            const s = res.summary || {};
-            const elec = (s.electrical || []).map(e => typeof e === 'object'
-              ? `${e.param || ''}：${e.value || ''}${e.note ? '（' + e.note + '）' : ''}`
-              : String(e));
-            const apps = (s.app_circuits || []).map(a => typeof a === 'object'
-              ? `${a.name || '参考电路'}${a.description ? ' — ' + a.description : ''}${a.pins ? '（' + a.pins + '）' : ''}`
-              : String(a));
-            box.innerHTML = `<div class="result-list">
-              <div class="row"><b>概要</b><div>${esc(s.summary || '')}</div></div>
-              <div class="row"><b>电气特性</b><div>${elec.map(esc).join('<br>') || '-'}</div></div>
-              <div class="row"><b>典型应用</b><div>${apps.map(esc).join('<br>') || '-'}</div></div>
-              <div class="row"><b>要点</b><div>${(s.key_points || []).map(esc).join('<br>') || '-'}</div></div>
-              <div class="row"><b>解析方式</b><div>${res.parsed_by_llm ? '大模型' : '文本提取'} · ${res.text_chars || 0} 字符</div></div>
-            </div>`;
-          } catch (e) { box.textContent = '解析失败：' + e.message; }
+            const d = await API.get('/api/deps');
+            if (!d.pypdf.ok) { showPypdfInstall(f, box); return; }
+          } catch (e) { /* 探测失败时继续尝试解析 */ }
+          parseDatasheet(f, box);
         }
       }
     ]
   });
+}
+
+async function parseDatasheet(file, box) {
+  box.innerHTML = '<span class="muted">解析中…（首次使用可能需要安装 PDF 组件）</span>';
+  try {
+    const res = await API.upload('/api/datasheet', file);
+    const s = res.summary || {};
+    const elec = (s.electrical || []).map(e => typeof e === 'object'
+      ? `${e.param || ''}：${e.value || ''}${e.note ? '（' + e.note + '）' : ''}`
+      : String(e));
+    const apps = (s.app_circuits || []).map(a => typeof a === 'object'
+      ? `${a.name || '参考电路'}${a.description ? ' — ' + a.description : ''}${a.pins ? '（' + a.pins + '）' : ''}`
+      : String(a));
+    box.innerHTML = `<div class="result-list">
+      <div class="row"><b>概要</b><div>${esc(s.summary || '')}</div></div>
+      <div class="row"><b>电气特性</b><div>${elec.map(esc).join('<br>') || '-'}</div></div>
+      <div class="row"><b>典型应用</b><div>${apps.map(esc).join('<br>') || '-'}</div></div>
+      <div class="row"><b>要点</b><div>${(s.key_points || []).map(esc).join('<br>') || '-'}</div></div>
+      <div class="row"><b>解析方式</b><div>${res.parsed_by_llm ? '大模型' : '文本提取'} · ${res.text_chars || 0} 字符</div></div>
+    </div>`;
+  } catch (e) {
+    const msg = e.message || '';
+    if (/pypdf|pip install|文本提取失败/i.test(msg)) {
+      showPypdfInstall(file, box);
+      return;
+    }
+    box.textContent = '解析失败：' + msg;
+  }
+}
+
+function showPypdfInstall(file, box) {
+  box.innerHTML = `<div class="badge warn">缺少 PDF 解析组件 pypdf</div>
+    <p class="muted">pypdf 是纯 Python 库（约 1 MB）。授权后由后端执行
+    <code>python -m pip install --user pypdf</code> 自动安装，无需手动操作。</p>
+    <button class="btn primary" id="ds-install">授权自动安装 pypdf</button>
+    <div id="ds-install-log" class="muted" style="margin-top:8px"></div>`;
+  const btn = $('#ds-install');
+  btn.onclick = async () => {
+    btn.disabled = true;
+    btn.textContent = '安装中（可能需要 10–60 秒）…';
+    const r = await installPypdf();
+    if (r.ok) {
+      toast('pypdf 安装成功，正在重新解析 PDF…', 'ok');
+      parseDatasheet(file, box);
+    } else {
+      btn.disabled = false;
+      btn.textContent = '重试安装';
+      const log = $('#ds-install-log');
+      if (log) log.innerHTML = `<pre style="white-space:pre-wrap;max-height:160px;overflow:auto;font-size:11px">${esc(r.output || r.error || '安装失败')}</pre>`;
+    }
+  };
+}
+
+async function installPypdf() {
+  try {
+    const r = await API.post('/api/deps/install', { name: 'pypdf' });
+    if (r.ok) toast('依赖 pypdf 已安装（' + (r.version || 'ok') + '）', 'ok');
+    return r;
+  } catch (e) {
+    return { ok: false, error: e.message, output: '' };
+  }
+}
+
+async function openDeps() {
+  openModal({
+    title: '运行环境与依赖（授权自动安装）',
+    body: '<div id="deps-body" class="muted">检测中…</div>',
+    buttons: [{ label: '关闭', cls: 'btn ghost' }]
+  });
+  await renderDeps();
+}
+
+async function renderDeps() {
+  const box = $('#deps-body');
+  if (!box) return;
+  try {
+    const d = await API.get('/api/deps');
+    const badge = ok => `<span class="badge ${ok ? 'ok' : 'warn'}">${ok ? '可用' : '缺失'}</span>`;
+    let html = '<div class="result-list">';
+    html += `<div class="row"><b>Python</b> ${badge(d.python.ok)}
+      <div class="muted">${esc(d.python.version || d.python.path || d.python.error || '')}</div></div>`;
+    html += `<div class="row"><b>PDF 解析 pypdf</b> ${badge(d.pypdf.ok)}
+      <div class="muted">${esc(d.pypdf.version || d.pypdf.error || '')}</div>
+      ${d.pypdf.ok ? '' : '<button class="btn small primary" id="deps-install-pypdf">授权自动安装 pypdf</button>'}
+      <div id="deps-log" class="muted" style="margin-top:6px"></div></div>`;
+    html += `<div class="row"><b>Arm GNU Toolchain</b> ${badge(d.toolchain.ok)}
+      <div class="muted">${esc(d.toolchain.detail || '未检测到')}</div>
+      ${d.toolchain.ok ? '' : '<a class="btn small" target="_blank" href="https://www.st.com/en/development-tools/stm32cubeclt.html">打开 ST 下载页</a>'}</div>`;
+    html += `<div class="row"><b>STM32CubeF1 固件包</b> ${badge(d.firmware.ok)}
+      <div class="muted">${esc(d.firmware.detail || '未检测到')}</div>
+      ${d.firmware.ok ? '' : '<a class="btn small" target="_blank" href="https://www.st.com/en/embedded-software/stm32cubef1.html">下载固件包</a>'}</div>`;
+    html += '</div><div style="margin-top:10px"><button class="btn small" id="deps-refresh">重新检测</button></div>';
+    box.innerHTML = html;
+    const installBtn = $('#deps-install-pypdf');
+    if (installBtn) installBtn.onclick = async () => {
+      installBtn.disabled = true;
+      installBtn.textContent = '安装中（可能需要 10–60 秒）…';
+      const r = await installPypdf();
+      await renderDeps();
+      if (!r.ok) {
+        const log = $('#deps-log');
+        if (log) log.textContent = r.error || '安装失败';
+      }
+    };
+    const refresh = $('#deps-refresh');
+    if (refresh) refresh.onclick = () => renderDeps();
+  } catch (e) {
+    box.textContent = '检测失败：' + e.message;
+  }
 }
 
 function openDebug() {

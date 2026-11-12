@@ -126,6 +126,7 @@ bool safe_rel_path(const std::string& raw, std::string& norm) {
 // ---------------- ZIP ----------------
 struct ZipEntry {
     std::string name;       // 已归一化
+    bool is_dir = false;
     uint16_t method = 0;
     uint32_t comp_size = 0;
     uint32_t uncomp_size = 0;
@@ -181,13 +182,23 @@ bool read_zip_entries(const std::string& zip_path, std::vector<ZipEntry>& entrie
         std::string raw = data.substr(p + 46, name_len);
         p += 46 + name_len + extra_len + comment_len;
 
+        // 目录条目（以 / 结尾）是合法 ZIP 结构，不能按文件路径拒绝；
+        // 去掉末尾斜杠后仍要做路径安全校验。
+        std::string entry_name = raw;
+        bool is_dir = false;
+        while (!entry_name.empty() &&
+               (entry_name.back() == '/' || entry_name.back() == '\\')) {
+            is_dir = true;
+            entry_name.pop_back();
+        }
         std::string norm;
-        if (!safe_rel_path(raw, norm)) {
+        if (entry_name.empty() || !safe_rel_path(entry_name, norm)) {
             error = "ZIP 中包含不安全路径（绝对路径/盘符/.. 穿越）: " + raw;
             return false;
         }
         ZipEntry e;
         e.name = norm;
+        e.is_dir = is_dir;
         e.method = method;
         e.comp_size = comp;
         e.uncomp_size = uncomp;
@@ -205,6 +216,11 @@ bool extract_stored(const std::string& zip_path, const std::vector<ZipEntry>& en
     ss << f.rdbuf();
     std::string data = ss.str();
     for (const auto& e : entries) {
+        if (e.is_dir) {
+            std::error_code ec;
+            fs::create_directories(fs::path(dest) / e.name, ec);
+            continue;
+        }
         if (e.method != 0) { error = "包含压缩条目，需要外部解压工具"; return false; }
         size_t p = e.local_offset;
         if (p + 30 > data.size() || rd32(data, p) != 0x04034b50u) {
@@ -216,7 +232,10 @@ bool extract_stored(const std::string& zip_path, const std::vector<ZipEntry>& en
         size_t start = p + 30 + name_len + extra_len;
         if (start + e.comp_size > data.size()) { error = "ZIP 数据越界: " + e.name; return false; }
         std::string content = data.substr(start, e.comp_size);
-        if (!write_text((fs::path(dest) / e.name).string(), content)) {
+        std::error_code ec;
+        fs::path out = fs::path(dest) / e.name;
+        fs::create_directories(out.parent_path(), ec);
+        if (!write_text(out.string(), content)) {
             error = "写入解压文件失败: " + e.name;
             return false;
         }
@@ -369,7 +388,8 @@ bool import_project_files(const std::string& source, bool is_zip,
     if (entries.empty()) { error = "ZIP 中没有文件"; return false; }
 
     bool all_stored = true;
-    for (const auto& e : entries) if (e.method != 0) all_stored = false;
+    for (const auto& e : entries)
+        if (!e.is_dir && e.method != 0) all_stored = false;
 
     if (all_stored) {
         if (!extract_stored(source, entries, dst.string(), error)) return false;

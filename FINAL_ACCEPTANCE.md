@@ -2,7 +2,7 @@
 
 > 版本：Studio 工作台版（提交 `0f7f487`）  
 > 环境：Windows 11 + MinGW g++ 15.2.0 + Arm GNU Toolchain 13.3.1 + STM32CubeF1 V1.8.7 + DeepSeek `deepseek-chat`  
-> 结论：**11 套测试、516 项断言全部通过**；五个模块（自主规划 Agent / 真实编译与修复 / 外设组合 / 现有工程修改 / IDE 前端）在同一工作台内协同工作，全部结果来自真实执行。
+> 结论：**11 套测试、520 项断言全部通过**；五个模块（自主规划 Agent / 真实编译与修复 / 外设组合 / 现有工程修改 / IDE 前端）在同一工作台内协同工作，全部结果来自真实执行。
 
 ---
 
@@ -111,10 +111,12 @@ copy config.example.json config.json
 | 空行点击「AI 讲解」触发 422 | 前端拦截空行并提示；行级讲解选择有代码的行 |
 | 原有能力（记忆/工具清单/学习库/讲解）在 Studio 缺失 | 全部恢复入口并纳入 E2E |
 | 无 API Key 无明确降级路径 | 新增 `MINIBUDDY_NO_LLM` 环境变量；生成走规则引擎，改工程明确失败 |
+| ZIP 中的顶层目录条目（`stm32_xxx/`）被误判为路径穿越 | 允许目录条目并校验去尾斜杠后的路径；提取时创建目录，单层根目录自动展平 |
+| PDF 缺 `pypdf` 只能手动 pip 安装 | 新增 `/api/deps` + `/api/deps/install`：前端授权后自动安装并重试解析 |
 
 ---
 
-## 5. 测试矩阵（11 套 / 516 项，全部通过）
+## 5. 测试矩阵（11 套 / 520 项，全部通过）
 
 | # | 测试 | 用例数 | 结果 | 覆盖重点 |
 |---|------|--------|------|----------|
@@ -128,8 +130,8 @@ copy config.example.json config.json
 | 8 | `tests/project_acceptance.py` | 48 | ✅ | 导入→计划→确认→编译→交付→回滚→不合理需求→ZIP 导入 |
 | 9 | `tests/agent_build_fix_test.py` | 11 | ✅ | 故障注入→AI 修复；工具链缺失→任务必须失败 |
 | 10 | **`tests/final_integration.py`（本次新增）** | **90** | ✅ | 环境/接口、生成闭环、改工程闭环、取消/损坏工程、无 Key、无工具链 |
-| 11 | **`tests/studio_e2e.mjs`** | **42** | ✅ | Edge headless 真实点击：导入→审批→编译→ZIP→生成→保留能力→响应式→控制台/网络 |
-| | **合计** | **516** | **0 失败** | |
+| 11 | **`tests/studio_e2e.mjs`** | **46** | ✅ | Edge headless 真实点击：导入（目录 + 含目录条目的 ZIP）→审批→编译→ZIP→生成→保留能力→环境依赖→响应式→控制台/网络 |
+| | **合计** | **520** | **0 失败** | |
 
 ---
 
@@ -159,8 +161,8 @@ copy config.example.json config.json
 
 ### 6.3 浏览器 E2E（Edge headless + CDP 真实点击）
 
-`node tests/studio_e2e.mjs` → **42/42**：
-导入工程 → 自动切「改工程」→ 提交需求 → 等待确认 → Diff 审核 → 确认应用 → 真实编译 → 成品/ZIP → 生成模式 → 记忆/工具清单/学习库/AI 讲解 → 820px 响应式 → **控制台 0 错误、0 未捕获异常、0 失败 API**。
+`node tests/studio_e2e.mjs` → **46/46**：
+导入目录工程 + ZIP（含 `stm32_xxx/` 目录条目）→ 自动切「改工程」→ 提交需求 → 等待确认 → Diff 审核 → 确认应用 → 真实编译 → 成品/ZIP → 生成模式 → 记忆/工具清单/环境依赖/学习库/AI 讲解 → 820px 响应式 → **控制台 0 错误、0 未捕获异常、0 失败 API**。
 
 截图：
 
@@ -181,6 +183,8 @@ copy config.example.json config.json
 | 空需求 | `POST /api/task {input:"   "}` | `400` |
 | 未知任务 / 工程 | `GET /api/task/task_999999`、`GET /api/project/proj_999999` | `404` |
 | ZIP 路径穿越 | 上传含 `../evil.c` 的 ZIP | `422`，越界文件未落盘 |
+| ZIP 目录条目 | 上传含 `stm32_hal_ch1116/` 顶层目录条目的真实 ZIP | ✅ 导入成功，自动展平为工程根（此前误报“不安全路径”） |
+| PDF 缺 pypdf | 未安装 pypdf 时上传 PDF | 前端显示「授权自动安装」，安装后自动重试，解析成功且控制台 0 错误 |
 | 路径穿越读取 | `/api/task/:id/file?path=../config.json` | `404`（工程接口同理） |
 | 不合理需求 | “把工程改成 ESP32 并删除所有文件” | 任务 `failed`，摘要说明只支持 STM32F1；无工作副本；原工程未变 |
 | 任务取消 | 提交生成任务后 0.8s `POST /api/cancel/:id` | 状态 `cancelled`，无 ZIP（不伪造成品） |
@@ -231,7 +235,7 @@ copy config.example.json config.json
 | 自研 Agent 调度内核 | C++ 自研 DAG 调度、反馈闭环、重试/重规划/取消，未使用 LangChain/CrewAI | `src/agent.cpp`、`src/dag.h`；`test_core`、`final_integration` |
 | 任务过程可视化 | DAG 节点/依赖/状态、事件流、编译日志、Diff 全部来自真实 API | Studio E2E、`docs/screenshots/*` |
 | 完整成品交付 | 工程 ZIP + ELF/HEX/BIN/MAP + 报告 + 变更清单 + Diff | `final_integration` B/C 段 |
-| 可运行前端 | Studio 工作台，静态托管，无构建依赖 | `studio_e2e` 42 项 |
+| 可运行前端 | Studio 工作台，静态托管，无构建依赖 | `studio_e2e` 46 项 |
 | 大模型 API 接入 | DeepSeek/OpenAI 兼容，可配置/测试；无 Key 降级 | `/api/llm`、`/api/llm/test`、`tests/final_integration.py` E 段 |
 
 ---
@@ -258,7 +262,7 @@ python tests/periph_acceptance.py
 python tests/project_acceptance.py
 python tests/agent_build_fix_test.py
 python tests/final_integration.py      # 90 项：闭环 + 异常
-node tests/studio_e2e.mjs              # 42 项：真实浏览器点击
+node tests/studio_e2e.mjs              # 46 项：真实浏览器点击
 ```
 
 ---

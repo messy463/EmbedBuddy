@@ -39,7 +39,7 @@ Windows 用户也可以直接双击项目根目录的 `start.bat`。脚本会自
 | DeepSeek / OpenAI 兼容 Key | `config.json` 或 Studio「API」配置 | 可选（改工程/修复/讲解需要；无 Key 时生成任务降级） |
 | Python 3.10+ | 测试脚本 | 可选（验收测试） |
 | Microsoft Edge | 浏览器验收 CDP | 可选（`tests/studio_e2e.mjs`） |
-| pypdf | 原理图助手 PDF 解析 | 可选 |
+| pypdf | 原理图助手 PDF 解析 | 可选（Studio 内可授权一键安装） |
 
 `config.json` 含密钥，已在 `.gitignore` 中；模板见 `config.example.json`。
 
@@ -174,7 +174,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 ├── check_env.py      # 环境自检（缺工具链/Key/端口占用时给出修复建议）
 ├── docs/screenshots/ # Studio 实机截图（答辩材料）
 ├── PROJECT_GUIDE.md     # 面向使用者的项目介绍与使用指南
-├── FINAL_ACCEPTANCE.md  # 最终验收报告（516 项断言、异常矩阵、未测试清单）
+├── FINAL_ACCEPTANCE.md  # 最终验收报告（520 项断言、异常矩阵、未测试清单）
 ├── config.example.json  # 配置模板（config.json 含 Key，不提交）
 ├── config.json       # 端口与 LLM 配置
 ├── build.sh          # 一键编译
@@ -348,7 +348,7 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 ### 1. 工程导入
 
 - 支持**本地目录**或 **ZIP** 导入；工程复制到 `output/<project_id>/input`，**原目录只读**、不会被直接改写
-- ZIP 先解析中央目录并校验每个条目名：拒绝绝对路径、盘符、`..` 穿越；解压后再次校验落盘路径；文件数 ≤3000、总大小 ≤100MB
+- ZIP 先解析中央目录并校验每个条目名：拒绝绝对路径、盘符、`..` 穿越；**支持 `stm32_xxx/` 这类目录条目**，并自动把单层顶层目录当作工程根；解压后再次校验落盘路径；文件数 ≤3000、总大小 ≤100MB
 - 自动识别：MCU、构建体系（cmake / stm32cubeide / keil / makefile / platformio）、源码/头文件/构建配置、include 依赖、函数与宏符号、外设使用
 
 ### 2. 理解引擎（确定性优先）
@@ -446,9 +446,9 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 | 工程修改验收测试 | `tests/project_acceptance.py` | 导入 → 计划/Diff → 确认 → 编译 → 交付 → 回滚 → 不合理需求 → ZIP 导入（48 用例） |
 | Agent 闭环测试 | `tests/agent_build_fix_test.py` | 故障注入→AI 修复；工具链缺失→任务必须失败（11 用例，自动拉起独立服务进程） |
 | **最终集成 / 异常验收** | `tests/final_integration.py` | 环境与接口、生成闭环、改工程闭环、非法输入/路径穿越/不支持需求/取消/损坏工程、无 Key 降级、无工具链（90 用例） |
-| **Studio 浏览器验收** | `tests/studio_e2e.mjs` | Edge headless + CDP 真实点击：导入→审批 Diff→编译→ZIP→生成工程→记忆/工具/学习库/讲解→响应式→控制台/网络（42 用例） |
+| **Studio 浏览器验收** | `tests/studio_e2e.mjs` | Edge headless + CDP 真实点击：导入（目录 + 含目录条目的 ZIP）→审批 Diff→编译→ZIP→生成工程→记忆/工具/环境依赖/学习库/讲解→响应式→控制台/网络（46 用例） |
 
-共 11 套测试、**516 项断言**，全部通过（`test_build` 的 `--llm` 会真实联网调用大模型）。详见 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。
+共 11 套测试、**520 项断言**，全部通过（`test_build` 的 `--llm` 会真实联网调用大模型）。详见 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。
 
 运行方式：
 ```bash
@@ -483,10 +483,10 @@ node tests/studio_e2e.mjs
 
 完整报告见 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。核心结论：
 
-- **11 套测试 / 516 项断言全部通过**，0 失败
+- **11 套测试 / 520 项断言全部通过**，0 失败
 - 生成任务 `task_162`：DHT11 报警工程，真实编译 `artifacts`，Flash 4352 B / RAM 1584 B
 - 改工程任务 `task_150`：修改 5 个文件，真实编译 `artifacts`，Flash 3888 B / RAM 1664 B，ZIP/报告/回滚全部验证
-- Studio 浏览器验收 42 项：**控制台 0 错误、0 未捕获异常、0 失败 API 请求**
+- Studio 浏览器验收 46 项：**控制台 0 错误、0 未捕获异常、0 失败 API 请求**
 - 异常全覆盖：无 API Key、工具链缺失、任务取消、损坏工程、非法输入、ZIP 路径穿越、不支持需求
 
 ### 答辩演示（约 6 分钟）

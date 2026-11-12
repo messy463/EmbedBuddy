@@ -62,6 +62,116 @@ static void use_executable_directory() {
 #endif
 }
 
+// ============================================================
+// 运行环境依赖（Python / pypdf）：检测 + 授权后自动安装
+// ============================================================
+static std::string trim_copy(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\r' || s[b] == '\n' || s[b] == '\t')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\r' || s[e - 1] == '\n' || s[e - 1] == '\t')) --e;
+    return s.substr(b, e - b);
+}
+
+static std::string find_python_exe() {
+    if (const char* env = std::getenv("MINIBUDDY_PYTHON"))
+        if (*env) return env;
+#ifdef _WIN32
+    wchar_t buf[4096] = {};
+    DWORD n = SearchPathW(nullptr, L"python.exe", nullptr, 4096, buf, nullptr);
+    if (n > 0 && n < 4096) {
+        std::wstring ws(buf, n);
+        return std::string(ws.begin(), ws.end());
+    }
+#endif
+    return "";
+}
+
+static json python_status() {
+    std::string py = find_python_exe();
+    if (py.empty())
+        return json{{"ok", false}, {"path", ""}, {"version", ""},
+                    {"error", "未找到 python.exe（安装 Python 3 或设置 MINIBUDDY_PYTHON）"}};
+    ProcResult pr = run_process(py, {"--version"}, "", 8000, 8192);
+    std::string out = trim_copy(pr.stdout_text.empty() ? pr.stderr_text : pr.stdout_text);
+    bool ok = pr.started && pr.exit_code == 0 && !out.empty();
+    return json{{"ok", ok}, {"path", py}, {"version", out},
+                {"error", ok ? "" : (pr.error.empty() ? "python --version 执行失败" : pr.error)}};
+}
+
+static json pypdf_status(const std::string& py, bool py_ok) {
+    if (!py_ok)
+        return json{{"ok", false}, {"version", ""}, {"error", "Python 未安装"}};
+    ProcResult pr = run_process(
+        py, {"-c", "import pypdf;print(getattr(pypdf,'__version__','unknown'))"},
+        "", 15000, 16384);
+    std::string out = trim_copy(pr.stdout_text);
+    bool ok = pr.started && pr.exit_code == 0 && !out.empty();
+    std::string err = trim_copy(pr.stderr_text + " " + pr.error);
+    if (!ok && err.find("ModuleNotFoundError") != std::string::npos) err = "未安装";
+    else if (err.size() > 200) err = err.substr(0, 200);
+    return json{{"ok", ok}, {"version", out}, {"error", ok ? "" : err}};
+}
+
+static json deps_status() {
+    json py = python_status();
+    bool py_ok = py.value("ok", false);
+    json pdf = pypdf_status(py.value("path", ""), py_ok);
+    json tc = BuildEngine::probe_toolchain();
+    json fw = BuildEngine::probe_firmware("STM32F103C8T6");
+    json toolchain = json{{"ok", tc.value("arm_available", false)},
+                          {"detail", tc.value("arm_version", "")}};
+    std::string fw_detail = fw.value("path", "");
+    if (fw_detail.empty()) fw_detail = fw.value("hal_conf", "");
+    if (fw_detail.empty()) fw_detail = fw.value("cmsis_inc", "");
+    json firmware = json{{"ok", fw.value("valid", false)}, {"detail", fw_detail}};
+    json out;
+    out["python"] = py;
+    out["pypdf"] = pdf;
+    out["toolchain"] = toolchain;
+    out["firmware"] = firmware;
+    out["install_supported"] = json::array({"pypdf"});
+    return out;
+}
+
+static json install_pypdf_dep() {
+    json py = python_status();
+    if (!py.value("ok", false))
+        return json{{"ok", false}, {"error", "Python 未安装，无法自动安装 pypdf"}, {"output", ""}};
+    std::string exe = py.value("path", "");
+    auto pip_install = [&](bool user_scope) {
+        std::vector<std::string> args = {"-m", "pip", "install",
+                                         "--disable-pip-version-check"};
+        if (user_scope) args.push_back("--user");
+        args.push_back("pypdf");
+        return run_process(exe, args, "", 300000, 2 * 1024 * 1024);
+    };
+    ProcResult pr = pip_install(true);
+    bool ok = pr.started && pr.exit_code == 0;
+    std::string out = pr.stdout_text + pr.stderr_text;
+    if (!ok && out.find("No module named pip") != std::string::npos) {
+        run_process(exe, {"-m", "ensurepip", "--upgrade"}, "", 120000, 1024 * 1024);
+        pr = pip_install(true);
+        ok = pr.started && pr.exit_code == 0;
+        out = pr.stdout_text + pr.stderr_text;
+    }
+    if (!ok) {
+        pr = pip_install(false);
+        ok = pr.started && pr.exit_code == 0;
+        out = pr.stdout_text + pr.stderr_text;
+    }
+    json pdf = pypdf_status(exe, true);
+    std::string tail = utf8_sanitize(trim_copy(out));
+    if (tail.size() > 6000) tail = tail.substr(tail.size() - 6000);
+    json r;
+    r["ok"] = ok && pdf.value("ok", false);
+    r["installed"] = pdf.value("ok", false);
+    r["version"] = pdf.value("version", "");
+    r["output"] = tail;
+    r["error"] = r["ok"].get<bool>() ? ""
+        : (pr.timed_out ? "pip 安装超时（网络较慢，请稍后重试）" : "pip 安装失败");
+    return r;
+}
+
 int main() {
     use_executable_directory();
     int port = 8080;
@@ -395,6 +505,30 @@ int main() {
         json j = BuildEngine::probe_toolchain();
         j["firmware"] = BuildEngine::probe_firmware("STM32F103C8T6");
         res.set_content(j.dump(), "application/json; charset=utf-8");
+    });
+
+    // 运行环境依赖：检测（Python / pypdf / 工具链 / 固件包）
+    svr.Get("/api/deps", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(deps_status().dump(), "application/json; charset=utf-8");
+    });
+
+    // 授权后自动安装轻量依赖（当前支持 pypdf）
+    svr.Post("/api/deps/install", [](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try { body = json::parse(req.body); } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad json\"}", "application/json");
+            return;
+        }
+        std::string name = body.value("name", "");
+        if (name != "pypdf") {
+            res.status = 400;
+            res.set_content(json{{"ok", false},
+                                 {"error", "仅支持自动安装 pypdf；工具链请按指引安装"}}.dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        res.set_content(install_pypdf_dep().dump(), "application/json; charset=utf-8");
     });
 
     // 外设组件库 + 平台能力（供前端/对接方查询）
