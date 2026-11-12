@@ -43,6 +43,8 @@
 | POST | `/api/deps/install` | 授权安装轻量依赖（当前支持 pypdf） |
 
 > 环境变量：`PORT`（端口）、`MINIBUDDY_LLM_API_KEY`（覆盖配置中的 Key）、`MINIBUDDY_NO_LLM=1`（强制关闭大模型，用于无 Key 降级验收）、`MINIBUDDY_ARM_TOOLCHAIN`（自定义工具链目录）、`MINIBUDDY_INJECT_FAULT`（测试故障注入）。
+>
+> 验收专用（正常使用不要设置）：`MINIBUDDY_MAX_STEPS`（限制步数，验证 skipped 不得 done）、`MINIBUDDY_NO_AI_REPAIR=1`（关闭 AI 修复）、`MINIBUDDY_FAIL_EXPORT=1`（注入导出失败）。
 
 ---
 

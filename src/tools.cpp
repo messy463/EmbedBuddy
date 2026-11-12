@@ -2096,6 +2096,14 @@ public:
             r.error = "工程工作副本不存在：" + work_dir;
             return r;
         }
+        // 验收测试钩子：验证“修改成功但导出失败”时任务不得标记 done
+        if (const char* e = std::getenv("MINIBUDDY_FAIL_EXPORT")) {
+            if (e[0] == '1') {
+                r.ok = false;
+                r.error = "测试注入：导出失败（MINIBUDDY_FAIL_EXPORT=1）";
+                return r;
+            }
+        }
         std::vector<std::pair<std::string, std::string>> files;
         for (fs::recursive_directory_iterator it(work_dir, ec), end; it != end; it.increment(ec)) {
             if (!it->is_regular_file()) continue;

@@ -16,8 +16,7 @@ public:
     Agent();
     ~Agent();
 
-    std::string submit(const std::string& input);
-    // ---- 现有工程导入与修改 ----
+    std::string submit(const std::string& input);    // ---- 现有工程导入与修改 ----
     std::string import_project(const std::string& source, bool is_zip, json& info);
     json project_info(const std::string& project_id);
     std::string submit_project(const std::string& project_id, const std::string& instruction);
@@ -38,6 +37,8 @@ public:
     json diagnose(const std::string& symptom); // 硬件故障诊断（同步，供 /api/debug）
 
 private:
+    std::string next_task_id();      // 分配不与磁盘现有任务冲突的 ID
+    std::string next_project_id();   // 分配不与磁盘现有工程冲突的 ID
     void run(Task task);
     void build_project_dag(Task& task);   // 工程修改任务步骤
     void understand(Task& task);   // 需求解析：识别 MCU/外设/逻辑/参数
@@ -74,6 +75,7 @@ private:
     std::atomic<int> proj_seq_{0};
     std::vector<json> memory_;     // 会话记忆（任务摘要）
     std::atomic<int> seq_{0};
+    std::mutex id_mtx_;          // 任务/工程 ID 分配串行化，避免多实例 ID 冲突
     std::mutex queue_mtx_;
     std::condition_variable queue_cv_;
     std::deque<Task> queue_;

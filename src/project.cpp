@@ -113,11 +113,24 @@ bool safe_rel_path(const std::string& raw, std::string& norm) {
     }
     if (cur.empty()) return false;
     parts.push_back(cur);
+
+    static const std::set<std::string> reserved = {
+        "con", "prn", "aux", "nul",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
     for (const auto& s : parts) {
         if (s == "." || s == "..") return false;
         if (s.size() > 120) return false;
-        for (char c : s)
-            if ((unsigned char)c < 0x20) return false;
+        if (s.back() == '.' || s.back() == ' ') return false;  // Windows 会去掉尾部点/空格
+        for (char c : s) {
+            unsigned char u = (unsigned char)c;
+            if (u < 0x20) return false;
+            // Windows 非法字符 / NTFS 备用数据流
+            if (c == ':' || c == '<' || c == '>' || c == '"' || c == '|' ||
+                c == '?' || c == '*') return false;
+        }
+        std::string base = lower(s.substr(0, s.find('.')));
+        if (reserved.count(base)) return false;  // CON.txt 同样保留
     }
     norm = p;
     return true;
@@ -163,14 +176,22 @@ bool read_zip_entries(const std::string& zip_path, std::vector<ZipEntry>& entrie
     if (eocd == std::string::npos) { error = "ZIP 缺少中央目录（可能不是有效 ZIP）"; return false; }
     uint16_t count = rd16(data, eocd + 10);
     uint32_t cd_offset = rd32(data, eocd + 16);
+    if (count == 0xFFFF || cd_offset == 0xFFFFFFFFu) {
+        error = "暂不支持 ZIP64（条目数或偏移过大）";
+        return false;
+    }
+    if (count > 3000) { error = "ZIP 条目数超过 3000 上限"; return false; }
     if (cd_offset >= data.size()) { error = "ZIP 中央目录偏移非法"; return false; }
 
     size_t p = cd_offset;
+    unsigned long long total_uncompressed = 0;
+    std::set<std::string> seen_names;
     for (uint16_t i = 0; i < count; ++i) {
         if (p + 46 > data.size() || rd32(data, p) != 0x02014b50u) {
             error = "ZIP 中央目录损坏";
             return false;
         }
+        uint16_t made_by = rd16(data, p + 4);
         uint16_t method = rd16(data, p + 10);
         uint32_t comp = rd32(data, p + 20);
         uint32_t uncomp = rd32(data, p + 24);
@@ -178,6 +199,16 @@ bool read_zip_entries(const std::string& zip_path, std::vector<ZipEntry>& entrie
         uint16_t extra_len = rd16(data, p + 30);
         uint16_t comment_len = rd16(data, p + 32);
         uint32_t local = rd32(data, p + 42);
+        uint32_t ext_attr = rd32(data, p + 38);
+        if (comp == 0xFFFFFFFFu || uncomp == 0xFFFFFFFFu || local == 0xFFFFFFFFu) {
+            error = "暂不支持 ZIP64 条目";
+            return false;
+        }
+        // 拒绝 Unix 符号链接（tar 解压可能据此写出目录外文件）
+        if ((made_by >> 8) == 3 && ((ext_attr >> 16) & 0xF000u) == 0xA000u) {
+            error = "ZIP 包含符号链接条目，出于安全拒绝导入";
+            return false;
+        }
         if (p + 46 + name_len > data.size()) { error = "ZIP 条目名越界"; return false; }
         std::string raw = data.substr(p + 46, name_len);
         p += 46 + name_len + extra_len + comment_len;
@@ -193,7 +224,16 @@ bool read_zip_entries(const std::string& zip_path, std::vector<ZipEntry>& entrie
         }
         std::string norm;
         if (entry_name.empty() || !safe_rel_path(entry_name, norm)) {
-            error = "ZIP 中包含不安全路径（绝对路径/盘符/.. 穿越）: " + raw;
+            error = "ZIP 中包含不安全路径（绝对路径/盘符/.. 穿越/Windows 保留名）: " + raw;
+            return false;
+        }
+        if (!seen_names.insert(norm).second) {
+            error = "ZIP 包含重复条目: " + norm;
+            return false;
+        }
+        total_uncompressed += uncomp;
+        if (total_uncompressed > 200ull * 1024 * 1024) {
+            error = "ZIP 解压后总大小超过 200MB 上限（疑似压缩炸弹）";
             return false;
         }
         ZipEntry e;
@@ -204,6 +244,36 @@ bool read_zip_entries(const std::string& zip_path, std::vector<ZipEntry>& entrie
         e.uncomp_size = uncomp;
         e.local_offset = local;
         entries.push_back(e);
+    }
+
+    // 再校验每个条目的本地头文件名：外部 tar 解压使用本地头，
+    // 防止“中央目录安全、本地头 ../ 穿越”的构造 ZIP 绕过检查。
+    for (const auto& e : entries) {
+        size_t lp = e.local_offset;
+        if (lp + 30 > data.size() || rd32(data, lp) != 0x04034b50u) {
+            error = "ZIP 本地头损坏: " + e.name;
+            return false;
+        }
+        uint16_t lname_len = rd16(data, lp + 26);
+        uint16_t lextra_len = rd16(data, lp + 28);
+        if (lp + 30 + lname_len > data.size()) {
+            error = "ZIP 本地头文件名越界: " + e.name;
+            return false;
+        }
+        std::string local_name = data.substr(lp + 30, lname_len);
+        while (!local_name.empty() &&
+               (local_name.back() == '/' || local_name.back() == '\\'))
+            local_name.pop_back();
+        std::string local_norm;
+        if (local_name.empty() || !safe_rel_path(local_name, local_norm)) {
+            error = "ZIP 本地头包含不安全路径: " + local_name;
+            return false;
+        }
+        if (local_norm != e.name) {
+            error = "ZIP 本地头与中央目录文件名不一致: " + local_norm + " != " + e.name;
+            return false;
+        }
+        (void)lextra_len;
     }
     return true;
 }
@@ -251,11 +321,17 @@ bool copy_tree(const std::string& src, const std::string& dst, std::string& erro
     std::error_code ec;
     fs::path s(src);
     if (!fs::is_directory(s, ec)) { error = "目录不存在: " + src; return false; }
+    if (fs::is_symlink(s, ec)) { error = "工程根目录是符号链接，出于安全拒绝导入"; return false; }
     int files = 0;
     long long total = 0;
     for (fs::recursive_directory_iterator it(s, ec), end; it != end; it.increment(ec)) {
         if (ec) { error = "遍历目录失败: " + ec.message(); return false; }
         std::string name = it->path().filename().string();
+        if (it->is_symlink()) {
+            error = "工程包含符号链接，出于安全拒绝导入: " +
+                    fs::relative(it->path(), s, ec).generic_string();
+            return false;
+        }
         if (it->is_directory()) {
             if (skip_dirs.count(name)) it.disable_recursion_pending();
             continue;
@@ -405,6 +481,17 @@ bool import_project_files(const std::string& source, bool is_zip,
     }
 
     flatten_single_root(dst.string());
+
+    // 解压后再校验：拒绝符号链接（tar 兜底解压时尤其重要）
+    for (fs::recursive_directory_iterator it(dst, ec), end; it != end; it.increment(ec)) {
+        if (ec) break;
+        if (it->is_symlink()) {
+            error = "ZIP 解压产生符号链接，出于安全拒绝导入: " +
+                    fs::relative(it->path(), dst, ec).generic_string();
+            fs::remove_all(dst, ec);
+            return false;
+        }
+    }
 
     // 解压后再校验：所有落盘文件必须位于 dst 内
     fs::path dst_abs = fs::absolute(dst, ec);
@@ -817,9 +904,12 @@ bool validate_edit_plan(const EditPlan& plan,
     if (plan.files.size() > 8) { error = "涉及文件超过 8 个上限"; return false; }
 
     std::set<std::string> patched_files;
+    struct Span { size_t pos; size_t len; };
+    std::map<std::string, std::vector<Span>> spans;
     for (const auto& p : plan.patches) {
         auto it = files.find(p.file);
         if (it == files.end()) { error = "补丁指向不存在的文件: " + p.file; return false; }
+        if (p.find.empty()) { error = "补丁 find 不能为空: " + p.file; return false; }
         if (p.find.size() > 4000) { error = "补丁片段过长（>4000 字符）: " + p.file; return false; }
         if (p.find == p.replace) { error = "补丁 find 与 replace 相同: " + p.file; return false; }
         if (it->second.size() > 200 &&
@@ -837,10 +927,26 @@ bool validate_edit_plan(const EditPlan& plan,
             return false;
         }
         patched_files.insert(p.file);
+        spans[p.file].push_back({pos, p.find.size()});
     }
+    // 同一文件内的补丁区间不得重叠（重叠会导致顺序应用时互相破坏）
+    for (auto& kv : spans) {
+        auto& list = kv.second;
+        std::sort(list.begin(), list.end(),
+                  [](const Span& a, const Span& b) { return a.pos < b.pos; });
+        for (size_t i = 1; i < list.size(); ++i) {
+            if (list[i - 1].pos + list[i - 1].len > list[i].pos) {
+                error = "补丁区间重叠，无法安全应用: " + kv.first;
+                return false;
+            }
+        }
+    }
+
+    std::set<std::string> new_paths;
     for (const auto& n : plan.new_files) {
         std::string norm;
         if (!safe_rel_path(n.path, norm)) { error = "新增文件路径非法: " + n.path; return false; }
+        if (!new_paths.insert(norm).second) { error = "新增文件路径重复: " + n.path; return false; }
         if (files.count(norm)) { error = "新增文件已存在: " + n.path; return false; }
         if (n.content.size() > 32768) { error = "新增文件过大（>32KB）: " + n.path; return false; }
         std::string low = lower(n.path);
@@ -856,19 +962,55 @@ bool apply_edit_plan(std::map<std::string, std::string>& files, const EditPlan& 
     if (!plan.supported) { error = plan.reason; return false; }
     if (!validate_edit_plan(plan, files, error)) return false;
 
-    json changed = json::array();
-    for (const auto& p : plan.patches) {
-        auto it = files.find(p.file);
+    // 原子应用：所有修改先写到 staging，全部成功后再一次性提交。
+    auto staged = files;
+    for (size_t i = 0; i < plan.patches.size(); ++i) {
+        const auto& p = plan.patches[i];
+        auto it = staged.find(p.file);
+        if (it == staged.end()) { error = "补丁目标文件丢失: " + p.file; return false; }
         size_t pos = it->second.find(p.find);
+        if (pos == std::string::npos) {
+            error = "补丁顺序应用时失配（可能被前序补丁覆盖）: " + p.file;
+            return false;
+        }
+        if (it->second.find(p.find, pos + 1) != std::string::npos) {
+            error = "补丁顺序应用后不再唯一: " + p.file;
+            return false;
+        }
         it->second.replace(pos, p.find.size(), p.replace);
-        changed.push_back(p.file);
+
+        // 前序补丁不得破坏后续补丁的目标片段
+        for (size_t j = i + 1; j < plan.patches.size(); ++j) {
+            const auto& q = plan.patches[j];
+            auto jt = staged.find(q.file);
+            if (jt == staged.end()) { error = "补丁目标文件丢失: " + q.file; return false; }
+            size_t qpos = jt->second.find(q.find);
+            if (qpos == std::string::npos) {
+                error = "补丁互相覆盖：前序补丁破坏了 " + q.file + " 的目标片段";
+                return false;
+            }
+            if (jt->second.find(q.find, qpos + 1) != std::string::npos) {
+                error = "补丁互相干扰：前序补丁使 " + q.file + " 的目标片段不唯一";
+                return false;
+            }
+        }
     }
+
+    json changed = json::array();
+    for (const auto& p : plan.patches) changed.push_back(p.file);
     for (const auto& n : plan.new_files) {
-        files[n.path] = n.content;
-        changed.push_back(n.path);
+        std::string norm;
+        if (!safe_rel_path(n.path, norm) || staged.count(norm)) {
+            error = "新增文件路径冲突: " + n.path;
+            return false;
+        }
+        staged[norm] = n.content;
+        changed.push_back(norm);
     }
     std::sort(changed.begin(), changed.end());
     changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+
+    files = std::move(staged);   // 全部成功后才提交
     if (report) {
         *report = json{{"changed_files", changed},
                        {"patch_count", (int)plan.patches.size()},

@@ -1,5 +1,7 @@
 # MiniEmbedBuddy 最终验收报告
 
+> 注：本文件为阶段验收记录（520 项断言）。本轮“严格成功判定 / 补丁原子性 / 导入安全”修复后的最新数据见 [`ROBUSTNESS_REPORT.md`](ROBUSTNESS_REPORT.md)（597 项断言）。
+
 > 版本：Studio 工作台版（提交 `0f7f487`）  
 > 环境：Windows 11 + MinGW g++ 15.2.0 + Arm GNU Toolchain 13.3.1 + STM32CubeF1 V1.8.7 + DeepSeek `deepseek-chat`  
 > 结论：**11 套测试、520 项断言全部通过**；五个模块（自主规划 Agent / 真实编译与修复 / 外设组合 / 现有工程修改 / IDE 前端）在同一工作台内协同工作，全部结果来自真实执行。

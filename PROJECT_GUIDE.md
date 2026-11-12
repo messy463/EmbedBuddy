@@ -494,7 +494,7 @@ C++大作业/
 │   └── js/                 # core / editor / dag / agent / app
 ├── include/                # cpp-httplib.h、json.hpp
 ├── data/sample_project/    # 改工程验收样例（CMake + HAL）
-├── tests/                  # 11 套测试 + fixtures
+├── tests/                  # 13 套测试 + fixtures
 ├── docs/screenshots/       # 答辩截图
 ├── build.sh                # 一键编译
 ├── start.bat               # 一键启动（读配置端口 + 开浏览器）
@@ -568,6 +568,7 @@ g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_core.cpp -o tests/test_cor
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/periph.cpp src/project.cpp -o tests/test_build.exe -lws2_32 -lwinhttp && ./tests/test_build.exe --llm
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_periph.cpp src/periph.cpp src/build.cpp src/llm.cpp -o tests/test_periph.exe -lws2_32 -lwinhttp && ./tests/test_periph.exe
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_project.cpp src/project.cpp src/build.cpp src/llm.cpp -o tests/test_project.exe -lws2_32 -lwinhttp && ./tests/test_project.exe
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_task_eval.cpp src/task_eval.cpp -o tests/test_task_eval.exe && ./tests/test_task_eval.exe
 
 # Python 验收（需先启动服务）
 python tests/integration_test.py
@@ -576,6 +577,7 @@ python tests/periph_acceptance.py
 python tests/project_acceptance.py
 python tests/agent_build_fix_test.py
 python tests/final_integration.py
+python tests/robustness_regression.py
 
 # 浏览器 E2E（Edge headless + CDP）
 node tests/studio_e2e.mjs
@@ -588,15 +590,17 @@ node tests/studio_e2e.mjs
 | `test_core` | 14 |
 | `test_build --llm` | 53 |
 | `test_periph` | 80 |
-| `test_project` | 36 |
+| `test_project` | 58 |
+| `test_task_eval` | 18 |
 | `integration_test` | 15 |
 | `build_acceptance` | 35 |
 | `periph_acceptance` | 92 |
 | `project_acceptance` | 48 |
 | `agent_build_fix_test` | 11 |
 | `final_integration` | 90 |
+| `robustness_regression` | 37 |
 | `studio_e2e` | 46 |
-| **合计** | **520 项，0 失败** |
+| **合计** | **597 项，0 失败** |
 
 真实任务示例：
 

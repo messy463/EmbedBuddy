@@ -3,6 +3,7 @@
 #include "dag.h"
 #include "periph.h"
 #include "project.h"
+#include "task_eval.h"
 #include <regex>
 #include <sstream>
 #include <fstream>
@@ -23,6 +24,16 @@ std::string to_lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return std::tolower(c); });
     return s;
+}
+
+int env_int(const char* name, int def) {
+    if (const char* e = std::getenv(name)) {
+        try {
+            int v = std::stoi(e);
+            if (v > 0) return v;
+        } catch (...) {}
+    }
+    return def;
 }
 
 long long now_ms() {
@@ -72,6 +83,24 @@ Agent::~Agent() {
     for (auto& worker : workers_) worker.join();
 }
 
+std::string Agent::next_task_id() {
+    std::lock_guard<std::mutex> lk(id_mtx_);
+    for (;;) {
+        std::string id = "task_" + std::to_string(++seq_);
+        std::error_code ec;
+        if (!fs::exists("output/" + id, ec)) return id;
+    }
+}
+
+std::string Agent::next_project_id() {
+    std::lock_guard<std::mutex> lk(id_mtx_);
+    for (;;) {
+        std::string id = "proj_" + std::to_string(++proj_seq_);
+        std::error_code ec;
+        if (!fs::exists("output/" + id, ec)) return id;
+    }
+}
+
 void Agent::enqueue(Task task) {
     { std::lock_guard<std::mutex> lock(queue_mtx_); queue_.push_back(std::move(task)); }
     queue_cv_.notify_one();
@@ -79,11 +108,13 @@ void Agent::enqueue(Task task) {
 
 std::string Agent::submit(const std::string& input) {
     Task task;
-    task.id = "task_" + std::to_string(++seq_);
+    task.id = next_task_id();
     fs::create_directories("output/" + task.id);
     task.input = input;
     task.status = "pending";
     task.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    task.max_steps = env_int("MINIBUDDY_MAX_STEPS", task.max_steps);
+    task.max_replans = env_int("MINIBUDDY_MAX_REPLANS", task.max_replans);
     {
         std::lock_guard<std::mutex> lk(mtx_);
         tasks_[task.id] = task;
@@ -115,7 +146,7 @@ static bool write_json_file(const std::string& path, const json& j) {
 
 std::string Agent::import_project(const std::string& source, bool is_zip, json& info) {
     if (source.empty()) { info = json{{"error", "缺少工程路径"}}; return ""; }
-    std::string id = "proj_" + std::to_string(++proj_seq_);
+    std::string id = next_project_id();
     std::string root = "output/" + id;
     json import_info;
     std::string err;
@@ -168,7 +199,7 @@ std::string Agent::submit_project(const std::string& project_id,
     if (instruction.empty() || instruction.size() > 4000) return "";
 
     Task task;
-    task.id = "task_" + std::to_string(++seq_);
+    task.id = next_task_id();
     fs::create_directories("output/" + task.id);
     task.input = instruction;
     task.platform = meta.value("platform", "stm32");
@@ -177,6 +208,8 @@ std::string Agent::submit_project(const std::string& project_id,
     task.project_mode = true;
     task.project_id = project_id;
     task.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    task.max_steps = env_int("MINIBUDDY_MAX_STEPS", task.max_steps);
+    task.max_replans = env_int("MINIBUDDY_MAX_REPLANS", task.max_replans);
     task.spec = {
         {"mode", "project"},
         {"project_id", project_id},
@@ -1448,6 +1481,17 @@ void Agent::summarize(Task& task) {
         task.summary = "任务失败：" + failures.str();
         return;
     }
+
+    // 严格成功判定：skipped / pending / 关键步骤缺失 / 编译未通过 /
+    // 产物或交付文件不存在，都不能算 done。
+    TaskVerdict verdict = evaluate_task_success(task, dir);
+    if (!verdict.ok) {
+        task.status = "failed";
+        task.summary = "任务未完成：" + verdict.reason;
+        emit(task, "task_fail", -1, task.summary, {{"reason", verdict.reason}});
+        return;
+    }
+
     task.status = "done";
     if (task.project_mode) {
         int changed = 0;

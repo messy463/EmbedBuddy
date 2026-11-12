@@ -1736,7 +1736,13 @@ void write_sources(const fs::path& wd, const SourceFiles& files, std::string& lo
 // ============================================================
 // BuildEngine::run
 // ============================================================
-BuildEngine::BuildEngine() { repair_ = llm_repair; }
+BuildEngine::BuildEngine() {
+    repair_ = llm_repair;
+    // 验收测试钩子：验证“编译失败且 AI 修复不可用”时任务必须失败
+    if (const char* e = std::getenv("MINIBUDDY_NO_AI_REPAIR")) {
+        if (e[0] == '1') repair_ = nullptr;
+    }
+}
 
 BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt) {
     BuildResult br;

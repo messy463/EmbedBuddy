@@ -157,6 +157,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 │   ├── project.h/.cpp # 现有工程导入 / 代码理解 / 补丁与 Diff
 │   ├── build.h/.cpp  # 构建引擎（工具链探测/真实编译/诊断/产物/AI 修复/回滚）
 │   ├── tools.cpp     # 板卡库 + 16 个工具 + ZIP 打包
+│   ├── task_eval.h/.cpp # 严格任务成功判定（skipped/产物/编译/导出校验）
 │   ├── agent.h/.cpp  # 内核（需求解析/DAG规划/反馈闭环调度/事件溯源/LLM/工作区）
 │   └── main.cpp      # HTTP 服务（含构建进度/报告/产物/工作区与工程文件接口）
 ├── frontend/
@@ -174,7 +175,8 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 ├── check_env.py      # 环境自检（缺工具链/Key/端口占用时给出修复建议）
 ├── docs/screenshots/ # Studio 实机截图（答辩材料）
 ├── PROJECT_GUIDE.md     # 面向使用者的项目介绍与使用指南
-├── FINAL_ACCEPTANCE.md  # 最终验收报告（520 项断言、异常矩阵、未测试清单）
+├── ROBUSTNESS_REPORT.md # 本轮可靠性/安全修复与 597 项测试报告
+├── FINAL_ACCEPTANCE.md  # 阶段验收报告（520 项断言）
 ├── config.example.json  # 配置模板（config.json 含 Key，不提交）
 ├── config.json       # 端口与 LLM 配置
 ├── build.sh          # 一键编译
@@ -440,15 +442,17 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 | 集成测试 | `tests/integration_test.py` | 完整链路 + 异常场景（15 用例） |
 | 构建引擎测试 | `tests/test_build.cpp` | 工具链探测 / 真实编译产物 / 错误定位 / 修复重编译 / 缺链接脚本 / 缺工具链 / CMake 策略 / 真实大模型修复（53 用例，`--llm` 触发联网） |
 | 外设组件测试 | `tests/test_periph.cpp` | 组件库 / 需求→组件 / 三场景真实编译 / 引脚·复用·中断·时钟冲突 / USART2·多定时器（80 用例） |
-| 工程理解测试 | `tests/test_project.cpp` | 导入复制 / ZIP 穿越防护 / 符号与 include / Diff / 补丁校验 / 不合理需求拦截 / 修改后编译（36 用例） |
+| 工程理解测试 | `tests/test_project.cpp` | 导入复制 / ZIP 穿越防护 / 补丁重叠与原子回滚 / 路径安全 / 符号与 include / 修改后编译（58 用例） |
+| **任务成功判定测试** | `tests/test_task_eval.cpp` | skipped/pending/缺步骤/编译失败/产物缺失/导出失败/修改文件缺失（18 用例） |
 | 构建验收测试 | `tests/build_acceptance.py` | 端到端真实构建、产物下载、验证等级、Arduino 诚实降级（35 用例） |
 | 外设验收测试 | `tests/periph_acceptance.py` | 三场景端到端 + 组件库接口 + ZIP/产物 + 旧模板回归（92 用例） |
 | 工程修改验收测试 | `tests/project_acceptance.py` | 导入 → 计划/Diff → 确认 → 编译 → 交付 → 回滚 → 不合理需求 → ZIP 导入（48 用例） |
 | Agent 闭环测试 | `tests/agent_build_fix_test.py` | 故障注入→AI 修复；工具链缺失→任务必须失败（11 用例，自动拉起独立服务进程） |
 | **最终集成 / 异常验收** | `tests/final_integration.py` | 环境与接口、生成闭环、改工程闭环、非法输入/路径穿越/不支持需求/取消/损坏工程、无 Key 降级、无工具链（90 用例） |
+| **缺陷回归与安全测试** | `tests/robustness_regression.py` | ZIP 穿越/保留名/ADS/本地头伪造/符号链接/炸弹、超步数、导出失败、编译失败且修复不可用（37 用例） |
 | **Studio 浏览器验收** | `tests/studio_e2e.mjs` | Edge headless + CDP 真实点击：导入（目录 + 含目录条目的 ZIP）→审批 Diff→编译→ZIP→生成工程→记忆/工具/环境依赖/学习库/讲解→响应式→控制台/网络（46 用例） |
 
-共 11 套测试、**520 项断言**，全部通过（`test_build` 的 `--llm` 会真实联网调用大模型）。详见 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。
+共 13 套测试、**597 项断言**，全部通过（`test_build` 的 `--llm` 会真实联网调用大模型）。详见 [`ROBUSTNESS_REPORT.md`](ROBUSTNESS_REPORT.md) 与 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。
 
 运行方式：
 ```bash
@@ -467,6 +471,10 @@ g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_periph.cpp src/periph.cpp 
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_project.cpp src/project.cpp src/build.cpp src/llm.cpp -o tests/test_project.exe -lws2_32 -lwinhttp
 ./tests/test_project.exe
 
+# 任务成功判定测试
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_task_eval.cpp src/task_eval.cpp -o tests/test_task_eval.exe
+./tests/test_task_eval.exe
+
 # 集成 / 验收测试（先启动服务 ./minibuddy.exe）
 python tests/integration_test.py
 python tests/build_acceptance.py
@@ -474,6 +482,7 @@ python tests/periph_acceptance.py
 python tests/project_acceptance.py
 python tests/agent_build_fix_test.py     # 自动在 8090/8091 端口拉起独立服务
 python tests/final_integration.py        # 最终集成 + 异常验收（90 项，会自动拉起 8097/8098）
+python tests/robustness_regression.py    # 缺陷回归 + ZIP 安全（37 项，会自动拉起 8111/8112/8113）
 
 # Studio 前端浏览器验收（Edge headless + CDP 真实点击）
 node tests/studio_e2e.mjs
@@ -483,7 +492,7 @@ node tests/studio_e2e.mjs
 
 完整报告见 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。核心结论：
 
-- **11 套测试 / 520 项断言全部通过**，0 失败
+- **13 套测试 / 597 项断言全部通过**，0 失败（含本轮新增的 18 项任务判定 + 37 项缺陷回归）
 - 生成任务 `task_162`：DHT11 报警工程，真实编译 `artifacts`，Flash 4352 B / RAM 1584 B
 - 改工程任务 `task_150`：修改 5 个文件，真实编译 `artifacts`，Flash 3888 B / RAM 1664 B，ZIP/报告/回滚全部验证
 - Studio 浏览器验收 46 项：**控制台 0 错误、0 未捕获异常、0 失败 API 请求**

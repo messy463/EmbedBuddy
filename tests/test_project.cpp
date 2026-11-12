@@ -228,6 +228,70 @@ int main() {
         bad.new_files.push_back(NewFileSpec{"../evil.h", "x", ""});
         check(!validate_edit_plan(bad, files, err), "非法新文件路径被拒绝");
     }
+    {
+        EditPlan bad;
+        bad.patches.push_back(FilePatch{"Core/Src/main.c", "", "x", ""});
+        check(!validate_edit_plan(bad, files, err), "空 find 片段被拒绝");
+    }
+
+    // ---------------- T5b 路径安全（Windows 特殊路径 / ADS / 保留名） ----------------
+    std::cout << "\n[T5b] 导入路径安全\n";
+    check(project_path_ok("Core/Src/main.c"), "普通相对路径允许");
+    check(!project_path_ok("../config.json"), ".. 穿越拒绝");
+    check(!project_path_ok("C:/Windows/win.ini"), "盘符绝对路径拒绝");
+    check(!project_path_ok("\\\\server\\share\\x.c"), "UNC 路径拒绝");
+    check(!project_path_ok("CON"), "Windows 保留名 CON 拒绝");
+    check(!project_path_ok("aux.c"), "Windows 保留名 aux.c 拒绝");
+    check(!project_path_ok("COM1.txt"), "Windows 保留名 COM1.txt 拒绝");
+    check(!project_path_ok("a:b.c"), "NTFS 备用数据流（冒号）拒绝");
+    check(!project_path_ok("trailing."), "尾部点拒绝");
+    check(!project_path_ok("trailing "), "尾部空格拒绝");
+    check(!project_path_ok("a//b.c"), "空路径段拒绝");
+    check(!project_path_ok("bad<name>.c"), "Windows 非法字符拒绝");
+
+    // ---------------- T5c 多补丁重叠 / 原子失败 ----------------
+    std::cout << "\n[T5c] 多补丁冲突与原子回滚\n";
+    {
+        std::map<std::string, std::string> m = {{"a.c", "A C\n"}};
+        EditPlan p;
+        p.supported = true;
+        p.patches = {
+            FilePatch{"a.c", "A", "C", ""},
+            FilePatch{"a.c", "C", "X", ""}};
+        std::string e;
+        check(validate_edit_plan(p, m, e), "非重叠补丁初始校验通过", e);
+        auto before = m;
+        check(!apply_edit_plan(m, p, e), "顺序应用互相干扰时应用失败", e);
+        check(m == before, "应用失败后原文件未被部分修改");
+        check(e.find("不唯一") != std::string::npos ||
+              e.find("覆盖") != std::string::npos ||
+              e.find("干扰") != std::string::npos,
+              "失败原因说明补丁互相干扰", e);
+    }
+    {
+        std::map<std::string, std::string> m = {{"b.c", "int value = 1;\n"}};
+        EditPlan p;
+        p.supported = true;
+        p.patches = {
+            FilePatch{"b.c", "value = 1;", "value = 2;", ""},
+            FilePatch{"b.c", "1;", "3;", ""}};
+        std::string e;
+        check(!validate_edit_plan(p, m, e), "重叠补丁被拒绝");
+        check(e.find("重叠") != std::string::npos, "失败原因指出重叠", e);
+        auto before = m;
+        check(!apply_edit_plan(m, p, e), "重叠补丁应用失败");
+        check(m == before, "重叠补丁失败后文件未变");
+    }
+    {
+        std::map<std::string, std::string> m = {{"c.c", "int a;\n"}};
+        EditPlan p;
+        p.supported = true;
+        p.new_files = {
+            NewFileSpec{"Core/Inc/dup.h", "#ifndef X\n#define X\n#endif\n", ""},
+            NewFileSpec{"Core/Inc/dup.h", "#ifndef Y\n#define Y\n#endif\n", ""}};
+        std::string e;
+        check(!validate_edit_plan(p, m, e), "重复新增文件路径被拒绝");
+    }
 
     // ---------------- T6 不合理需求拦截 ----------------
     std::cout << "\n[T6] 不合理需求拦截\n";
