@@ -34,6 +34,11 @@
 | GET | `/api/task/:id/changes` | 下载代码变更清单 |
 | GET | `/api/task/:id/report` | 下载工程修改报告 |
 | POST | `/api/task/:id/revert` | 撤销修改（恢复导入快照） |
+| GET | `/api/workspace` | 工作区：任务历史 + 已导入工程（Studio 左侧栏） |
+| GET | `/api/task/:id/files` | 任务工作副本文件列表（改工程任务） |
+| GET | `/api/task/:id/file?path=` | 读取任务工作副本文件（编辑器） |
+| GET | `/api/project/:id/files` | 导入工程文件列表（input/work） |
+| GET | `/api/project/:id/file?path=&base=` | 读取导入工程文件 |
 
 ---
 
@@ -362,6 +367,44 @@ ZIP 会先校验条目名（拒绝绝对路径/盘符/`..`），再解压并二�
 ```
 
 > 组件组合由内核在需求解析阶段完成：`spec.mode="component"`、`spec.components`、`spec.logic`、`spec.assigns` 会随任务状态一并返回。
+
+---
+
+## Studio 工作台与文件接口
+
+前端为原生模块化 Studio（`frontend/index.html` + `styles.css` + `js/*.js`），静态资源由 C++ 服务托管在 `/static`（`svr.set_mount_point("/static","frontend")`）。
+
+### 工作区 `GET /api/workspace`
+
+```json
+{
+  "tasks": [
+    { "id": "task_121", "input": "…", "status": "done", "project_mode": true,
+      "project_id": "proj_9", "summary": "…", "has_zip": true, "has_build": true }
+  ],
+  "projects": [
+    { "project_id": "proj_9", "name": "sample_project", "mcu": "STM32F103C8T6",
+      "build_system": "cmake", "files": 7, "input_dir": "output/proj_9/input" }
+  ]
+}
+```
+
+- 服务重启后仍会扫描 `output/task_*` 与 `output/proj_*/index.json` 恢复历史（`status="archived"`）
+- 前端左侧栏、任务历史、工程选择均来自该接口
+
+### 任务文件 `GET /api/task/:id/files` / `GET /api/task/:id/file?path=`
+
+读取任务的 **work 工作副本**（`output/<task>/work`），前端编辑器与文件树使用；路径经过安全校验，拒绝 `..`、绝对路径与超大文件。
+
+### 工程文件 `GET /api/project/:id/files` / `GET /api/project/:id/file?path=&base=`
+
+读取导入工程（`work` 存在时优先，否则 `input`），用于导入后浏览原始工程。`base=input` 可强制读取导入快照。
+
+### 深链接
+
+- `#task=task_121`：打开任务并恢复代码/构建/成品/Diff 视图
+- `#project=proj_9`：打开导入工程
+- `#task=task_121&tab=dag`：直接定位到某个工作区标签（`code/dag/diff/build/result`）
 
 ---
 

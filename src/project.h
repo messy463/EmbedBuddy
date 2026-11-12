@@ -67,6 +67,7 @@ std::map<std::string, std::string> read_project_text(
 bool write_project_file(const std::string& project_dir, const std::string& rel,
                         const std::string& content, std::string& error);
 bool copy_project_dir(const std::string& src, const std::string& dst, std::string& error);
+bool project_path_ok(const std::string& rel);   // 相对路径安全检查（供文件接口使用）
 
 // ---------------- 修改计划 ----------------
 struct FilePatch {

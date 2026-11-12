@@ -22,6 +22,13 @@ public:
     json project_info(const std::string& project_id);
     std::string submit_project(const std::string& project_id, const std::string& instruction);
     bool revert_project(const std::string& task_id);   // 撤销修改（恢复导入快照）
+    json workspace();                                  // 工作区：任务列表 + 已导入工程
+    json project_files(const std::string& project_id); // 工程文件列表（优先 work 副本）
+    std::string project_file(const std::string& project_id, const std::string& rel,
+                             const std::string& base, bool& ok, std::string& err);
+    json task_files(const std::string& task_id);       // 任务工作副本文件列表（Studio 用）
+    std::string task_file(const std::string& task_id, const std::string& rel,
+                          bool& ok, std::string& err);
     bool confirm(const std::string& task_id);  // 危险操作二次确认后继续执行
     bool cancel(const std::string& task_id);   // 取消任务（异步安全）
     json status(const std::string& task_id);

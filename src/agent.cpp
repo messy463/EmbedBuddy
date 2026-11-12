@@ -127,6 +127,15 @@ std::string Agent::import_project(const std::string& source, bool is_zip, json& 
     }
     ProjectIndex idx = scan_project(root + "/input");
     json proj = idx.to_json();
+    // 工程名取导入源名称（目录名或 ZIP 文件名），而不是工作目录的 input
+    std::string src_name = fs::path(source).filename().string();
+    if (is_zip) {
+        std::string low = to_lower(src_name);
+        if (low.size() > 4 && low.substr(low.size() - 4) == ".zip")
+            src_name = src_name.substr(0, src_name.size() - 4);
+    }
+    if (src_name.empty() || src_name == "input" || src_name == ".") src_name = id;
+    proj["name"] = src_name;
     proj["project_id"] = id;
     proj["source"] = source;
     proj["input_dir"] = root + "/input";
@@ -205,6 +214,209 @@ void Agent::build_project_dag(Task& task) {
     add(5, "project_export", "导出工程与修改报告", 4, 5);
 }
 
+// ============================================================
+// 工作区（任务 + 工程）与工程文件读取（Studio 前端使用）
+// ============================================================
+json Agent::workspace() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::set<std::string> seen;
+    json tasks = json::array();
+    for (const auto& kv : tasks_) {
+        const Task& t = kv.second;
+        std::error_code ec;
+        bool zip = fs::exists("output/" + t.id + "/project.zip", ec);
+        bool build = fs::exists("output/" + t.id + "/build/build_report.json", ec);
+        tasks.push_back(json{{"id", t.id}, {"input", t.input}, {"status", t.status},
+                             {"project_mode", t.project_mode},
+                             {"project_id", t.project_id},
+                             {"summary", t.summary},
+                             {"has_zip", zip}, {"has_build", build}});
+        seen.insert(t.id);
+    }
+    // 服务重启后仍可查看的历史任务（磁盘扫描）
+    std::error_code ec;
+    if (fs::is_directory("output", ec)) {
+        for (fs::directory_iterator it("output", ec), end; it != end; it.increment(ec)) {
+            if (!it->is_directory()) continue;
+            std::string name = it->path().filename().string();
+            if (name.rfind("task_", 0) != 0 || seen.count(name)) continue;
+            bool zip = fs::exists(it->path() / "project.zip", ec);
+            bool build = fs::exists(it->path() / "build" / "build_report.json", ec);
+            if (!zip && !build) continue;
+            tasks.push_back(json{{"id", name}, {"input", ""}, {"status", "archived"},
+                                 {"project_mode", fs::exists(it->path() / "CHANGES.md", ec)},
+                                 {"project_id", ""}, {"summary", ""},
+                                 {"has_zip", zip}, {"has_build", build}});
+        }
+    }
+    // 按任务号倒序
+    std::sort(tasks.begin(), tasks.end(), [](const json& a, const json& b) {
+        auto num = [](const json& j) {
+            std::string id = j.value("id", "");
+            try { return std::stoi(id.substr(5)); } catch (...) { return 0; }
+        };
+        return num(a) > num(b);
+    });
+
+    json projects = json::array();
+    std::set<std::string> seen_proj;
+    for (const auto& kv : projects_) {
+        const json& p = kv.second;
+        json files = p.value("files", json::array());
+        projects.push_back(json{{"project_id", kv.first},
+                                {"name", p.value("name", "")},
+                                {"mcu", p.value("mcu", "")},
+                                {"build_system", p.value("build_system", "")},
+                                {"files", (int)files.size()},
+                                {"input_dir", p.value("input_dir", "")}});
+        seen_proj.insert(kv.first);
+    }
+    // 服务重启后：从磁盘 index.json 恢复已导入工程列表
+    if (fs::is_directory("output", ec)) {
+        for (fs::directory_iterator it("output", ec), end; it != end; it.increment(ec)) {
+            if (!it->is_directory()) continue;
+            std::string id = it->path().filename().string();
+            if (id.rfind("proj_", 0) != 0 || seen_proj.count(id)) continue;
+            std::string idx_path = it->path().string() + "/index.json";
+            if (!fs::is_regular_file(idx_path, ec)) continue;
+            std::ifstream f(idx_path);
+            if (!f) continue;
+            json meta;
+            try { f >> meta; } catch (...) { continue; }
+            json files = meta.value("files", json::array());
+            projects.push_back(json{{"project_id", id},
+                                    {"name", meta.value("name", "")},
+                                    {"mcu", meta.value("mcu", "")},
+                                    {"build_system", meta.value("build_system", "")},
+                                    {"files", (int)files.size()},
+                                    {"input_dir", "output/" + id + "/input"}});
+        }
+    }
+    return json{{"tasks", tasks}, {"projects", projects}};
+}
+
+json Agent::project_files(const std::string& project_id) {
+    json meta = json::object();
+    bool known = false;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = projects_.find(project_id);
+        if (it != projects_.end()) { meta = it->second; known = true; }
+    }
+    std::error_code ec;
+    if (!known) {
+        // 服务重启后从磁盘恢复
+        std::string idx_path = "output/" + project_id + "/index.json";
+        if (fs::is_regular_file(idx_path, ec)) {
+            std::ifstream f(idx_path);
+            if (f) { try { f >> meta; } catch (...) { meta = json::object(); } }
+        }
+        if (!fs::is_directory("output/" + project_id + "/input", ec))
+            return json{{"error", "project not found"}};
+    }
+    std::string base = "work";
+    std::string dir = "output/" + project_id + "/work";
+    if (!fs::is_directory(dir, ec)) {
+        base = "input";
+        dir = "output/" + project_id + "/input";
+    }
+    json files = json::array();
+    for (const auto& rel : list_project_files(dir)) {
+        std::error_code e2;
+        long long size = (long long)fs::file_size(fs::path(dir) / rel, e2);
+        files.push_back(json{{"path", rel}, {"size", e2 ? 0 : size}});
+    }
+    return json{{"ok", true}, {"project_id", project_id}, {"base", base},
+                {"name", meta.value("name", "")}, {"mcu", meta.value("mcu", "")},
+                {"build_system", meta.value("build_system", "")}, {"files", files}};
+}
+
+std::string Agent::project_file(const std::string& project_id, const std::string& rel,
+                                const std::string& base, bool& ok, std::string& err) {
+    ok = false;
+    if (!project_path_ok(rel)) { err = "非法文件路径"; return ""; }
+    std::error_code ec;
+    if (!fs::is_directory("output/" + project_id + "/input", ec) &&
+        !fs::is_directory("output/" + project_id + "/work", ec)) {
+        err = "project not found";
+        return "";
+    }
+    std::vector<std::string> dirs;
+    if (base == "input") dirs.push_back("output/" + project_id + "/input");
+    else {
+        dirs.push_back("output/" + project_id + "/work");
+        dirs.push_back("output/" + project_id + "/input");
+    }
+    for (const auto& d : dirs) {
+        std::string full = d + "/" + rel;
+        std::error_code ec;
+        if (!fs::is_regular_file(full, ec)) continue;
+        auto sz = fs::file_size(full, ec);
+        if (ec || sz > 2u * 1024 * 1024) { err = "文件过大或无法读取"; return ""; }
+        std::ifstream f(full, std::ios::binary);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        ok = true;
+        return ss.str();
+    }
+    err = "文件不存在: " + rel;
+    return "";
+}
+
+// 任务工作副本（output/<task>/work）文件列表：Studio 中「改工程」任务使用
+json Agent::task_files(const std::string& task_id) {
+    std::string dir = "output/" + task_id + "/work";
+    std::string base = "work";
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) {
+        std::string pid;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            auto it = tasks_.find(task_id);
+            if (it != tasks_.end()) pid = it->second.project_id;
+        }
+        if (!pid.empty() && fs::is_directory("output/" + pid + "/input", ec))
+            dir = "output/" + pid + "/input";
+        else
+            return json{{"error", "no work copy"}};
+    }
+    json files = json::array();
+    for (const auto& rel : list_project_files(dir)) {
+        std::error_code e2;
+        long long size = (long long)fs::file_size(fs::path(dir) / rel, e2);
+        files.push_back(json{{"path", rel}, {"size", e2 ? 0 : size}});
+    }
+    return json{{"ok", true}, {"task_id", task_id}, {"base", base}, {"files", files}};
+}
+
+std::string Agent::task_file(const std::string& task_id, const std::string& rel,
+                             bool& ok, std::string& err) {
+    ok = false;
+    if (!project_path_ok(rel)) { err = "非法文件路径"; return ""; }
+    std::vector<std::string> dirs;
+    dirs.push_back("output/" + task_id + "/work");
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = tasks_.find(task_id);
+        if (it != tasks_.end() && !it->second.project_id.empty())
+            dirs.push_back("output/" + it->second.project_id + "/input");
+    }
+    for (const auto& d : dirs) {
+        std::string full = d + "/" + rel;
+        std::error_code ec;
+        if (!fs::is_regular_file(full, ec)) continue;
+        auto sz = fs::file_size(full, ec);
+        if (ec || sz > 2u * 1024 * 1024) { err = "文件过大或无法读取"; return ""; }
+        std::ifstream f(full, std::ios::binary);
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        ok = true;
+        return ss.str();
+    }
+    err = "文件不存在: " + rel;
+    return "";
+}
+
 bool Agent::revert_project(const std::string& task_id) {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = tasks_.find(task_id);
@@ -274,7 +486,32 @@ json Agent::memory() {
 json Agent::status(const std::string& task_id) {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = tasks_.find(task_id);
-    if (it == tasks_.end()) return json{{"error", "task not found"}};
+    if (it == tasks_.end()) {
+        // 服务重启前的历史任务：磁盘上仍有产物时返回可查看的最小状态
+        std::error_code ec;
+        std::string dir = "output/" + task_id;
+        if (!fs::is_directory(dir, ec)) return json{{"error", "task not found"}};
+        json j;
+        j["id"] = task_id;
+        j["input"] = "";
+        j["platform"] = "stm32";
+        j["mcu"] = "";
+        j["spec"] = json{{"mode", "archived"}};
+        j["status"] = "archived";
+        j["summary"] = "历史任务（服务重启前生成，可从产物下载）";
+        j["need_confirm"] = false;
+        j["confirmed"] = true;
+        j["project_mode"] = fs::exists(dir + "/CHANGES.md", ec);
+        j["project_id"] = "";
+        j["reverted"] = false;
+        j["replans"] = 0;
+        j["llm_calls"] = 0;
+        j["steps"] = json::array();
+        j["events"] = json::array();
+        j["has_zip"] = fs::exists(dir + "/project.zip", ec);
+        j["has_build"] = fs::exists(dir + "/build/build_report.json", ec);
+        return j;
+    }
     const Task& t = it->second;
     json j;
     j["id"] = t.id;
@@ -289,6 +526,8 @@ json Agent::status(const std::string& task_id) {
     j["project_mode"] = t.project_mode;
     j["project_id"] = t.project_id;
     j["reverted"] = t.spec.is_object() && t.spec.value("reverted", false);
+    j["has_zip"] = fs::exists("output/" + t.id + "/project.zip");
+    j["has_build"] = fs::exists("output/" + t.id + "/build/build_report.json");
     j["replans"] = t.replans;
     j["llm_calls"] = t.llm_calls;
     json steps = json::array();

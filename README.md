@@ -15,7 +15,7 @@
 ```bash
 bash build.sh        # 一键编译（静态链接，产出 minibuddy.exe）
 ./minibuddy.exe      # 启动服务
-# 浏览器打开 http://localhost:8080
+# 浏览器打开 http://localhost:8080  → MiniEmbedBuddy Studio 工作台
 ```
 
 Windows 用户也可以直接双击项目根目录的 `start.bat`。脚本会自动切换到正确的工程目录、启动服务并打开浏览器；黑色窗口需要保持打开。
@@ -31,8 +31,8 @@ Windows 用户也可以直接双击项目根目录的 `start.bat`。脚本会自
 ## 二、架构
 
 ```
-Web 前端（DAG 可视化 + 事件流 + 成品预览 + ZIP 下载）
-        │  HTTP（轮询事件流）
+MiniEmbedBuddy Studio（IDE 工作台：资源管理器 / 代码编辑器 / DAG / Diff / 构建 / 终端）
+        │  HTTP（轮询任务状态与事件流）
         ▼
 C++ 调度内核（自研核心）
   规划器 ──▶ 调度器 ──▶ 工具执行器
@@ -133,10 +133,18 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 │   ├── periph.h/.cpp # 外设组件库 + 平台适配接口 + 组合生成器
 │   ├── project.h/.cpp # 现有工程导入 / 代码理解 / 补丁与 Diff
 │   ├── build.h/.cpp  # 构建引擎（工具链探测/真实编译/诊断/产物/AI 修复/回滚）
-│   ├── tools.cpp     # 板卡库 + 12 个工具 + ZIP 打包
-│   ├── agent.h/.cpp  # 内核（需求解析/DAG规划/反馈闭环调度/事件溯源/LLM）
-│   └── main.cpp      # HTTP 服务（含构建进度/报告/产物接口）
-├── frontend/index.html
+│   ├── tools.cpp     # 板卡库 + 16 个工具 + ZIP 打包
+│   ├── agent.h/.cpp  # 内核（需求解析/DAG规划/反馈闭环调度/事件溯源/LLM/工作区）
+│   └── main.cpp      # HTTP 服务（含构建进度/报告/产物/工作区与工程文件接口）
+├── frontend/
+│   ├── index.html    # MiniEmbedBuddy Studio 工作台外壳
+│   ├── styles.css    # 深色 IDE 主题与响应式布局
+│   └── js/
+│       ├── core.js   # API 客户端 / 全局状态 / 事件总线 / 通用工具
+│       ├── editor.js # 资源管理器树 / C 语法高亮编辑器 / Diff 渲染 / 错误定位
+│       ├── dag.js    # Agent 执行流程 SVG 可视化（真实 steps）
+│       ├── agent.js  # AI 对话 / 任务状态消息 / 修改计划审批
+│       └── app.js    # 工作区、轮询、构建/成品/终端面板、导入与工具
 ├── data/sample.ioc   # 示例配置文件（供 file_reader 演示）
 ├── data/sample_project/  # 「导入现有工程 → AI 修改」验收样例工程
 ├── config.json       # 端口与 LLM 配置
@@ -237,7 +245,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 
 产物与报告落盘：`output/<task_id>/build/`（`fw.elf`、`fw.hex`、`fw.bin`、`fw.map`、`build_log.txt`、`build_report.json/md`、`progress.json`）；工程 ZIP 额外包含启动文件、链接脚本、HAL 配置、`system_stm32f1xx.c` 与 `BUILD.md`。
 
-前端「构建验证」视图实时展示：构建阶段、尝试次数、AI 修复轮次、错误/警告数、验证阶梯（语法 → 编译 → 链接 → 产物 → 烧录 → 真机）、Flash/RAM 占用条、产物下载、诊断表（文件:行 + 代码上下文）、构建与修复过程、构建日志尾部。
+Studio「构建验证」标签页实时展示：构建阶段、尝试次数、AI 修复轮次、错误/警告数、验证阶梯（语法 → 编译 → 链接 → 产物 → 烧录 → 真机）、Flash/RAM 占用条、产物下载、诊断表（文件:行 + 代码上下文，点击可跳转到编辑器对应行）。底部终端另提供完整编译日志。
 
 ## 十四、外设组件组合引擎（模块化生成）
 
@@ -306,7 +314,7 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 | 按键中断切换 LED | `exti_toggle` | gpio_out + gpio_in + exti | ✅ | 2952 B / 1592 B |
 | 按键 + LED + USART1 状态输出 | `exti_toggle_report` | + usart | ✅ | 7764 B / 2144 B |
 
-## 十六、现有工程导入与 AI 跨文件修改
+## 十五、现有工程导入与 AI 跨文件修改
 
 ### 1. 工程导入
 
@@ -349,6 +357,52 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 - 原有 `LED_Toggle`/`led.c` 未被破坏；新增按键与 USART 模块
 - 故意输入"把工程改成 ESP32 并删除所有文件"→ 任务失败并说明限制，工程未被修改
 
+## 十六、MiniEmbedBuddy Studio 工作台（前端）
+
+前端已从单页表单升级为**专业嵌入式 AI IDE**：深色主题、四区布局、全部数据来自真实后端，没有假进度或假按钮。
+
+### 1. 布局与能力
+
+| 区域 | 功能 | 数据来源 |
+|------|------|----------|
+| 顶部栏 | 品牌、导入工程、新建任务、LLM 连接状态、构建状态、主题切换、API 配置 | `/api/config`、`/api/llm` |
+| 左侧资源管理器 | 工程文件树（展开/折叠）、已导入工程、任务历史、外设模块；外设库标签页 | `/api/workspace`、`/api/task/:id/files`、`/api/peripherals` |
+| 中间工作区 | 代码（行号 + C 语法高亮 + 文件标签页 + 错误行标记）、任务流程 DAG、修改对比 Diff、构建验证、成品 | `/api/task/:id`、`/api/task/:id/diff`、`/api/build/:id/*` |
+| 右侧 AI Agent | 对话、生成/改工程模式切换、工程选择、任务开始/取消、修改计划审批、ZIP 下载 | `/api/task`、`/api/project/:id/task`、`/api/confirm/cancel` |
+| 底部终端 | 事件流 / 编译日志 / Studio 输出，可清空 | `/api/task/:id` 的 `events`、`/api/build/:id/log` |
+
+### 2. 关键交互（全部真实）
+
+- **改工程闭环**：导入目录/ZIP → 自动切换到「改工程」→ 输入自然语言 → Agent 规划（DAG 节点实时变色）→ Diff 逐行审核 → 确认应用 → 真实编译 → 成品文件树 / ZIP / 修改报告 / 撤销
+- **生成闭环**：一句话 → 规则/LLM 规划 → 工具执行 → 编译日志与产物（ELF/HEX/BIN/MAP）→ 工程文件树 → ZIP
+- **错误定位**：构建诊断表点击某行 → 自动打开对应文件并滚动/高亮该行；编辑器行号标红
+- **编辑器**：自研轻量 C/C++ 高亮（关键字/类型/字符串/数字/注释/预处理/函数调用），无外部依赖
+- **深链接**：`#task=task_12`、`#project=proj_1`、`#task=task_12&tab=dag`，刷新不丢上下文
+- **原有能力全部保留**：原理图助手（PDF）、硬件调试诊断、学习库、资源导航、会话记忆、LLM 配置
+
+### 3. 前端架构
+
+- 无构建步骤、无前端框架依赖：原生 ES2020，按职责拆分为 `core.js / editor.js / dag.js / agent.js / app.js`
+- 静态资源由 C++ 服务托管：`svr.set_mount_point("/static", "frontend")`
+- 所有视图由 `/api/task/:id` 轮询驱动；DAG 节点、日志、诊断、产物均取后端真实字段
+- 工作副本文件接口：任务级 `/api/task/:id/files`、`/api/task/:id/file?path=`；工程级 `/api/project/:id/files`、`/api/project/:id/file?path=`
+
+### 4. 前端验收
+
+`node tests/studio_e2e.mjs` 使用 Edge headless + CDP **真实点击**完整流程并检查控制台/网络：
+
+```
+[1] 页面加载            → 组件、面板、任务历史
+[2] 导入工程            → 对话框、文件树、自动切「改工程」
+[3] 提交需求            → Agent 规划、等待确认、Diff 面板
+[4] 确认应用            → 任务完成、构建通过、ZIP、新增模块
+[5] 交付接口            → ZIP / 修改报告 200
+[6] 编辑器              → 行号、语法高亮
+[7] 响应式              → 820px 无横向溢出、侧栏抽屉
+[9] 生成新工程          → 编译通过、文件树、ZIP
+[10] 控制台/网络        → 0 错误、0 异常、0 失败 API
+```
+
 ## 十七、测试
 
 | 测试 | 位置 | 说明 |
@@ -362,6 +416,9 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 | 外设验收测试 | `tests/periph_acceptance.py` | 三场景端到端 + 组件库接口 + ZIP/产物 + 旧模板回归（92 用例） |
 | 工程修改验收测试 | `tests/project_acceptance.py` | 导入 → 计划/Diff → 确认 → 编译 → 交付 → 回滚 → 不合理需求 → ZIP 导入（48 用例） |
 | Agent 闭环测试 | `tests/agent_build_fix_test.py` | 故障注入→AI 修复；工具链缺失→任务必须失败（11 用例，自动拉起独立服务进程） |
+| **Studio 浏览器验收** | `tests/studio_e2e.mjs` | Edge headless + CDP 真实点击：导入→审批 Diff→编译→ZIP→生成工程→响应式→控制台/网络（36 用例） |
+
+共 10 套测试、**420 项断言**，全部通过（`test_build` 的 `--llm` 会真实联网调用大模型）。
 
 运行方式：
 ```bash
@@ -386,4 +443,7 @@ python tests/build_acceptance.py
 python tests/periph_acceptance.py
 python tests/project_acceptance.py
 python tests/agent_build_fix_test.py     # 自动在 8090/8091 端口拉起独立服务
+
+# Studio 前端浏览器验收（Edge headless + CDP 真实点击）
+node tests/studio_e2e.mjs
 ```

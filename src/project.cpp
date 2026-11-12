@@ -673,6 +673,11 @@ bool write_project_file(const std::string& project_dir, const std::string& rel,
     return true;
 }
 
+bool project_path_ok(const std::string& rel) {
+    std::string norm;
+    return safe_rel_path(rel, norm);
+}
+
 bool copy_project_dir(const std::string& src, const std::string& dst, std::string& error) {
     static const std::set<std::string> skip_dirs = {
         ".git", ".svn", ".vs", ".idea", "build", "Build", "Debug", "Release",

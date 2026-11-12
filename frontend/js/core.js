@@ -1,0 +1,165 @@
+/* ============================================================
+   core.js — API 客户端 / 全局状态 / 通用工具
+   ============================================================ */
+'use strict';
+
+const $ = (sel, root) => (root || document).querySelector(sel);
+const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+const API = {
+  async request(url, opts) {
+    const res = await fetch(url, opts);
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (e) { data = text; }
+    if (!res.ok) {
+      const msg = (data && data.error) ? data.error : (typeof data === 'string' ? data : ('HTTP ' + res.status));
+      const err = new Error(msg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  },
+  get(url) { return this.request(url, { method: 'GET' }); },
+  post(url, body) {
+    return this.request(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+  },
+  async text(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.text();
+  },
+  async upload(url, file) {
+    const fd = new FormData();
+    fd.append('file', file);
+    return this.request(url, { method: 'POST', body: fd });
+  }
+};
+
+const store = {
+  taskId: null,
+  task: null,
+  mode: 'generate',
+  projectId: null,
+  projectBase: 'work',
+  files: new Map(),        // path -> content
+  fileSizes: new Map(),
+  openTabs: [],
+  activeFile: null,
+  diagnostics: [],
+  build: null,
+  pollTimer: null,
+  lastEventCount: 0,
+  chatSeen: new Set(),
+  workspace: { tasks: [], projects: [] },
+  busy: false,
+  termTab: 'events',
+  buildLog: '',
+  lastDiff: '',
+  perf: { startedAt: 0 }
+};
+
+const bus = {
+  map: {},
+  on(evt, fn) { (this.map[evt] = this.map[evt] || []).push(fn); },
+  emit(evt, data) { (this.map[evt] || []).forEach(fn => { try { fn(data); } catch (e) { console.error(e); } }); }
+};
+
+/* ---------------- 工具函数 ---------------- */
+function esc(v) {
+  return String(v === undefined || v === null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(2) + ' MB';
+}
+
+function fmtTime(ts) {
+  const d = ts ? new Date(ts) : new Date();
+  const p = n => String(n).padStart(2, '0');
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+
+function shortId(id) {
+  return String(id || '').replace('task_', 'T').replace('proj_', 'P');
+}
+
+function kvText(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  return Object.keys(obj).map(k => {
+    let v = obj[k];
+    if (v && typeof v === 'object') v = JSON.stringify(v);
+    return k + '=' + v;
+  }).join(', ');
+}
+
+/* ---------------- Toast / 终端 ---------------- */
+function toast(msg, type) {
+  let box = $('#toasts');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'toasts';
+    document.body.appendChild(box);
+  }
+  const el = document.createElement('div');
+  el.className = 'toast ' + (type || '');
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; }, 3200);
+  setTimeout(() => el.remove(), 3600);
+  logConsole(msg, type === 'err' ? 'err' : (type === 'ok' ? 'ok' : ''));
+}
+
+function logConsole(text, cls) {
+  store.console = store.console || [];
+  store.console.push({ t: Date.now(), text, cls: cls || '' });
+  if (store.console.length > 500) store.console.shift();
+  if (store.termTab === 'console') bus.emit('terminal', 'console');
+}
+
+/* ---------------- 模态框 ---------------- */
+function openModal(opt) {
+  const mask = $('#modal');
+  mask.innerHTML = `
+    <div class="modal" role="dialog">
+      <div class="modal-head">
+        <h3>${esc(opt.title || '')}</h3>
+        <span class="close" id="modal-close">✕</span>
+      </div>
+      <div class="modal-body">${opt.body || ''}</div>
+      <div class="modal-foot" id="modal-foot"></div>
+    </div>`;
+  const foot = $('#modal-foot');
+  (opt.buttons || [{ label: '关闭', cls: 'btn ghost' }]).forEach(b => {
+    const btn = document.createElement('button');
+    btn.className = b.cls || 'btn';
+    btn.textContent = b.label;
+    btn.onclick = () => { if (b.onClick) b.onClick(); if (b.keepOpen !== true) closeModal(); };
+    foot.appendChild(btn);
+  });
+  $('#modal-close').onclick = closeModal;
+  mask.classList.add('show');
+  mask.onclick = e => { if (e.target === mask) closeModal(); };
+  if (opt.onMount) opt.onMount(mask);
+  return mask;
+}
+
+function closeModal() {
+  const mask = $('#modal');
+  mask.classList.remove('show');
+  mask.innerHTML = '';
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') closeModal();
+});

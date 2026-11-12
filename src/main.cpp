@@ -95,6 +95,40 @@ int main() {
                         "application/json; charset=utf-8");
     });
 
+    // Studio 前端静态资源（CSS/JS）
+    svr.set_mount_point("/static", "frontend");
+
+    // 工作区：任务列表 + 已导入工程
+    svr.Get("/api/workspace", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(agent.workspace().dump(), "application/json; charset=utf-8");
+    });
+
+    // 工程文件列表 / 文件内容（Studio 资源管理器）
+    svr.Get(R"(/api/project/([a-zA-Z0-9_]+)/files)", [&](const httplib::Request& req, httplib::Response& res) {
+        json j = agent.project_files(req.matches[1].str());
+        if (j.contains("error")) res.status = 404;
+        res.set_content(j.dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/project/([a-zA-Z0-9_]+)/file)", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!req.has_param("path")) {
+            res.status = 400;
+            res.set_content("path required", "text/plain; charset=utf-8");
+            return;
+        }
+        std::string base = req.has_param("base") ? req.get_param_value("base") : "work";
+        bool ok = false;
+        std::string err;
+        std::string content = agent.project_file(req.matches[1].str(),
+                                                 req.get_param_value("path"), base, ok, err);
+        if (!ok) {
+            res.status = 404;
+            res.set_content(err, "text/plain; charset=utf-8");
+            return;
+        }
+        res.set_content(content, "text/plain; charset=utf-8");
+    });
+
     svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
         std::string html = read_file("frontend/index.html");
         if (html.empty()) {
@@ -517,6 +551,30 @@ int main() {
             return;
         }
         res.set_content(data, "text/markdown; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/task/([a-zA-Z0-9_]+)/files)", [&](const httplib::Request& req, httplib::Response& res) {
+        json j = agent.task_files(req.matches[1].str());
+        if (j.contains("error")) res.status = 404;
+        res.set_content(j.dump(), "application/json; charset=utf-8");
+    });
+
+    svr.Get(R"(/api/task/([a-zA-Z0-9_]+)/file)", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!req.has_param("path")) {
+            res.status = 400;
+            res.set_content("path required", "text/plain; charset=utf-8");
+            return;
+        }
+        bool ok = false;
+        std::string err;
+        std::string content = agent.task_file(req.matches[1].str(),
+                                              req.get_param_value("path"), ok, err);
+        if (!ok) {
+            res.status = 404;
+            res.set_content(err, "text/plain; charset=utf-8");
+            return;
+        }
+        res.set_content(content, "text/plain; charset=utf-8");
     });
 
     svr.Post(R"(/api/task/([a-zA-Z0-9_]+)/revert)", [&](const httplib::Request& req, httplib::Response& res) {
