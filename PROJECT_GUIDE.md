@@ -153,7 +153,7 @@ cd qianrushigongchengfuzhuagen
 ### 4.3 配置（可选但推荐）
 
 ```bash
-copy config.example.json config.json
+cp config.example.json config.json
 ```
 
 编辑 `config.json`：

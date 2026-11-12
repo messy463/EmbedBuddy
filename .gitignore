@@ -12,6 +12,9 @@ library.json
 *.obj
 *.zip
 
+# 本地交付包（构建后生成，不入库）
+release/
+
 # 项目数据（WorkBuddy 工作区记忆）
 .workbuddy/
 

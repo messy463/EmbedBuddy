@@ -171,6 +171,31 @@
 
 > 说明：工具不执行烧录；报告明确标注「未烧录 / 未真机验证」。
 
+### 6.1 干净克隆交付验证
+
+为确认“仓库本身”可交付，而不是依赖当前工作区的未跟踪文件，执行了独立克隆验证：
+
+```bash
+git clone . output/_delivery_check
+cd output/_delivery_check
+bash build.sh                         # 退出码 0
+PORT=8120 MINIBUDDY_NO_LLM=1 ./minibuddy.exe
+```
+
+实测结果：
+
+| 检查 | 结果 |
+|------|------|
+| 克隆文件数（不含 .git） | 66，`include/`、`frontend/`、`data/sample_project/`、`tests/fixtures/`、文档齐全 |
+| 编译 | `build.sh` 退出码 0，生成 `minibuddy.exe` |
+| Studio 首页 | HTTP 200，9,982 字节，含 `MiniEmbedBuddy Studio` |
+| 静态资源 | `/static/js/app.js` HTTP 200 |
+| 无 Key 降级 | `/api/config` 返回 `enabled=false, has_key=false` |
+| 生成任务 | `done`，`artifacts`，Flash 2796 B / RAM 1584 B，四个产物与 ZIP 均存在 |
+| 样例工程导入 | `ok=true`，识别 STM32F103C8T6 / cmake / 7 个文件 |
+
+> 该验证覆盖“干净克隆 → 构建 → 启动 → 生成 → 导入”；不包含本机 `config.json`、`output/` 和测试产物。
+
 ---
 
 ## 7. 实际通过 / 失败 / 未执行

@@ -17,7 +17,7 @@
 ```bash
 # 编译前请先关闭正在运行的服务（Windows 不允许覆盖运行中的 exe）
 bash build.sh        # 一键编译（静态链接，产出 minibuddy.exe）
-copy config.example.json config.json   # 首次运行：填写 API Key（可留空，生成任务走规则引擎）
+cp config.example.json config.json   # 首次运行：填写 API Key（可留空，生成任务走规则引擎；PowerShell 用 Copy-Item）
 ./minibuddy.exe      # 启动服务
 python check_env.py  # 可选：环境自检（工具链/配置/端口/前端）
 # 浏览器打开 http://localhost:8080  → MiniEmbedBuddy Studio 工作台
@@ -26,6 +26,8 @@ python check_env.py  # 可选：环境自检（工具链/配置/端口/前端）
 > ⚠️ 不要直接双击 `frontend/index.html`：Studio 需要由服务托管，`file://` 下无法访问 `/api` 与 `/static`。请用 `start.bat` 或 `minibuddy.exe` 启动。
 
 Windows 用户也可以直接双击项目根目录的 `start.bat`。脚本会自动切换到正确的工程目录、启动服务并打开浏览器；黑色窗口需要保持打开。
+
+> **交付前已验证“干净克隆”**：`git clone` 到空目录后执行 `bash build.sh` 成功，无 `config.json`/无 Key 时仍可启动 Studio、生成 STM32 工程并真实编译；样例工程导入正常。详见 [`ROBUSTNESS_REPORT.md`](ROBUSTNESS_REPORT.md) 第 6.1 节。
 
 ### 依赖清单
 

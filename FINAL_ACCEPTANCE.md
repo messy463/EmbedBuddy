@@ -50,7 +50,7 @@
 ### 2.4 配置
 
 ```bash
-copy config.example.json config.json
+cp config.example.json config.json
 # 编辑 config.json：port / llm.enabled / llm.api_key / llm.model
 ```
 
@@ -247,7 +247,7 @@ copy config.example.json config.json
 ```bash
 # 1) 编译与启动
 bash build.sh
-copy config.example.json config.json   # 填写 llm.api_key（可选）
+cp config.example.json config.json   # 填写 llm.api_key（可选）
 ./minibuddy.exe                        # 或双击 start.bat
 # 浏览器打开 http://localhost:8080
 
