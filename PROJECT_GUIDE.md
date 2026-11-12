@@ -5,6 +5,8 @@
 >
 > 本文是面向使用者的完整介绍与操作手册；开发细节、接口字段与验收数据见：
 > [`README.md`](README.md)、[`API.md`](API.md)、[`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。
+>
+> 第一次使用请先看更直白的逐步说明书：[`USER_MANUAL.md`](USER_MANUAL.md)。
 
 ---
 

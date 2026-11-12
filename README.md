@@ -4,7 +4,9 @@
 
 复刻 WorkBuddy 内核：**一句话 → 自己拆步骤 → 调工具 → 交成品**。
 
-> 📖 面向使用者的完整介绍与操作手册（安装、配置、界面、场景教程、FAQ）：[`PROJECT_GUIDE.md`](PROJECT_GUIDE.md)
+> 📖 新手先看：[`USER_MANUAL.md`](USER_MANUAL.md)（从解压/启动到生成、改工程、烧录、排障的逐步说明）
+
+> 📖 项目介绍与开发手册：[`PROJECT_GUIDE.md`](PROJECT_GUIDE.md)
 
 ## 一、快速开始
 
@@ -177,6 +179,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 ├── check_env.py      # 环境自检（缺工具链/Key/端口占用时给出修复建议）
 ├── docs/screenshots/ # Studio 实机截图（答辩材料）
 ├── PROJECT_GUIDE.md     # 面向使用者的项目介绍与使用指南
+├── USER_MANUAL.md       # 详细使用说明书（拿到产品后从这里开始）
 ├── ROBUSTNESS_REPORT.md # 本轮可靠性/安全修复与 601 项测试报告
 ├── FINAL_ACCEPTANCE.md  # 阶段验收报告（520 项断言）
 ├── config.example.json  # 配置模板（config.json 含 Key，不提交）
