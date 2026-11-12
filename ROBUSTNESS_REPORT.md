@@ -10,8 +10,8 @@
 
 - 修复了 3 类关键缺陷：**任务假成功**、**补丁非原子/互相覆盖**、**工程导入安全边界不足**。
 - 回归过程中额外发现并修复：**多实例/跨进程任务 ID 冲突** 与 **ZIP 本地头路径伪造**。
-- 最终回归：**13 套测试 / 597 项断言全部通过（0 失败）**。
-- 真实 STM32F103C8T6 构建产出 **ELF / HEX / BIN / MAP**，Flash **2796 B** / RAM **1584 B**。
+- 最终回归：**13 套测试 / 601 项断言全部通过（0 失败）**。
+- 真实 STM32F103C8T6 构建产出 **ELF / HEX / BIN / MAP**，Flash **4352 B** / RAM **1584 B**。
 - 未执行项：真机烧录与硬件验证（无 ST-Link 环境，工具本身也不执行烧录）。
 
 ---
@@ -26,7 +26,9 @@
 - 新增 `src/task_eval.cpp` 纯函数 `evaluate_task_success()`，严格定义成功：
   - 所有步骤必须 `done`；出现 `skipped / pending / running / failed` 均失败；
   - 关键步骤必须存在且完成（生成：`firmware_codegen/project_assemble/file_writer`；STM32 还需 `compile_invoker`；改工程：`require_parse/project_scan/project_plan/project_apply/compile_invoker/project_export`）；
-  - STM32 必须 `success=true` 且 `level=artifacts`，并逐个验证 `artifacts` 声明的文件真实存在且非空；
+  - STM32 必须 `success=true` 且 `level=artifacts`；
+  - STM32 必须声明完整的 `fw.elf / fw.hex / fw.bin / fw.map`，且 Flash/RAM 占用为正、未超上限；
+  - 逐个验证 `artifacts` 声明的文件真实存在且非空；
   - `project.zip` 必须真实存在且非空；
   - 改工程任务额外验证 `diff.patch / CHANGES.md / MODIFY_REPORT.md` 与 `apply_result.changed_files` 对应的工作副本文件存在。
 - `summarize()` 失败时输出明确原因（如“任务未完成：步骤「…」被跳过；工程 ZIP 不存在或为空”），并写入 `task_fail` 事件。
@@ -62,14 +64,18 @@
   - 拒绝重复条目名；
 - **本地头二次校验**：逐条读取 local header 文件名，必须通过同样路径校验且与中央目录一致，防止 tar 兜底被伪造本地头绕过。
 - 解压后再次扫描符号链接并拒绝；目录导入 `copy_tree()` 拒绝符号链接（文件与根目录）。
+- 只允许普通文件/目录：拒绝 FIFO、设备文件等 Unix 特殊模式。
+- 解压后逐文件核对实际大小与中央目录声明，发现“声明很小、实际很大”的压缩炸弹即删除并拒绝。
 - 明确边界：**导入工程不会执行 CMake/Make/Keil 脚本**；STM32 构建固定走受控 `arm-direct`，只把源码交给 `arm-none-eabi-gcc`。
 
 ### 2.4 回归中额外发现
 
 | 问题 | 修复 |
 |------|------|
-| 多个服务实例共享 `output/`，各自启动时只扫描一次序号，可能生成相同 `task_N`（后启动实例覆盖先前任务目录，造成“工作副本莫名存在”） | `next_task_id()/next_project_id()` 分配时检查磁盘目录，冲突则递增；加锁串行化 |
+| 多个服务实例共享 `output/`，各自启动时只扫描一次序号，可能生成相同 `task_N`（后启动实例覆盖先前任务目录，造成“工作副本莫名存在”） | ID 分配改为 `create_directory` **原子占位**（跨进程也不会拿到同一 ID），冲突则递增 |
 | ZIP 中央目录合法但本地头为 `../evil.c` 时，tar 可能按本地头解压 | 本地头文件名二次校验并与中央目录比对 |
+| 成功判定只校验“有产物”，未校验 ELF/HEX/BIN/MAP 完整性与 Flash/RAM 合理性 | 要求四件套齐全、占用为正且不超上限 |
+| `final_integration` 在等待 `waiting_confirm` 时按终态轮询，白等 300s | 增加 `wait_confirm` 选项，确认前立即返回，回归耗时显著下降 |
 
 ---
 
@@ -85,11 +91,11 @@
 | `build.sh` | 加入 `src/task_eval.cpp` |
 | `tests/test_task_eval.cpp` | 新增 18 项成功判定单测 |
 | `tests/test_project.cpp` | 新增路径安全、补丁重叠/干扰/回滚、重复新文件等 22 项 |
-| `tests/robustness_regression.py` | 新增 37 项缺陷/安全回归 |
+| `tests/robustness_regression.py` | 新增 41 项缺陷/安全回归 |
 
 ---
 
-## 4. 测试矩阵（13 套 / 597 项）
+## 4. 测试矩阵（13 套 / 601 项）
 
 | # | 测试 | 用例 | 结果 |
 |---|------|------|------|
@@ -104,18 +110,18 @@
 | 9 | `tests/project_acceptance.py` | 48 | PASS |
 | 10 | `tests/agent_build_fix_test.py` | 11 | PASS |
 | 11 | `tests/final_integration.py` | 90 | PASS |
-| 12 | `tests/robustness_regression.py` | 37 | PASS |
+| 12 | `tests/robustness_regression.py` | 41 | PASS |
 | 13 | `tests/studio_e2e.mjs` | 46 | PASS |
-| | **合计** | **597** | **0 失败** |
+| | **合计** | **601** | **0 失败** |
 
 ### 新增覆盖点
 
-**`test_task_eval`**：正常生成、skipped、pending、STM32 缺编译、编译失败、等级不足、产物缺失、缺 ZIP、Arduino 语法降级、工程修改成功/缺报告/修改文件缺失、导出失败。
+**`test_task_eval`**：正常生成、skipped、pending、STM32 缺编译、编译失败、等级不足、产物缺失、缺 ZIP、缺 ELF/HEX/BIN/MAP 声明、Flash/RAM 异常、Arduino 语法降级、工程修改成功/缺报告/修改文件缺失、导出失败。
 
 **`test_project` 新增**：`CON`/`aux.c`/`COM1.txt`、ADS、尾随点/空格、UNC、非法字符；补丁区间重叠；顺序应用互相干扰；失败后原文件逐字节不变；重复新增文件。
 
 **`robustness_regression`**：
-- ZIP：目录条目正常导入、`../`、保留名、ADS、尾随点/空格、重复条目、符号链接、本地头穿越、本地头与中央目录不一致、声明 300MB 压缩炸弹；
+- ZIP：目录条目正常导入、`../`、保留名、ADS、尾随点/空格、重复条目、符号链接、FIFO 特殊文件、实际大小伪造、本地头穿越、本地头与中央目录不一致、声明 300MB 压缩炸弹；
 - 超最大步骤 → `failed` + `limit_reached` + 无 ZIP；
 - 修改成功但导出失败 → `failed` + 无 ZIP + 工作副本仍在；
 - 编译失败且 AI 修复不可用 → `failed`、`success=false`、无产物、无 ZIP。
@@ -138,30 +144,30 @@
 
 ---
 
-## 6. 真实 STM32 构建产物（task_210）
+## 6. 真实 STM32 构建产物（task_257）
 
-输入：`使用 STM32F103C8T6 实现 LED 每 500ms 闪烁，并输出启动信息`  
+输入：`使用 STM32F103C8T6 读取 DHT11 温湿度，大于 35℃ 开启蜂鸣器报警，输出完整 HAL 工程，给出引脚接线说明`
 验证等级：`artifacts`；构建尝试 1 次；AI 修复 0 轮。
 
 | 产物 | 大小 |
 |------|------|
-| `fw.elf` | 780,664 B |
-| `fw.hex` | 7,957 B |
-| `fw.bin` | 2,796 B |
-| `fw.map` | 133,706 B |
+| `fw.elf` | 804,024 B |
+| `fw.hex` | 12,330 B |
+| `fw.bin` | 4,352 B |
+| `fw.map` | 139,274 B |
 
 `arm-none-eabi-size fw.elf`：
 
 ```
    text    data     bss     dec     hex filename
-   2776      20    1572    4368    1110 fw.elf
+   4332      20    1572    5924    1724 fw.elf
 ```
 
-- Flash 占用：**2796 B / 65536 B（4.3%）**
+- Flash 占用：**4352 B / 65536 B（6.6%）**
 - RAM 占用：**1584 B / 20480 B（7.7%）**
-- 构建报告：`output/task_210/build/build_report.md`
-- 构建日志：`output/task_210/build/build_log.txt`
-- 工程 ZIP：`output/task_210/project.zip`
+- 构建报告：`output/task_257/build/build_report.md`
+- 构建日志：`output/task_257/build/build_log.txt`
+- 工程 ZIP：`output/task_257/project.zip`
 
 > 说明：工具不执行烧录；报告明确标注「未烧录 / 未真机验证」。
 
@@ -171,7 +177,7 @@
 
 ### 实际通过
 
-- 上述 13 套测试、597 项断言全部通过（退出码 0）。
+- 上述 13 套测试、601 项断言全部通过（退出码 0）。
 - 真实工具链构建、AI 修复、ZIP 交付、回滚、Studio 浏览器 E2E 均通过。
 
 ### 本次运行中的失败记录（已定位/已解决，非隐藏）
@@ -231,7 +237,7 @@ python tests/periph_acceptance.py       # 92/92, 0
 python tests/project_acceptance.py      # 48/48, 0
 python tests/agent_build_fix_test.py    # 11/11, 0
 python tests/final_integration.py       # 90/90, 0
-python tests/robustness_regression.py   # 37/37, 0
+python tests/robustness_regression.py   # 41/41, 0
 node tests/studio_e2e.mjs               # 46/46, 0
 ```
 

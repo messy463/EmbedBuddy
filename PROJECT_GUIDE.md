@@ -598,9 +598,9 @@ node tests/studio_e2e.mjs
 | `project_acceptance` | 48 |
 | `agent_build_fix_test` | 11 |
 | `final_integration` | 90 |
-| `robustness_regression` | 37 |
+| `robustness_regression` | 41 |
 | `studio_e2e` | 46 |
-| **合计** | **597 项，0 失败** |
+| **合计** | **601 项，0 失败** |
 
 真实任务示例：
 

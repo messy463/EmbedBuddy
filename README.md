@@ -175,7 +175,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 ├── check_env.py      # 环境自检（缺工具链/Key/端口占用时给出修复建议）
 ├── docs/screenshots/ # Studio 实机截图（答辩材料）
 ├── PROJECT_GUIDE.md     # 面向使用者的项目介绍与使用指南
-├── ROBUSTNESS_REPORT.md # 本轮可靠性/安全修复与 597 项测试报告
+├── ROBUSTNESS_REPORT.md # 本轮可靠性/安全修复与 601 项测试报告
 ├── FINAL_ACCEPTANCE.md  # 阶段验收报告（520 项断言）
 ├── config.example.json  # 配置模板（config.json 含 Key，不提交）
 ├── config.json       # 端口与 LLM 配置
@@ -449,10 +449,10 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 | 工程修改验收测试 | `tests/project_acceptance.py` | 导入 → 计划/Diff → 确认 → 编译 → 交付 → 回滚 → 不合理需求 → ZIP 导入（48 用例） |
 | Agent 闭环测试 | `tests/agent_build_fix_test.py` | 故障注入→AI 修复；工具链缺失→任务必须失败（11 用例，自动拉起独立服务进程） |
 | **最终集成 / 异常验收** | `tests/final_integration.py` | 环境与接口、生成闭环、改工程闭环、非法输入/路径穿越/不支持需求/取消/损坏工程、无 Key 降级、无工具链（90 用例） |
-| **缺陷回归与安全测试** | `tests/robustness_regression.py` | ZIP 穿越/保留名/ADS/本地头伪造/符号链接/炸弹、超步数、导出失败、编译失败且修复不可用（37 用例） |
+| **缺陷回归与安全测试** | `tests/robustness_regression.py` | ZIP 穿越/保留名/ADS/本地头伪造/特殊文件/大小伪造/符号链接/炸弹、超步数、导出失败、编译失败且修复不可用（41 用例） |
 | **Studio 浏览器验收** | `tests/studio_e2e.mjs` | Edge headless + CDP 真实点击：导入（目录 + 含目录条目的 ZIP）→审批 Diff→编译→ZIP→生成工程→记忆/工具/环境依赖/学习库/讲解→响应式→控制台/网络（46 用例） |
 
-共 13 套测试、**597 项断言**，全部通过（`test_build` 的 `--llm` 会真实联网调用大模型）。详见 [`ROBUSTNESS_REPORT.md`](ROBUSTNESS_REPORT.md) 与 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。
+共 13 套测试、**601 项断言**，全部通过（`test_build` 的 `--llm` 会真实联网调用大模型）。详见 [`ROBUSTNESS_REPORT.md`](ROBUSTNESS_REPORT.md) 与 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。
 
 运行方式：
 ```bash
@@ -482,7 +482,7 @@ python tests/periph_acceptance.py
 python tests/project_acceptance.py
 python tests/agent_build_fix_test.py     # 自动在 8090/8091 端口拉起独立服务
 python tests/final_integration.py        # 最终集成 + 异常验收（90 项，会自动拉起 8097/8098）
-python tests/robustness_regression.py    # 缺陷回归 + ZIP 安全（37 项，会自动拉起 8111/8112/8113）
+python tests/robustness_regression.py    # 缺陷回归 + ZIP 安全（41 项，会自动拉起 8111/8112/8113）
 
 # Studio 前端浏览器验收（Edge headless + CDP 真实点击）
 node tests/studio_e2e.mjs
@@ -492,7 +492,7 @@ node tests/studio_e2e.mjs
 
 完整报告见 [`FINAL_ACCEPTANCE.md`](FINAL_ACCEPTANCE.md)。核心结论：
 
-- **13 套测试 / 597 项断言全部通过**，0 失败（含本轮新增的 18 项任务判定 + 37 项缺陷回归）
+- **13 套测试 / 601 项断言全部通过**，0 失败（含本轮新增的 18 项任务判定 + 41 项缺陷回归）
 - 生成任务 `task_162`：DHT11 报警工程，真实编译 `artifacts`，Flash 4352 B / RAM 1584 B
 - 改工程任务 `task_150`：修改 5 个文件，真实编译 `artifacts`，Flash 3888 B / RAM 1664 B，ZIP/报告/回滚全部验证
 - Studio 浏览器验收 46 项：**控制台 0 错误、0 未捕获异常、0 失败 API 请求**

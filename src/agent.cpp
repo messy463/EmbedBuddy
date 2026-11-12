@@ -85,20 +85,27 @@ Agent::~Agent() {
 
 std::string Agent::next_task_id() {
     std::lock_guard<std::mutex> lk(id_mtx_);
-    for (;;) {
+    std::error_code ec;
+    fs::create_directories("output", ec);
+    for (int i = 0; i < 100000; ++i) {
         std::string id = "task_" + std::to_string(++seq_);
-        std::error_code ec;
-        if (!fs::exists("output/" + id, ec)) return id;
+        std::error_code e;
+        // create_directory 是原子的：跨进程并发时也不会拿到同一个 ID
+        if (fs::create_directory("output/" + id, e)) return id;
     }
+    return "task_" + std::to_string(++seq_);
 }
 
 std::string Agent::next_project_id() {
     std::lock_guard<std::mutex> lk(id_mtx_);
-    for (;;) {
+    std::error_code ec;
+    fs::create_directories("output", ec);
+    for (int i = 0; i < 100000; ++i) {
         std::string id = "proj_" + std::to_string(++proj_seq_);
-        std::error_code ec;
-        if (!fs::exists("output/" + id, ec)) return id;
+        std::error_code e;
+        if (fs::create_directory("output/" + id, e)) return id;
     }
+    return "proj_" + std::to_string(++proj_seq_);
 }
 
 void Agent::enqueue(Task task) {

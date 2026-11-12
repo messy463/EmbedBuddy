@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <set>
 #include <system_error>
 #include <vector>
 
@@ -73,6 +74,30 @@ TaskVerdict evaluate_task_success(const Task& task, const std::string& output_di
             std::string level = d.value("level", "");
             if (level != "artifacts")
                 add(reasons, "未达到产物等级（当前 " + (level.empty() ? "unknown" : level) + "）");
+        }
+        // STM32 必须提供完整的 ELF/HEX/BIN/MAP，并给出合理的 Flash/RAM 占用
+        if (task.platform == "stm32" && d.value("level", "") == "artifacts") {
+            std::set<std::string> names;
+            if (d.contains("artifacts") && d["artifacts"].is_array()) {
+                for (const auto& a : d["artifacts"])
+                    if (a.is_object() && a.contains("name") && a["name"].is_string())
+                        names.insert(a["name"].get<std::string>());
+            }
+            for (const char* need : {"fw.elf", "fw.hex", "fw.bin", "fw.map"})
+                if (!names.count(need)) add(reasons, std::string("缺少产物声明：") + need);
+            auto usage_ok = [&](const char* key, const char* label) {
+                if (!d.contains(key) || !d[key].is_object()) {
+                    add(reasons, std::string("缺少 ") + label + " 占用数据");
+                    return;
+                }
+                long long used = d[key].value("used", -1LL);
+                long long limit = d[key].value("limit", 0LL);
+                if (used <= 0) add(reasons, std::string(label) + " 占用为 0，构建结果可疑");
+                if (limit <= 0 || used > limit)
+                    add(reasons, std::string(label) + " 占用超出上限");
+            };
+            usage_ok("flash", "Flash");
+            usage_ok("ram", "RAM");
         }
         // artifacts 列表中的每个文件必须真实存在
         if (d.is_object() && d.contains("artifacts") && d["artifacts"].is_array()) {

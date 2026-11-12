@@ -46,7 +46,8 @@ static Task base_task(const std::string& out) {
     fs::remove_all(out);
     fs::create_directories(out + "/build");
     fs::create_directories(out + "/work/Core/Src");
-    write_file(out + "/build/fw.hex", "hex");
+    for (const char* n : {"fw.elf", "fw.hex", "fw.bin", "fw.map"})
+        write_file(out + "/build/" + n, n);
     write_file(out + "/project.zip", "zip");
     Task t;
     t.id = fs::path(out).filename().string();
@@ -58,7 +59,11 @@ static Task base_task(const std::string& out) {
         step(1, "project_assemble", "done"),
         step(2, "compile_invoker", "done",
              json{{"success", true}, {"level", "artifacts"},
-                  {"artifacts", json::array({json{{"name", "fw.hex"}}})}}),
+                  {"flash", {{"used", 2796}, {"limit", 65536}}},
+                  {"ram", {{"used", 1584}, {"limit", 20480}}},
+                  {"artifacts", json::array({
+                       json{{"name", "fw.elf"}}, json{{"name", "fw.hex"}},
+                       json{{"name", "fw.bin"}}, json{{"name", "fw.map"}}})}}),
         step(3, "file_writer", "done"),
     };
     return t;
@@ -118,11 +123,10 @@ int main() {
     // 7) 产物文件缺失
     {
         Task t = base_task(dir);
-        t.steps[2].data = json{{"success", true}, {"level", "artifacts"},
-                               {"artifacts", json::array({json{{"name", "fw.bin"}}})}};
+        fs::remove(dir + "/build/fw.map");
         TaskVerdict v = evaluate_task_success(t, dir);
         check(!v.ok, "声明产物但文件不存在 → 失败", v.reason);
-        check(v.reason.find("fw.bin") != std::string::npos, "原因指出缺失产物名", v.reason);
+        check(v.reason.find("fw.map") != std::string::npos, "原因指出缺失产物名", v.reason);
     }
     // 8) 缺 ZIP
     {
@@ -160,7 +164,11 @@ int main() {
             step(3, "project_apply", "done"),
             step(4, "compile_invoker", "done",
                  json{{"success", true}, {"level", "artifacts"},
-                      {"artifacts", json::array({json{{"name", "fw.hex"}}})}}),
+                      {"flash", {{"used", 2796}, {"limit", 65536}}},
+                      {"ram", {{"used", 1584}, {"limit", 20480}}},
+                      {"artifacts", json::array({
+                           json{{"name", "fw.elf"}}, json{{"name", "fw.hex"}},
+                           json{{"name", "fw.bin"}}, json{{"name", "fw.map"}}})}}),
             step(5, "project_export", "done"),
         };
         write_file(dir + "/work/Core/Src/main.c", "int main(void){return 0;}");
@@ -197,7 +205,11 @@ int main() {
             step(3, "project_apply", "done"),
             step(4, "compile_invoker", "done",
                  json{{"success", true}, {"level", "artifacts"},
-                      {"artifacts", json::array({json{{"name", "fw.hex"}}})}}),
+                      {"flash", {{"used", 2796}, {"limit", 65536}}},
+                      {"ram", {{"used", 1584}, {"limit", 20480}}},
+                      {"artifacts", json::array({
+                           json{{"name", "fw.elf"}}, json{{"name", "fw.hex"}},
+                           json{{"name", "fw.bin"}}, json{{"name", "fw.map"}}})}}),
             step(5, "project_export", "failed"),
         };
         TaskVerdict v = evaluate_task_success(t, dir);

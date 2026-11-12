@@ -69,12 +69,15 @@ def text(path, base=BASE, timeout=120):
         return e.code, e.read()
 
 
-def wait_task(tid, base=BASE, timeout=420):
+def wait_task(tid, base=BASE, timeout=420, wait_confirm=False):
     t0 = time.time()
     st = None
     while time.time() - t0 < timeout:
         _, st = req('GET', '/api/task/' + tid, base=base)
-        if (st or {}).get('status') in ('done', 'failed', 'cancelled'):
+        status = (st or {}).get('status')
+        if status in ('done', 'failed', 'cancelled'):
+            return st
+        if wait_confirm and status == 'waiting_confirm':
             return st
         time.sleep(0.6)
     return st
@@ -255,7 +258,7 @@ def main():
                                   '每次按下改变 LED 状态，同时通过串口输出状态。'})
     mod_id = (sub2 or {}).get('task_id')
     check(s == 200 and bool(mod_id), '修改任务创建')
-    mod = wait_task(mod_id, timeout=300)
+    mod = wait_task(mod_id, timeout=300, wait_confirm=True)
     check((mod or {}).get('status') == 'waiting_confirm', '计划生成后等待确认',
           (mod or {}).get('status'))
     plan = ((mod or {}).get('spec') or {}).get('edit_plan') or {}
@@ -365,7 +368,7 @@ def main():
                   {'instruction': '把 LED 初始化改为 PA0 推挽输出，并在主循环中加入 500ms 闪烁'})
     btid = (bsub or {}).get('task_id')
     if btid:
-        btask = wait_task(btid, timeout=300)
+        btask = wait_task(btid, timeout=300, wait_confirm=True)
         bstatus = (btask or {}).get('status')
         check(bstatus in ('waiting_confirm', 'done', 'failed'), '损坏工程任务有明确终态', bstatus)
         if bstatus == 'waiting_confirm':

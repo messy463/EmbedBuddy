@@ -199,6 +199,11 @@ def main():
         ('符号链接条目', raw_zip([
             {'name': 'link', 'data': b'C:/Windows', 'made_by': 0x0314,
              'ext_attr': (0xA1FF << 16)}]), '符号链接'),
+        ('FIFO 特殊文件', raw_zip([
+            {'name': 'pipe', 'data': b'', 'made_by': 0x0314,
+             'ext_attr': (0x1000 << 16)}]), '特殊文件'),
+        ('实际大小与声明不一致', raw_zip([
+            {'name': 'fake.c', 'data': b'x' * 10, 'uncomp': 1, 'method': 0}]), '大小'),
         ('本地头穿越', raw_zip([
             {'name': 'safe.c', 'local_name': '../evil.c', 'data': b'int evil;'}]), '本地头'),
         ('本地头与中央目录不一致', raw_zip([

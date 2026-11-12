@@ -209,6 +209,14 @@ bool read_zip_entries(const std::string& zip_path, std::vector<ZipEntry>& entrie
             error = "ZIP 包含符号链接条目，出于安全拒绝导入";
             return false;
         }
+        // 只允许普通文件 / 目录；FIFO、设备文件等一律拒绝
+        if ((made_by >> 8) == 3) {
+            uint32_t mode = (ext_attr >> 16) & 0xF000u;
+            if (mode != 0 && mode != 0x4000u && mode != 0x8000u) {
+                error = "ZIP 包含特殊文件条目（FIFO/设备等），拒绝导入";
+                return false;
+            }
+        }
         if (p + 46 + name_len > data.size()) { error = "ZIP 条目名越界"; return false; }
         std::string raw = data.substr(p + 46, name_len);
         p += 46 + name_len + extra_len + comment_len;
@@ -477,6 +485,39 @@ bool import_project_files(const std::string& source, bool is_zip,
         if (!pr.started || pr.exit_code != 0) {
             error = "ZIP 解压失败（需要 tar/bsdtar 支持）: " + utf8_prefix(pr.error + " " + pr.stderr_text, 200);
             return false;
+        }
+    }
+
+    // 解压后核对实际文件大小与中央目录声明，识别“声明很小、实际很大”的压缩炸弹
+    {
+        std::map<std::string, uint32_t> declared;
+        for (const auto& e : entries)
+            if (!e.is_dir) declared[e.name] = e.uncomp_size;
+        unsigned long long actual_total = 0;
+        for (fs::recursive_directory_iterator it(dst, ec), end; it != end; it.increment(ec)) {
+            if (!it->is_regular_file()) continue;
+            fs::path rel = fs::relative(it->path(), dst, ec);
+            if (ec) continue;
+            std::string name = rel.generic_string();
+            auto dit = declared.find(name);
+            if (dit == declared.end()) {
+                error = "ZIP 解压出现未声明文件，拒绝导入: " + name;
+                fs::remove_all(dst, ec);
+                return false;
+            }
+            std::error_code e2;
+            auto size = fs::file_size(it->path(), e2);
+            if (e2 || size != (uint64_t)dit->second) {
+                error = "ZIP 条目大小与声明不一致（疑似压缩炸弹）: " + name;
+                fs::remove_all(dst, ec);
+                return false;
+            }
+            actual_total += size;
+            if (actual_total > 200ull * 1024 * 1024) {
+                error = "ZIP 实际解压大小超过 200MB 上限（疑似压缩炸弹）";
+                fs::remove_all(dst, ec);
+                return false;
+            }
         }
     }
 
