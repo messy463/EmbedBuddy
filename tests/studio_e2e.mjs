@@ -257,8 +257,49 @@ async function main() {
     check(genZip, '生成工程可下载 ZIP');
     await cdp.shot(path.join(OUT, '_studio_cdp_6_generate.png'));
 
-    // ---------- 10. 控制台与网络 ----------
-    console.log('\n[10] 控制台与网络检查');
+    // ---------- 10. 保留能力（记忆 / 工具清单 / 学习库 / AI 讲解） ----------
+    console.log('\n[10] 保留能力（记忆 / 工具清单 / 学习库 / AI 讲解）');
+    await cdp.eval("document.querySelector('#btn-memory').click()");
+    const memModal = await waitFor(async () => await cdp.eval(
+      "!!document.querySelector('.modal-mask.show .modal-body')"), 5000);
+    const memRows = await cdp.eval("document.querySelectorAll('.modal-mask.show .modal-body .row').length");
+    check(!!memModal, '会话记忆弹窗打开');
+    check(memRows > 0, '会话记忆有真实记录', String(memRows));
+    await cdp.eval("document.querySelector('#modal-close').click()");
+
+    await cdp.eval("document.querySelector('#btn-tools').click()");
+    const toolRows = await waitFor(async () => await cdp.eval(
+      "document.querySelectorAll('.modal-mask.show table.tbl tbody tr').length"), 5000);
+    check(toolRows >= 16, '工具清单弹窗展示全部工具', String(toolRows));
+    await cdp.eval("document.querySelector('#modal-close').click()");
+
+    await cdp.eval("document.querySelector('#center-tabs button[data-tab=result]').click()");
+    const saveBtn = await cdp.eval("!!document.querySelector('#btn-save-lib')");
+    check(saveBtn, '成品面板提供「保存到学习库」');
+    if (saveBtn) {
+      await cdp.eval("document.querySelector('#btn-save-lib').click()");
+      const saved = await waitFor(async () => await cdp.eval(
+        "document.querySelector('#btn-save-lib') && document.querySelector('#btn-save-lib').textContent.includes('已保存')"), 10000);
+      check(!!saved, '保存到学习库成功');
+    }
+
+    await cdp.eval("document.querySelector('#center-tabs button[data-tab=code]').click()");
+    await cdp.eval(`(() => {
+      const lines = [...document.querySelectorAll('#editor .line')];
+      const idx = lines.findIndex(l => l.textContent.includes('HAL_Init'));
+      const gutters = document.querySelectorAll('#editor .gutter .ln');
+      if (idx >= 0 && gutters[idx]) gutters[idx].click();
+    })()`);
+    await cdp.eval("document.querySelector('#btn-explain').click()");
+    const explained = await waitFor(async () => await cdp.eval(
+      "(() => { const b = document.querySelector('#explain-box'); return !!b && !b.textContent.includes('正在请求'); })()"), 30000);
+    const explainText = await cdp.eval("(document.querySelector('#explain-box') || {}).textContent || ''");
+    check(!!explained && !/失败/.test(explainText) && explainText.length > 20,
+      'AI 行级代码讲解返回结果', explainText.slice(0, 120));
+    await cdp.eval("document.querySelector('#modal-close').click()");
+
+    // ---------- 11. 控制台与网络 ----------
+    console.log('\n[11] 控制台与网络检查');
     const realErrors = cdp.console.filter(c =>
       c.type === 'error' && !/favicon|QQBrowser|edge_china/i.test(c.text + ' ' + (c.url || '')));
     check(realErrors.length === 0, '无前端控制台错误',

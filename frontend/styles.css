@@ -192,8 +192,7 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
 .side-foot {
   border-top: 1px solid var(--border); padding: 6px; display: grid;
   grid-template-columns: 1fr 1fr; gap: 4px;
-}
-.mini-btn {
+}.mini-btn {
   border: 1px solid var(--border); background: var(--panel-2); color: var(--text-2);
   border-radius: 6px; padding: 5px 6px; font-size: 11px; cursor: pointer; text-align: center;
 }

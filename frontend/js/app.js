@@ -19,6 +19,7 @@ document.addEventListener('DOMContentLoaded', () => {
   refreshConfig();
   refreshWorkspace();
   refreshPeripherals();
+  ensureToolchain();
   // 深链接：#task=task_12 / #project=proj_1
   const hash = new URLSearchParams(String(location.hash || '').replace(/^#/, ''));
   if (hash.get('task')) {
@@ -82,7 +83,10 @@ function switchTab(name) {
   $$('#center-tabs button[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   $$('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
   if (name === 'dag' && store.task) DAG.render(store.task.steps || []);
-  if (name === 'build' && store.task) renderBuildPanel(store.task);
+  if (name === 'build' && store.task) {
+    ensureToolchain().then(() => { if (store.task) renderBuildPanel(store.task); });
+    renderBuildPanel(store.task);
+  }
   if (name === 'result' && store.task) renderResultPanel(store.task);
   if (name === 'diff') showDiffForCurrent();
 }
@@ -102,9 +106,9 @@ function bindTopbar() {
     if (store.taskId) { store.taskId = null; store.task = null; }
   };
   $('#btn-api').onclick = openLlmConfig;
+  $('#btn-explain').onclick = explainCurrentLine;
   $('#btn-refresh-ws').onclick = refreshWorkspace;
   $('#btn-refresh-tasks').onclick = refreshWorkspace;
-  $$('.side-pane .list').forEach(() => {});
 }
 
 /* ================= 侧栏工具（保留原有能力） ================= */
@@ -113,6 +117,8 @@ function bindSidebarTools() {
   $('#btn-debug').onclick = openDebug;
   $('#btn-library').onclick = openLibrary;
   $('#btn-resources').onclick = openResources;
+  $('#btn-memory').onclick = openMemory;
+  $('#btn-tools').onclick = openTools;
 }
 
 /* ================= 终端 ================= */
@@ -425,16 +431,17 @@ async function loadBuildLog(taskId) {
 function renderBuildPanel(task) {
   const host = $('#build-view');
   if (!host) return;
+  let html = toolchainCard();
   const comp = (task.steps || []).find(s => s.tool === 'compile_invoker');
   if (!comp) {
-    host.innerHTML = '<div class="empty">该任务还没有编译步骤</div>';
+    host.innerHTML = html + '<div class="empty">该任务还没有编译步骤</div>';
     return;
   }
   const d = comp.data || {};
   const ladder = (d.verification && d.verification.ladder) || [];
   const arts = d.artifacts || [];
   const diags = d.diagnostics || [];
-  let html = `<div class="card"><div class="card-head"><h3>编译验证</h3>
+  html += `<div class="card"><div class="card-head"><h3>编译验证</h3>
     ${verifyBadge(d)}<span class="spacer"></span>
     <a class="btn small ghost" href="/api/build/${task.id}/log" target="_blank">编译日志</a>
     ${d.report_path || true ? `<a class="btn small ghost" href="/api/build/${task.id}/report" target="_blank">验证报告</a>` : ''}
@@ -487,6 +494,39 @@ function renderBuildPanel(task) {
   });
 }
 
+function toolchainCard() {
+  const tc = store.toolchain;
+  if (!tc) {
+    if (!store.toolchainLoading) {
+      store.toolchainLoading = true;
+      ensureToolchain().then(() => {
+        store.toolchainLoading = false;
+        if (store.task) renderBuildPanel(store.task);
+      });
+    }
+    return '<div class="card"><div class="card-body muted">正在检测构建环境…</div></div>';
+  }
+  const arm = !!tc.arm_available;
+  const fw = tc.firmware || {};
+  const fwOk = !!fw.valid;
+  return `<div class="card"><div class="card-head"><h3>构建环境</h3>
+      <span class="badge ${arm ? 'ok' : 'fail'}">${arm ? '✓ Arm GNU Toolchain' : '✗ 缺少工具链'}</span>
+      <span class="badge ${fwOk ? 'ok' : 'fail'}">${fwOk ? '✓ STM32CubeF1' : '✗ 缺少固件包'}</span>
+    </div><div class="card-body"><div class="kv">
+      <div>编译器：<b>${esc(tc.arm_gcc || '未检测到')}</b></div>
+      <div>版本：<b>${esc((tc.arm_version || '-').split('\n')[0])}</b></div>
+      <div>固件包：<b>${esc(fw.path || fw.dir || '未检测到')}</b></div>
+      <div>CMake：<b>${esc(tc.cmake || '未检测到')}</b></div>
+    </div></div></div>`;
+}
+
+async function ensureToolchain() {
+  if (store.toolchain) return store.toolchain;
+  try { store.toolchain = await API.get('/api/toolchain'); }
+  catch (e) { store.toolchain = { arm_available: false, firmware: { valid: false }, error: e.message }; }
+  return store.toolchain;
+}
+
 function verifyBadge(d) {
   if (!d) return '<span class="badge">未验证</span>';
   if (d.success && (d.level === 'artifacts' || d.level === 'linked'))
@@ -513,6 +553,7 @@ function renderResultPanel(task) {
   const files = Array.from((store.treeFiles || new Map()).keys()).sort();
   let html = `<div class="card"><div class="card-head"><h3>交付成品</h3>
     ${data ? verifyBadge(data) : ''}<span class="spacer"></span>
+    ${task.status === 'done' ? '<button class="btn small ghost" id="btn-save-lib">保存到学习库</button>' : ''}
     ${canZip ? `<a class="btn small primary" href="/api/zip/${task.id}">⬇ 下载工程 ZIP</a>` : ''}
     ${canZip ? `<a class="btn small ghost" href="/api/task/${task.id}/report" target="_blank">修改报告</a>` : ''}
     ${canZip && task.project_mode ? `<a class="btn small ghost" href="/api/task/${task.id}/changes" target="_blank">变更清单</a>` : ''}
@@ -557,6 +598,18 @@ function renderResultPanel(task) {
       toast(r.ok ? '已撤销修改，工程恢复为导入快照' : '撤销失败', r.ok ? 'ok' : 'err');
       await loadTask(task.id);
     } catch (e) { toast('撤销失败：' + e.message, 'err'); }
+  };
+  const saveLib = $('#btn-save-lib');
+  if (saveLib) saveLib.onclick = async () => {
+    saveLib.disabled = true;
+    try {
+      const entry = await API.post('/api/library/save/' + task.id);
+      toast('已保存到学习库：' + (entry.title || task.id), 'ok');
+      saveLib.textContent = '已保存';
+    } catch (e) {
+      toast('保存失败：' + e.message, 'err');
+      saveLib.disabled = false;
+    }
   };
 }
 
@@ -820,10 +873,16 @@ function openDatasheet() {
           try {
             const res = await API.upload('/api/datasheet', f);
             const s = res.summary || {};
+            const elec = (s.electrical || []).map(e => typeof e === 'object'
+              ? `${e.param || ''}：${e.value || ''}${e.note ? '（' + e.note + '）' : ''}`
+              : String(e));
+            const apps = (s.app_circuits || []).map(a => typeof a === 'object'
+              ? `${a.name || '参考电路'}${a.description ? ' — ' + a.description : ''}${a.pins ? '（' + a.pins + '）' : ''}`
+              : String(a));
             box.innerHTML = `<div class="result-list">
               <div class="row"><b>概要</b><div>${esc(s.summary || '')}</div></div>
-              <div class="row"><b>电气特性</b><div>${(s.electrical || []).map(esc).join('<br>') || '-'}</div></div>
-              <div class="row"><b>典型应用</b><div>${(s.app_circuits || []).map(esc).join('<br>') || '-'}</div></div>
+              <div class="row"><b>电气特性</b><div>${elec.map(esc).join('<br>') || '-'}</div></div>
+              <div class="row"><b>典型应用</b><div>${apps.map(esc).join('<br>') || '-'}</div></div>
               <div class="row"><b>要点</b><div>${(s.key_points || []).map(esc).join('<br>') || '-'}</div></div>
               <div class="row"><b>解析方式</b><div>${res.parsed_by_llm ? '大模型' : '文本提取'} · ${res.text_chars || 0} 字符</div></div>
             </div>`;
@@ -909,6 +968,61 @@ function openResources() {
           <a class="artifact" href="https://www.espressif.com" target="_blank">乐鑫</a>
           <a class="artifact" href="https://www.nxp.com" target="_blank">NXP</a></div></div>
       </div>`,
+    buttons: [{ label: '关闭', cls: 'btn ghost' }]
+  });
+}
+
+/* ================= AI 代码行级讲解 ================= */
+async function explainCurrentLine() {
+  const path = store.activeFile;
+  if (!path) { toast('请先在左侧打开一个代码文件', 'err'); return; }
+  const code = store.files.get(path) || '';
+  if (!code.trim()) { toast('当前文件内容为空', 'err'); return; }
+  const line = Editor.cursorLine || 1;
+  if (!Editor.currentLineText().trim()) {
+    toast('当前行是空行，请点击一行代码再讲解', 'err');
+    return;
+  }
+  openModal({
+    title: 'AI 代码讲解 · ' + path + ':' + line,
+    body: '<div id="explain-box" class="muted">正在请求大模型讲解…</div>',
+    buttons: [{ label: '关闭', cls: 'btn ghost' }]
+  });
+  try {
+    const r = await API.post('/api/explain', { code, line });
+    $('#explain-box').innerHTML = `<div class="result-list">
+      <div class="row"><b>代码（第 ${line} 行）</b><pre style="margin:4px 0 0;white-space:pre-wrap;font-size:11.5px">${esc(r.code || '')}</pre></div>
+      <div class="row"><b>讲解</b><div>${esc(r.explanation || '')}</div></div>
+      <div class="row"><b>为什么这样写</b><div>${esc(r.why || '')}</div></div>
+    </div>`;
+  } catch (e) {
+    const box = $('#explain-box');
+    if (box) box.textContent = '讲解失败：' + e.message + '（需要配置大模型 API Key）';
+  }
+}
+
+/* ================= 会话记忆 / 工具清单 ================= */
+async function openMemory() {
+  let items = [];
+  try { items = await API.get('/api/memory'); } catch (e) {}
+  openModal({
+    title: '会话记忆（最近需求）',
+    body: items.length ? `<div class="result-list">${items.map(m => `
+      <div class="row"><b>${esc(m.input || '')}</b>
+      <div class="muted">${esc(m.platform || '')} · ${esc(m.mcu || '')} · ${(m.features || []).map(esc).join(', ')}</div></div>`).join('')}</div>`
+      : '<div class="empty">暂无记忆记录</div>',
+    buttons: [{ label: '关闭', cls: 'btn ghost' }]
+  });
+}
+
+async function openTools() {
+  let tools = [];
+  try { tools = await API.get('/api/tools'); } catch (e) {}
+  openModal({
+    title: '工具清单（' + tools.length + ' 个）',
+    body: tools.length ? `<table class="tbl"><thead><tr><th style="width:180px">工具</th><th>说明</th></tr></thead><tbody>
+      ${tools.map(t => `<tr><td style="font-family:var(--mono)">${esc(t.name)}</td><td>${esc(t.description || '')}</td></tr>`).join('')}
+      </tbody></table>` : '<div class="empty">无法获取工具清单</div>',
     buttons: [{ label: '关闭', cls: 'btn ghost' }]
   });
 }

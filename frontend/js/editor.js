@@ -8,6 +8,7 @@ const Editor = {
   collapsed: new Set(),
   loader: null,          // async (path) => content
   hintEl: null,
+  cursorLine: 1,
 
   /* ---------------- 文件树 ---------------- */
   setTreeFiles(list, keepOpen) {
@@ -150,10 +151,29 @@ const Editor = {
       return `<span class="line${cls}" data-line="${n}">${ln || ' '}</span>`;
     }).join('');
     host.innerHTML = `<div class="code-wrap"><div class="gutter">${gutter}</div><pre class="code">${body}</pre></div>`;
-    // 点击行号：若该行有诊断，提示
+    // 点击行号：定位并记录当前行（供 AI 讲解使用）
     $$('#editor .gutter .ln').forEach((g, i) => {
-      g.onclick = () => this.gotoLine(path, i + 1);
+      g.onclick = () => { this.cursorLine = i + 1; this.markLine(i + 1); this.gotoLine(path, i + 1); };
     });
+    $$('#editor .line').forEach(line => {
+      line.onclick = () => {
+        const n = Number(line.dataset.line);
+        if (n) { this.cursorLine = n; this.markLine(n); }
+      };
+    });
+  },
+
+  markLine(n) {
+    $$('#editor .line.hl').forEach(el => el.classList.remove('hl'));
+    const el = $(`#editor .line[data-line="${n}"]`);
+    if (el) el.classList.add('hl');
+    const hint = $('#center-hint');
+    if (hint && store.activeFile) hint.textContent = store.activeFile + ':' + n;
+  },
+
+  currentLineText() {
+    const code = store.files.get(store.activeFile) || '';
+    return code.split('\n')[this.cursorLine - 1] || '';
   },
 
   showEmpty(msg) {

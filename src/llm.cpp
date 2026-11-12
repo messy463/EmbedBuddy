@@ -125,6 +125,15 @@ static std::string configured_api_key(const json& llm) {
     return llm.value("api_key", "");
 }
 
+// 允许通过环境变量强制关闭大模型（用于验证「无 API Key 时的规则引擎降级」）
+static bool llm_forced_off() {
+    if (const char* env = std::getenv("MINIBUDDY_NO_LLM")) {
+        std::string v(env);
+        if (!v.empty() && v != "0" && v != "false") return true;
+    }
+    return false;
+}
+
 json LlmClient::load_config() {
     std::ifstream f("config.json");
     if (!f) return json{{"llm", {{"enabled", false}}}};
@@ -132,6 +141,7 @@ json LlmClient::load_config() {
 }
 
 bool LlmClient::enabled() {
+    if (llm_forced_off()) return false;
     json cfg = load_config();
     return cfg["llm"].value("enabled", false) &&
            !configured_api_key(cfg["llm"]).empty();
@@ -140,10 +150,11 @@ bool LlmClient::enabled() {
 json LlmClient::config_status() {
     json cfg = load_config();
     const json& llm = cfg["llm"];
+    bool forced_off = llm_forced_off();
     return json{
-        {"enabled", llm.value("enabled", false)},
+        {"enabled", !forced_off && llm.value("enabled", false)},
         {"model", llm.value("model", "deepseek-chat")},
-        {"has_key", !configured_api_key(llm).empty()}
+        {"has_key", !forced_off && !configured_api_key(llm).empty()}
     };
 }
 
