@@ -154,7 +154,7 @@ python check_env.py
 | 任务流程 | Agent 的步骤图：绿=完成、黄=执行中、红=失败、灰=等待 |
 | 修改对比 | 改工程时的逐行 Diff（绿加红删） |
 | 构建验证 | 编译器、验证阶梯、Flash/RAM、ELF/HEX/BIN/MAP、诊断 |
-| 成品 | 工程文件列表、下载 ZIP、修改报告、变更清单、撤销 |
+| 成品 | 工程文件列表、接线说明、自动生成的接线图/电路图、下载 ZIP、修改报告、变更清单、撤销 |
 
 ### 右侧
 
@@ -193,7 +193,7 @@ python check_env.py
    - 验证阶梯到「产物生成」；
    - Flash/RAM 有真实数字；
    - 有 `fw.elf / fw.hex / fw.bin / fw.map` 下载；
-7. 打开「成品」→「下载工程 ZIP」。
+7. 打开「成品」→查看接线说明与自动生成的接线图/电路图（由 `hardware_doc_generator` 根据已分配引脚一并产出，无需再下命令，也不走「原理图助手」），并可「下载工程 ZIP」。
 
 ![生成任务](docs/screenshots/studio_6_generate.png)
 

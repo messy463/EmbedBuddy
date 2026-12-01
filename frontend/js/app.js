@@ -573,6 +573,10 @@ function renderResultPanel(task) {
   }
   html += '</div></div>';
 
+  if (typeof DiagramView !== 'undefined') {
+    html += DiagramView.panelHtml(DiagramView.pick(task, store.files));
+  }
+
   html += `<div class="card"><div class="card-head"><h3>工程文件</h3><span class="spacer"></span>
     <span class="muted" style="font-size:11.5px">点击打开</span></div><div class="card-body">`;
   if (!files.length) html += '<div class="empty">暂无文件</div>';

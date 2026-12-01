@@ -1,6 +1,6 @@
 // ============================================================
 // 构建引擎测试（真实执行，不是 mock）
-//   编译：g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/periph.cpp src/project.cpp -o tests/test_build.exe -lwinhttp -lws2_32
+//   编译：g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/diagram.cpp src/periph.cpp src/project.cpp -o tests/test_build.exe -lwinhttp -lws2_32
 //   运行：tests/test_build.exe            仅跑确定性用例（不调用大模型）
 //         tests/test_build.exe --llm      额外跑「真实大模型修复」用例（需要 config.json 中的 key）
 //

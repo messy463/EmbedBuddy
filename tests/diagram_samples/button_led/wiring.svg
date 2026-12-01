@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="372" viewBox="0 0 960 372" font-family="Segoe UI, PingFang SC, Microsoft YaHei, sans-serif">
+<rect width="100%" height="100%" fill="#f7f8fa"/>
+<text x="20" y="28" font-size="16" font-weight="700" fill="#1f2329">接线图（STM32F103C8T6 (Blue Pill)）</text>
+<text x="20" y="46" font-size="11" font-weight="400" fill="#6b7280" text-anchor="start">板卡模块 — STM32F103C8T6    导线连接 MCU 引脚与器件引脚</text>
+<rect x="36" y="62" width="270" height="220" rx="10" fill="#e8f1fb" stroke="#185fa5" stroke-width="2"/>
+<text x="171" y="84" font-size="14" font-weight="700" fill="#185fa5" text-anchor="middle">STM32F103C8T6 (Blue Pill)</text>
+<text x="171" y="102" font-size="11" font-weight="400" fill="#3b5b7a" text-anchor="middle">STM32F103C8T6</text>
+<line x1="288" y1="120" x2="306" y2="120" stroke="#185fa5" stroke-width="1.6" stroke-linecap="round"/>
+<circle cx="306" cy="120" r="3.2" fill="#185fa5" stroke="#185fa5" stroke-width="0.5"/>
+<text x="282" y="124" font-size="11" font-weight="600" fill="#0f172a" text-anchor="end">3.3V</text>
+<line x1="288" y1="146" x2="306" y2="146" stroke="#185fa5" stroke-width="1.6" stroke-linecap="round"/>
+<circle cx="306" cy="146" r="3.2" fill="#185fa5" stroke="#185fa5" stroke-width="0.5"/>
+<text x="282" y="150" font-size="11" font-weight="600" fill="#0f172a" text-anchor="end">PC13</text>
+<line x1="288" y1="172" x2="306" y2="172" stroke="#185fa5" stroke-width="1.6" stroke-linecap="round"/>
+<circle cx="306" cy="172" r="3.2" fill="#185fa5" stroke="#185fa5" stroke-width="0.5"/>
+<text x="282" y="176" font-size="11" font-weight="600" fill="#0f172a" text-anchor="end">PA0</text>
+<line x1="288" y1="198" x2="306" y2="198" stroke="#185fa5" stroke-width="1.6" stroke-linecap="round"/>
+<circle cx="306" cy="198" r="3.2" fill="#185fa5" stroke="#185fa5" stroke-width="0.5"/>
+<text x="282" y="202" font-size="11" font-weight="600" fill="#0f172a" text-anchor="end">GND</text>
+<rect x="640" y="62" width="250" height="116" rx="8" fill="#ffffff" stroke="#334155" stroke-width="1.6"/>
+<text x="765" y="80" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">LED</text>
+<line x1="640" y1="102" x2="656" y2="102" stroke="#334155" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="640" cy="102" r="3.2" fill="#334155" stroke="#334155" stroke-width="0.5"/>
+<text x="662" y="106" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">ANODE</text>
+<line x1="640" y1="126" x2="656" y2="126" stroke="#334155" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="640" cy="126" r="3.2" fill="#334155" stroke="#334155" stroke-width="0.5"/>
+<text x="662" y="130" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">VCC</text>
+<line x1="640" y1="150" x2="656" y2="150" stroke="#334155" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="640" cy="150" r="3.2" fill="#334155" stroke="#334155" stroke-width="0.5"/>
+<text x="662" y="154" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">GND</text>
+<rect x="640" y="200" width="250" height="116" rx="8" fill="#ffffff" stroke="#334155" stroke-width="1.6"/>
+<text x="765" y="218" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">按键</text>
+<line x1="640" y1="240" x2="656" y2="240" stroke="#334155" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="640" cy="240" r="3.2" fill="#334155" stroke="#334155" stroke-width="0.5"/>
+<text x="662" y="244" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">SIG</text>
+<line x1="640" y1="264" x2="656" y2="264" stroke="#334155" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="640" cy="264" r="3.2" fill="#334155" stroke="#334155" stroke-width="0.5"/>
+<text x="662" y="268" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">VCC</text>
+<line x1="640" y1="288" x2="656" y2="288" stroke="#334155" stroke-width="1.5" stroke-linecap="round"/>
+<circle cx="640" cy="288" r="3.2" fill="#334155" stroke="#334155" stroke-width="0.5"/>
+<text x="662" y="292" font-size="11" font-weight="600" fill="#0f172a" text-anchor="start">GND</text>
+<path d="M 306 146 C 439.6 146 506.4 102 640 102" fill="none" stroke="#2563eb" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="473" y="118" font-size="10" font-weight="600" fill="#2563eb" text-anchor="middle">LED  PC13 — ANODE</text>
+<text x="473" y="131" font-size="9" font-weight="400" fill="#6b7280" text-anchor="middle">LED 输出（限流电阻 220Ω~1kΩ）</text>
+<path d="M 306 120 C 439.6 120 506.4 126 640 126" fill="none" stroke="#dc2626" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="473" y="117" font-size="10" font-weight="600" fill="#dc2626" text-anchor="middle">LED  3.3V — VCC</text>
+<text x="473" y="130" font-size="9" font-weight="400" fill="#6b7280" text-anchor="middle">电源 3.3V</text>
+<path d="M 306 198 C 439.6 198 506.4 150 640 150" fill="none" stroke="#059669" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="473" y="168" font-size="10" font-weight="600" fill="#059669" text-anchor="middle">LED  GND — GND</text>
+<text x="473" y="181" font-size="9" font-weight="400" fill="#6b7280" text-anchor="middle">电源地</text>
+<path d="M 306 172 C 439.6 172 506.4 240 640 240" fill="none" stroke="#d97706" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="473" y="200" font-size="10" font-weight="600" fill="#d97706" text-anchor="middle">KEY  PA0 — SIG</text>
+<text x="473" y="213" font-size="9" font-weight="400" fill="#6b7280" text-anchor="middle">按键（下拉，按下高电平，轮询）</text>
+<path d="M 306 120 C 439.6 120 506.4 264 640 264" fill="none" stroke="#7c3aed" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="473" y="186" font-size="10" font-weight="600" fill="#7c3aed" text-anchor="middle">按键  3.3V — VCC</text>
+<text x="473" y="199" font-size="9" font-weight="400" fill="#6b7280" text-anchor="middle">电源 3.3V</text>
+<path d="M 306 198 C 439.6 198 506.4 288 640 288" fill="none" stroke="#0f766e" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="473" y="237" font-size="10" font-weight="600" fill="#0f766e" text-anchor="middle">按键  GND — GND</text>
+<text x="473" y="250" font-size="9" font-weight="400" fill="#6b7280" text-anchor="middle">电源地</text>
+<text x="20" y="360" font-size="11" fill="#6b7280">由已分配引脚 assigns 绘制；标签含 name / pin / device_pin / desc。无专用丝印时使用通用 MCU 框图。</text>
+</svg>

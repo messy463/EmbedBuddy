@@ -519,7 +519,7 @@ C++大作业/
 | `pin_validate` | 引脚冲突、复用、电压/电流校验 |
 | `file_reader` | 读取用户上传/工作区中的代码、ioc 等文件 |
 | `firmware_codegen` | 生成 STM32 HAL / Arduino 代码（内部完成外设组件组合） |
-| `hardware_doc_generator` | 生成接线文档 `wiring.md` |
+| `hardware_doc_generator` | 生成接线文档 `wiring.md`，以及 `wiring.svg` 接线图和 `circuit.svg` 电路图 |
 | `bom_generator` | 生成 BOM 物料清单 |
 | `project_assemble` | 组装工程目录结构 |
 | `file_writer` | 写入文件并打包 ZIP |
@@ -567,7 +567,7 @@ C++大作业/
 ```bash
 # C++ 测试（需先编译测试可执行文件）
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_core.cpp -o tests/test_core.exe && ./tests/test_core.exe
-g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/periph.cpp src/project.cpp -o tests/test_build.exe -lws2_32 -lwinhttp && ./tests/test_build.exe --llm
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/diagram.cpp src/periph.cpp src/project.cpp -o tests/test_build.exe -lws2_32 -lwinhttp && ./tests/test_build.exe --llm
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_periph.cpp src/periph.cpp src/build.cpp src/llm.cpp -o tests/test_periph.exe -lws2_32 -lwinhttp && ./tests/test_periph.exe
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_project.cpp src/project.cpp src/build.cpp src/llm.cpp -o tests/test_project.exe -lws2_32 -lwinhttp && ./tests/test_project.exe
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_task_eval.cpp src/task_eval.cpp -o tests/test_task_eval.exe && ./tests/test_task_eval.exe

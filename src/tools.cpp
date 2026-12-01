@@ -3,6 +3,7 @@
 #include "periph.h"
 #include "project.h"
 #include "llm.h"
+#include "diagram.h"
 #include <cmath>
 #include <sstream>
 #include <iomanip>
@@ -1000,7 +1001,7 @@ public:
 class HardwareDocGeneratorTool : public Tool {
 public:
     std::string name() const override { return "hardware_doc_generator"; }
-    std::string description() const override { return "生成 wiring.md 接线文档、硬件清单与注意事项"; }
+    std::string description() const override { return "生成 wiring.md 接线文档、硬件清单与注意事项，以及 wiring.svg 接线图和 circuit.svg 电路图"; }
     ToolResult run(const json& args) override {
         ToolResult r;
         std::string mcu = args.value("mcu", "");
@@ -1072,8 +1073,20 @@ public:
         if (thresh > 0) os << "- 温度阈值 " << thresh << " ℃，超过则蜂鸣器报警。\n";
 
         std::string doc = os.str();
-        r.files.emplace_back("wiring.md", doc);
-        r.output = "已生成 wiring.md 接线文档";
+        auto diagrams = generate_diagrams(assigns, board, spec);
+        if (!diagrams.first.empty() && !diagrams.second.empty()) {
+            os << "\n同时生成了接线图 `wiring.svg` 与电路图 `circuit.svg`（由已分配引脚绘制，不重新解析需求）。\n";
+            doc = os.str();
+            r.files.emplace_back("wiring.md", doc);
+            r.files.emplace_back("wiring.svg", diagrams.first);
+            r.files.emplace_back("circuit.svg", diagrams.second);
+            r.output = "已生成 wiring.md 接线文档，以及 wiring.svg 接线图与 circuit.svg 电路图";
+        } else {
+            os << "\n未分配引脚，已跳过接线图与电路图。\n";
+            doc = os.str();
+            r.files.emplace_back("wiring.md", doc);
+            r.output = "已生成 wiring.md 接线文档（无引脚分配，已跳过接线图与电路图）";
+        }
         return r;
     }
 };
