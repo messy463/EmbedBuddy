@@ -440,3 +440,15 @@ table.tbl tr:hover td { background: var(--panel-3); }
   .term-body { font-size: 11px; }
 }
 #btn-sidebar { display: none; }
+
+/* 成品区：接线图 / 电路图 */
+.diagram-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+.diagram-fig { min-width: 0; }
+.diagram-cap { font-size: 12px; font-weight: 600; margin-bottom: 6px; color: var(--text-2); }
+.diagram-frame { border: 1px solid var(--border); border-radius: 8px; background: #f7f8fa; overflow: auto; max-height: 420px; }
+.diagram-img { display: block; width: 100%; height: auto; background: #f7f8fa; }
+.diagram-md { margin-top: 4px; }
+.diagram-md-text { white-space: pre-wrap; font-size: 11.5px; margin: 6px 0 0; max-height: 280px; overflow: auto; }
+@media (max-width: 900px) {
+  .diagram-row { grid-template-columns: 1fr; }
+}

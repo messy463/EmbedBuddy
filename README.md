@@ -90,7 +90,7 @@ C++ 调度内核（自研核心）
 | `file_reader` | 读 | 读取用户上传的已有代码/ioc 配置 |
 | `pin_validate` | 算 | 引脚冲突、复用冲突、电压/驱动风险校验 |
 | `firmware_codegen` | 产 | 生成固件：STM32 走**外设组件组合引擎**（GPIO/EXTI/USART/TIMER/PWM），Arduino/DHT11 走原有模板 |
-| `hardware_doc_generator` | 产 | 生成 wiring.md 接线文档与器件清单 |
+| `hardware_doc_generator` | 产 | 生成 wiring.md 接线文档与器件清单，并同步输出 wiring.svg 接线图与 circuit.svg 电路图（由已分配引脚绘制） |
 | `bom_generator` | 产 | 生成带参考价的 BOM 物料清单 |
 | `compile_invoker` | 算 | **真实交叉编译**：启动文件+链接脚本+HAL 驱动，产出 ELF/HEX/BIN/MAP，失败自动 AI 修复重编译 |
 | `build_error_analyze` | 算 | 解析构建日志：错误文件/行号/类型/代码上下文 + 大模型根因分析 |
@@ -465,7 +465,7 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_core.cpp -o tests/test_core.exe && ./tests/test_core.exe
 
 # 构建引擎测试（加 --llm 会真实调用大模型验证修复闭环）
-g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/periph.cpp src/project.cpp -o tests/test_build.exe -lws2_32 -lwinhttp
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_build.cpp src/build.cpp src/llm.cpp src/tools.cpp src/diagram.cpp src/periph.cpp src/project.cpp -o tests/test_build.exe -lws2_32 -lwinhttp
 ./tests/test_build.exe --llm
 
 # 外设组件测试（含三场景真实编译）
@@ -479,6 +479,10 @@ g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_project.cpp src/project.cp
 # 任务成功判定测试
 g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_task_eval.cpp src/task_eval.cpp -o tests/test_task_eval.exe
 ./tests/test_task_eval.exe
+
+# 接线图 / 电路图生成测试
+g++ -std=c++17 -O1 -static -Isrc -Iinclude tests/test_diagram.cpp src/diagram.cpp -o tests/test_diagram.exe
+./tests/test_diagram.exe
 
 # 集成 / 验收测试（先启动服务 ./minibuddy.exe）
 python tests/integration_test.py
