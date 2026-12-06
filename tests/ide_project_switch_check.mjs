@@ -93,17 +93,22 @@ async function main() {
       const fsRootAfter = store.fsRoot;
       const treeRows = Array.from((store.treeFiles || new Map()).keys());
 
-      // 4) 打开工程里的 Core/Src/main.c
-      let opened = null, openErr = null;
+      // 4) 打开工程里的 Core/Src/main.c，并确认代码区真的渲染出内容
+      let opened = null, openErr = null, visibleLines = 0, overlayHidden = false, hostAlive = false;
       try {
         await Editor.open(targetFile);
-        await new Promise(r => setTimeout(r, 400));
+        await new Promise(r => setTimeout(r, 600));
         opened = (store.files.get(targetFile) || '').length;
+        visibleLines = document.querySelectorAll('.monaco-editor .view-line').length;
+        const ov = document.getElementById('editor-empty-overlay');
+        overlayHidden = !ov || ov.style.display === 'none';
+        hostAlive = !!document.getElementById('monaco-host');
       } catch (e) { openErr = e.message; }
       return JSON.stringify({
         project: target.project_id, file: targetFile,
         boundBefore: boundBefore, fsRootAfter: fsRootAfter,
-        tree: treeRows.slice(0, 5), openedLen: opened, openErr: openErr
+        tree: treeRows.slice(0, 5), openedLen: opened, openErr: openErr,
+        visibleLines: visibleLines, overlayHidden: overlayHidden, hostAlive: hostAlive
       });
     })()`));
 
@@ -111,7 +116,8 @@ async function main() {
     console.log('页面异常:', errs.length ? errs.join(' | ').slice(0, 300) : '(无)');
 
     if (res.skip) { pass = true; }
-    else pass = !res.openErr && res.fsRootAfter === null && res.openedLen > 0;
+    else pass = !res.openErr && res.fsRootAfter === null && res.openedLen > 0 &&
+                res.visibleLines > 0 && res.overlayHidden && res.hostAlive;
     ws.close();
   } finally {
     if (edge) edge.kill('SIGKILL');

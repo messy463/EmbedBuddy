@@ -58,7 +58,12 @@ const IDE = {
   mount() {
     const host = $('#editor');
     if (!host) return;
-    host.innerHTML = '<div id="monaco-host"></div>';
+    let box = document.getElementById('monaco-host');
+    if (!box) {
+      host.innerHTML = '<div id="monaco-host"></div>';
+      box = document.getElementById('monaco-host');
+    }
+    if (this.editor) { this.editor.layout(); return; }   // 已有实例直接复用
     const light = document.documentElement.getAttribute('data-theme') === 'light';
     this.editor = this.monaco.editor.create($('#monaco-host'), {
       value: '',
@@ -92,6 +97,22 @@ const IDE = {
   /* ---------------- 接管 Editor 的渲染与标签 ---------------- */
   patch() {
     const self = this;
+    // 0) 空状态不能销毁 Monaco 的容器：原来 showEmpty 直接改 #editor.innerHTML，
+    //    会把 #monaco-host 一起清掉，之后打开文件虽然读到了内容（工具栏有行数）却显示空白。
+    Editor.showEmpty = function (msg) {
+      const host = $('#editor');
+      if (!host) return;
+      let ov = document.getElementById('editor-empty-overlay');
+      if (!ov) {
+        ov = document.createElement('div');
+        ov.id = 'editor-empty-overlay';
+        ov.className = 'editor-empty';
+        host.appendChild(ov);
+      }
+      ov.innerHTML = '<div class="empty-icon">⌘</div><p>' +
+        esc(msg || '从左侧打开文件，或在右侧 Agent 中提交一个任务') + '</p>';
+      ov.style.display = 'flex';
+    };
     // 1) 代码渲染改用 Monaco
     Editor.renderContent = function (code) { self.show(code); };
     // 2) 标签上显示未保存圆点
@@ -168,7 +189,15 @@ const IDE = {
 
   /* ---------------- 显示文件 ---------------- */
   show(code) {
-    if (!this.ready || !this.editor) return;
+    if (!this.ready || !this.monaco) return;
+    // 容器若被旧版空状态渲染清空过，重建编辑器，否则内容读到了却看不见
+    if (!document.getElementById('monaco-host')) {
+      try { if (this.editor) this.editor.dispose(); } catch (e) { /* ignore */ }
+      this.editor = null;
+      this.mount();
+    }
+    const ov = document.getElementById('editor-empty-overlay');
+    if (ov) ov.style.display = 'none';
     const path = store.activeFile || '';
     const desired = String(code == null ? '' : code).replace(/\r\n?/g, '\n');
     const uri = this.monaco.Uri.parse('inmemory://mwb/' + encodeURI(path));

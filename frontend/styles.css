@@ -516,6 +516,10 @@ table.tbl tr:hover td { background: var(--panel-3); }
 .editor { position: relative; }
 .editor:has(#monaco-host) { overflow: hidden; padding: 0; }
 #monaco-host { position: absolute; inset: 0; }
+#editor-empty-overlay {
+  position: absolute; inset: 0; z-index: 5; background: var(--bg-2);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+}
 .monaco-editor .margin { background: var(--bg-2); }
 
 /* 标签上的未保存圆点 */
