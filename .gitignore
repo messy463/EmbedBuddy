@@ -29,3 +29,6 @@ _probe.exe
 _ide_scratch/
 _edge_profile_ide/
 _edge_prof/
+
+# 服务运行日志
+_server.log
