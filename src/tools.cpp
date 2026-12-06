@@ -479,37 +479,126 @@ public:
     ToolResult run(const json& args) override {
         ToolResult r;
         std::string platform = args.value("platform", "stm32");
+        std::string mcu = args.value("mcu", "");
         json spec = args.value("spec", json::object());
+
+        // ① 优先走「大模型直接产出多文件工程」：不再局限内置的三套模板
+        std::string why;
+        if (try_llm_multifile(r, platform, mcu, spec, why)) {
+            inject_fault(r);
+            return r;
+        }
+
+        // ② 降级：外设组件组合引擎 / Arduino 模板 / STM32 模板
         if (platform == "stm32" && spec.value("mode", "") == "component")
             gen_components(r, spec);
         else if (platform == "arduino" || platform == "esp32")
             gen_arduino(r, spec);
         else
             gen_stm32(r, spec);
-        // 测试注入点：仅在显式设置 MINIBUDDY_INJECT_FAULT=1 时生效，
-        // 用于验证「编译失败 → 诊断定位 → AI 修复 → 重新编译」闭环。
-        if (const char* inj = std::getenv("MINIBUDDY_INJECT_FAULT")) {
-            if (inj[0] == '1' && !r.files.empty()) {
-                // 优先注入到 .c 源文件，贴近真实错误场景
-                std::string* body = nullptr;
-                for (auto& f : r.files) {
-                    if (f.first.size() > 2 && f.first.substr(f.first.size() - 2) == ".c") {
-                        body = &f.second;
-                        break;
-                    }
-                }
-                if (!body) body = &r.files.front().second;
-                size_t nl = body->find('\n');
-                if (nl != std::string::npos) {
-                    body->insert(nl + 1, "int __mwb_injected_fault = ;  /* injected for test */\n");
-                    r.output += "（测试模式：已注入一处编译错误）";
-                }
-            }
+        if (!why.empty()) {
+            // 明确告知用户「这次没走 AI」，杜绝静默降级
+            r.data["llm_fallback"] = why;
+            r.output = "【已回退到内置模板】" + why + "\n" + r.output;
         }
+        inject_fault(r);
         return r;
     }
 
 private:
+    // 测试注入点：仅在显式设置 MINIBUDDY_INJECT_FAULT=1 时生效，
+    // 用于验证「编译失败 → 诊断定位 → AI 修复 → 重新编译」闭环。
+    static void inject_fault(ToolResult& r) {
+        const char* inj = std::getenv("MINIBUDDY_INJECT_FAULT");
+        if (!inj || inj[0] != '1' || r.files.empty()) return;
+        std::string* body = nullptr;
+        for (auto& f : r.files) {
+            if (f.first.size() > 2 && f.first.substr(f.first.size() - 2) == ".c") { body = &f.second; break; }
+        }
+        if (!body) body = &r.files.front().second;
+        const size_t nl = body->find('\n');
+        if (nl != std::string::npos) {
+            body->insert(nl + 1, "int __mwb_injected_fault = ;  /* injected for test */\n");
+            r.output += "（测试模式：已注入一处编译错误）";
+        }
+    }
+
+    // 大模型多文件输出的路径白名单校验（防穿越、防绝对路径、防奇怪扩展名）
+    static bool valid_rel_path(const std::string& p) {
+        if (p.empty() || p.size() > 200) return false;
+        if (p.find("..") != std::string::npos) return false;
+        if (p[0] == '/' || p[0] == '\\') return false;
+        if (p.size() > 1 && p[1] == ':') return false;
+        for (const char c : p) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (!(std::isalnum(uc) || c == '_' || c == '.' || c == '-' || c == '/')) return false;
+        }
+        static const char* exts[] = {".c", ".h", ".cpp", ".hpp", ".ino", ".md", ".json"};
+        for (const char* e : exts) {
+            const std::string es(e);
+            if (p.size() > es.size() && p.compare(p.size() - es.size(), es.size(), es) == 0) return true;
+        }
+        return false;
+    }
+
+    // 返回 true 表示已用大模型结果填充 r.files；false 时 why 里写明降级原因
+    static bool try_llm_multifile(ToolResult& r, const std::string& platform, const std::string& mcu,
+                                  const json& spec, std::string& why) {
+        if (const char* off = std::getenv("MINIBUDDY_NO_MULTIFILE")) {
+            if (off[0] == '1') { why = "已通过 MINIBUDDY_NO_MULTIFILE=1 关闭 AI 生成"; return false; }
+        }
+        if (!LlmClient::enabled()) { why = "未配置大模型 API Key，使用内置模板"; return false; }
+        const auto out = LlmClient::generate_project(spec, platform, mcu);
+        if (!out) { why = "大模型调用失败（网络 / 额度 / 返回非 JSON），使用内置模板"; return false; }
+        if (!out->is_object() || !out->contains("files") || !(*out)["files"].is_array()) {
+            why = "大模型返回不符合多文件协议，使用内置模板";
+            return false;
+        }
+        json files = json::array();
+        std::set<std::string> seen;
+        size_t total = 0;
+        for (const auto& f : (*out)["files"]) {
+            if (!f.is_object() || !f.contains("path") || !f["path"].is_string()) continue;
+            const std::string path = f["path"].get<std::string>();
+            const std::string content = f.contains("content") && f["content"].is_string()
+                                            ? f["content"].get<std::string>() : std::string();
+            if (!valid_rel_path(path)) { why = "大模型给出的路径不合法：" + path; return false; }
+            if (content.size() > 64 * 1024) { why = "单个文件超过 64KB：" + path; return false; }
+            if (!seen.insert(path).second) { why = "大模型给出重复文件：" + path; return false; }
+            total += content.size();
+            files.push_back(json{{"path", path}, {"content", content}});
+        }
+        if (files.empty()) { why = "大模型没有返回任何文件"; return false; }
+        if (total > 512 * 1024) { why = "生成内容超过 512KB 上限"; return false; }
+        auto has = [&](const char* needle) {
+            for (const auto& f : files)
+                if (f["content"].get<std::string>().find(needle) != std::string::npos) return true;
+            return false;
+        };
+        if (platform == "stm32") {
+            if (!has("int main(")) { why = "大模型输出缺少 int main(void)"; return false; }
+            if (!has("SystemClock_Config")) { why = "大模型输出缺少 SystemClock_Config"; return false; }
+        } else if (platform == "arduino" || platform == "esp32") {
+            bool has_ino = false;
+            for (const auto& f : files)
+                if (f["path"].get<std::string>().find(".ino") != std::string::npos) has_ino = true;
+            if (!has_ino) { why = "Arduino 工程缺少 .ino 主文件"; return false; }
+        }
+        r.files.clear();
+        std::ostringstream os;
+        os << "大模型生成多文件工程（" << files.size() << " 个文件）：\n";
+        for (const auto& f : files) {
+            r.files.emplace_back(f["path"].get<std::string>(), f["content"].get<std::string>());
+            os << "├─ " << f["path"].get<std::string>() << "\n";
+        }
+        if (out->contains("summary") && (*out)["summary"].is_string())
+            os << "说明：" << (*out)["summary"].get<std::string>() << "\n";
+        r.data["llm_generated"] = true;
+        r.data["file_count"] = static_cast<int>(files.size());
+        r.output = os.str();
+        return true;
+    }
+
     // ---------------- 外设组件组合生成（STM32F1） ----------------
     static void gen_components(ToolResult& r, const json& spec) {
         ComponentSpec cs = component_spec_from_json(spec);

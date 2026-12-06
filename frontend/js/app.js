@@ -385,6 +385,22 @@ async function loadTaskFiles(task) {
       return;
     } catch (e) { /* 回退到步骤文件 */ }
   }
+  // 生成任务：产物已落盘到 output/<task>/project，绑定为可编辑工作区
+  // （只绑一次，避免 400ms 轮询反复拉目录；目录不存在时保持内存视图）
+  if (task.status === 'done' && typeof IDE !== 'undefined' && IDE.ready &&
+      store.boundTaskId !== task.id) {
+    store.boundTaskId = task.id;
+    try {
+      const h = await API.get('/api/health');
+      const base = String(h.cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
+      if (base) {
+        await IDE.openFolder(base + '/output/' + task.id + '/project');
+        return;
+      }
+    } catch (e) {
+      store.boundTaskId = null;   // 绑定失败，下次再试
+    }
+  }
   if (files.size) {
     const before = store.treeFiles ? store.treeFiles.size : 0;
     store.files = files;

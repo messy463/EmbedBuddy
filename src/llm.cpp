@@ -444,4 +444,31 @@ std::optional<json> LlmClient::explain_line(const std::string& code, int line_no
     return chat(kExplainLinePrompt, user);
 }
 
+// ---------- 从一句话直接产出多文件工程（区别于模板拼装） ----------
+const char* kGenProjectPrompt = R"(你是嵌入式工程脚手架生成器。根据用户需求与已分配引脚，输出一个可直接编译的完整工程源码集合。
+只输出一个 JSON 对象，不要 markdown 代码围栏、不要解释文字。格式：
+{"summary":"一句话说明这个工程做了什么","files":[{"path":"src/main.c","content":"完整文件内容"}]}
+硬性规则：
+1. path 必须是工程内相对路径，只能包含字母数字下划线点横线斜杠，禁止绝对路径、禁止 ".."；
+2. 允许的扩展名：.c .h .cpp .hpp .ino .md .json；最多 12 个文件，单个文件不超过 64KB；
+3. STM32 平台：必须有一个文件包含 int main(void)，入口调用 HAL_Init() 与 SystemClock_Config()，
+   并在同一文件或单独文件里提供 void SystemClock_Config(void) 与 void Error_Handler(void) 的实现；
+   只能 #include "stm32f1xx_hal.h" 与工程内的头文件，禁止使用标准库之外的三方库；
+   代码要能被 arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -Os -DSTM32F103xB -DUSE_HAL_DRIVER 编译通过；
+4. 不要输出启动文件（startup_*.s）、链接脚本（*.ld）、system_stm32f1xx.c、stm32f1xx_hal_conf.h，构建引擎会自动补；
+5. 只能使用给定的已分配引脚（assigns），不得自行发明引脚；引脚冲突时在 summary 里说明；
+6. 必须校验输入（例如 DHT11 校验和）、避免无限阻塞；中断里不要调用 HAL_Delay；
+7. Arduino 平台：输出 src/main.ino，用 pinMode/digitalWrite 等 Arduino API，不要写 main()；
+8. 注释用中文，代码风格保持简洁可读。)";
+
+std::optional<json> LlmClient::generate_project(const json& spec, const std::string& platform,
+                                                const std::string& mcu) {
+    json ctx{
+        {"platform", platform},
+        {"mcu", mcu},
+        {"spec", spec}
+    };
+    return chat(kGenProjectPrompt, "需求与已分配引脚：\n" + ctx.dump(2));
+}
+
 } // namespace mwb

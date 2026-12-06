@@ -22,6 +22,8 @@ public:
                                             const std::string& info);        // 编译诊断 → 结构化补丁计划
     static std::optional<json> plan_edits(const std::string& instruction,
                                           const std::string& context);     // 现有工程 → 跨文件修改计划
+    static std::optional<json> generate_project(const json& spec, const std::string& platform,
+                                                const std::string& mcu);   // 一句话 → 多文件完整工程
     static std::optional<json> diagnose(const std::string& symptom,
                                         const json& candidates);             // 硬件故障诊断（返回排查步骤树）
     static std::optional<json> explain_line(const std::string& code, int line_no); // 代码行级讲解

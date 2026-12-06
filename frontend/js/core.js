@@ -47,6 +47,8 @@ const store = {
   mode: 'generate',
   projectId: null,
   projectBase: 'work',
+  fsRoot: null,            // 当前绑定的本地工作区根目录（IDE 保存用）
+  boundTaskId: null,       // 已把哪个任务的产物目录绑定成工作区
   files: new Map(),        // path -> content
   fileSizes: new Map(),
   openTabs: [],
