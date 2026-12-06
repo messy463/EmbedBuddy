@@ -1306,19 +1306,26 @@ public:
         std::string task_id = args.value("task_id", "demo");
         json files = args.value("files", json::array());
 
-        std::string base = "output/" + task_id + "/project";
+        // 只预先创建任务目录；project 目录由暂存目录原子替换而来，避免出现半成品
         std::error_code ec;
-        if (!fs::create_directories(base, ec) && ec) {
+        fs::create_directories(fs::path("output") / task_id, ec);
+        if (ec) {
             r.ok = false;
-            r.error = "无法创建工程目录: " + ec.message();
+            r.error = "无法创建任务目录: " + ec.message();
             return r;
         }
 
-        std::vector<std::pair<std::string, std::string>> for_zip;
-        std::ostringstream os;
-        os << "文件已写入沙箱 output/" << task_id << "/project/\n";
+        // ---------- 第一轮：先全部校验，不落盘（任何一条不合法就整体放弃）----------
+        std::vector<std::pair<std::string, std::string>> accepted;
+        std::set<std::string> seen;
         for (auto& f : files) {
-            std::string path = f["name"].get<std::string>();      // 相对路径，如 src/main.c
+            if (!f.is_object() || !f.contains("name") || !f["name"].is_string() ||
+                !f.contains("content") || !f["content"].is_string()) {
+                r.ok = false;
+                r.error = "文件条目结构非法（需要 name/content 字符串）";
+                return r;
+            }
+            std::string path = f["name"].get<std::string>();
             std::string content = f["content"].get<std::string>();
             if (content.empty()) {
                 r.ok = false;
@@ -1335,31 +1342,84 @@ public:
             if (path.empty() || relative.is_absolute() || relative.has_root_name() ||
                 relative.has_root_directory() || relative.lexically_normal().generic_string() != path ||
                 path.find('\\') != std::string::npos) {
-                os << "  [拒绝] 非法路径: " << path << "\n";
-                continue;
-            }
-            std::string full = base + "/" + path;
-            fs::create_directories(fs::path(full).parent_path(), ec);
-            if (ec) {
                 r.ok = false;
-                r.error = "无法创建文件目录 " + path + ": " + ec.message();
+                r.error = "非法文件路径: " + path;
+                return r;
+            }
+            if (!seen.insert(path).second) {
+                r.ok = false;
+                r.error = "重复的文件路径: " + path;
+                return r;
+            }
+            accepted.emplace_back(path, content);
+        }
+        if (accepted.empty()) {
+            r.ok = false;
+            r.error = "没有可写入的文件";
+            return r;
+        }
+
+        // ---------- 第二轮：写入暂存目录（此时真实工程目录还没动）----------
+        const fs::path task_dir = fs::path("output") / task_id;
+        const fs::path base_p = task_dir / "project";
+        const fs::path staging = task_dir / ".project.staging";
+        const fs::path backup = task_dir / ".project.old";
+        fs::remove_all(staging, ec);
+        fs::create_directories(staging, ec);
+        if (ec) {
+            r.ok = false;
+            r.error = "无法创建暂存目录: " + ec.message();
+            return r;
+        }
+        for (const auto& kv : accepted) {
+            const fs::path full = staging / kv.first;
+            fs::create_directories(full.parent_path(), ec);
+            if (ec) {
+                fs::remove_all(staging, ec);
+                r.ok = false;
+                r.error = "无法创建文件目录 " + kv.first + ": " + ec.message();
                 return r;
             }
             std::ofstream ofs(full, std::ios::binary);
-            if (!ofs) {
+            if (!ofs || !(ofs << kv.second).good()) {
+                ofs.close();
+                fs::remove_all(staging, ec);
                 r.ok = false;
-                r.error = "无法写入文件: " + path;
+                r.error = "写入暂存文件失败（已回滚，工程目录未被改动）: " + kv.first;
                 return r;
             }
-            ofs << content;
-            if (!ofs.good()) {
+        }
+
+        // ---------- 第三轮：原子替换（失败则回滚到原工程目录）----------
+        std::error_code e2;
+        fs::remove_all(backup, e2);
+        const bool had_old = fs::is_directory(base_p, e2);
+        if (had_old) {
+            fs::rename(base_p, backup, e2);
+            if (e2) {
+                fs::remove_all(staging, e2);
                 r.ok = false;
-                r.error = "写入文件失败: " + path;
+                r.error = "替换工程目录失败（原目录被占用？）: " + e2.message();
                 return r;
             }
-            ofs.close();
-            for_zip.emplace_back(path, content);
-            os << "  - " << path << " (" << content.size() << " 字节)\n";
+        }
+        fs::rename(staging, base_p, e2);
+        if (e2) {
+            if (had_old) { std::error_code e3; fs::rename(backup, base_p, e3); }
+            std::error_code e4;
+            fs::remove_all(staging, e4);
+            r.ok = false;
+            r.error = "提交工程目录失败（已回滚）: " + e2.message();
+            return r;
+        }
+        fs::remove_all(backup, e2);
+
+        std::vector<std::pair<std::string, std::string>> for_zip;
+        std::ostringstream os;
+        os << "文件已原子写入沙箱 output/" << task_id << "/project/\n";
+        for (const auto& kv : accepted) {
+            for_zip.push_back(kv);
+            os << "  - " << kv.first << " (" << kv.second.size() << " 字节)\n";
         }
         // 打包 ZIP
         std::string zip = make_zip(for_zip);

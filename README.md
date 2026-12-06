@@ -533,4 +533,39 @@ node tests/studio_e2e.mjs
 
 ### 明确未测试
 
-真机烧录与硬件验证、Keil/IAR 构建、ESP32/NXP/TI 后端、多用户并发、真实移动端矩阵、在线裸编辑保存、>3000 文件超大工程。
+真机烧录与硬件验证、Keil/IAR 构建、ESP32/NXP/TI 后端、多用户并发、真实移动端矩阵、>3000 文件超大工程。
+
+## 十一、真 IDE 能力（可直接改代码并保存到本地）
+
+代码区已从「只读高亮表格」换成 **Monaco 编辑器**（前端本地 vendor，离线可用，无 CDN 依赖）：
+
+| 能力 | 说明 |
+|------|------|
+| 可编辑 | Monaco 0.58，C/C++ 语法高亮、多光标、查找替换、撤销重做 |
+| 可保存 | `Ctrl+S` 或「保存 Ctrl+S」写回磁盘；标签打未保存圆点；关标签/关页面前提示 |
+| 打开本地文件夹 | 资源管理器左上 📂 选择任意目录，递归建树（跳过 `.git` / `node_modules` / `.mwb-trash`） |
+| 文件操作 | 文件树右键：新建文件 / 新建文件夹 / 重命名 / 删除（删除进 `.mwb-trash`，可找回） |
+| 产物联动 | 任务完成后自动把 `output/<task>/project` 绑定为工作区，改完直接保存 |
+| 安全边界 | 写操作必须落在所选工作区内；系统目录拒绝写入；路径穿越 403；mtime 冲突 409 |
+
+接口定义见 `API.md` 的「本地文件夹读写 API」。回归测试：
+
+```bash
+node tests/ide_e2e.mjs                        # 打开文件夹 -> 编辑 -> 保存到磁盘
+node tests/task_workspace_binding_check.mjs   # 任务产物绑定为可编辑工作区
+node tests/multifile_fallback_check.mjs       # AI 多文件显式降级 + 产物工程树
+```
+
+### 多文件代码生成与原子落盘
+
+`firmware_codegen` 现在是 **AI 优先、模板兜底**：大模型返回结构化文件清单，后端校验路径、体积、必需入口
+（STM32 需 `int main` 与 `SystemClock_Config`，Arduino 需 `.ino`）后才采用；不通过或调用失败则回退模板，
+并在步骤输出写明【已回退到内置模板】+ 原因（`step.data.llm_fallback`），**不静默降级**。
+
+文件落盘改为事务式：**全量校验 → 写暂存目录 → 原子替换 `project/`**，中途任一步失败回滚，不会留下半成品工程。
+
+| 环境变量 | 作用 |
+|---------|------|
+| `MINIBUDDY_NO_MULTIFILE=1` | 强制走内置模板（答辩求稳 / 无网环境） |
+| `MINIBUDDY_NO_AI_REPAIR=1` | 关闭编译失败后的 AI 自动修复 |
+| `MINIBUDDY_SPL_F1=<目录>` | 指定 STM32F10x 标准外设库路径，用于 Keil SPL 工程真实编译 |
