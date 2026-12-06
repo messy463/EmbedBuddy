@@ -229,6 +229,16 @@ const IDE = {
     return root.replace(/[\\/]+$/, '') + '\\' + String(rel).replace(/\//g, '\\');
   },
 
+  // 解除「任务产物绑定磁盘」：切到导入工程 / 改工程任务时必须调用，
+  // 否则读文件会继续走上一个任务的工作区根目录，导致「文件不存在」
+  unbindDisk() {
+    store.fsRoot = null;
+    store.boundTaskId = null;
+    this.fileMap.clear();
+    this.meta.clear();
+    if (typeof loadFileContent === 'function') Editor.loader = loadFileContent;
+  },
+
   /* ---------------- 打开本地文件夹 ---------------- */
   async openFolder(abs) {
     abs = String(abs || '').replace(/[\\/]+$/, '');
@@ -274,7 +284,14 @@ const IDE = {
 
   async loadFromDisk(rel) {
     const abs = this.absOf(rel);
-    const data = await API.get('/api/fs/read?path=' + encodeURIComponent(abs));
+    let data;
+    try {
+      data = await API.get('/api/fs/read?path=' + encodeURIComponent(abs));
+    } catch (e) {
+      // 该文件不在当前绑定的工作区里（例如树已经切到导入工程），退回常规读取通道
+      if (typeof loadFileContent === 'function') return loadFileContent(rel);
+      throw e;
+    }
     this.meta.set(rel, { mtime: data.mtime });
     if (data.binary) return '/* 二进制文件，无法以文本方式编辑 */';
     if (data.truncated) toast('文件超过 4MB，已截断显示', 'err');

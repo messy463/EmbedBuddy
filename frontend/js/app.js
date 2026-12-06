@@ -373,6 +373,7 @@ async function loadTaskFiles(task) {
   if (task.project_mode) {
     // 工程修改任务：文件来自该任务的 work 工作副本
     try {
+      if (typeof IDE !== 'undefined' && IDE.unbindDisk) IDE.unbindDisk();
       const info = await API.get('/api/task/' + task.id + '/files');
       store.projectBase = info.base || 'work';
       const list = (info.files || []).map(f => ({ path: f.path, size: f.size }));
@@ -825,6 +826,9 @@ function bindImport() {
 
 async function loadProject(projectId) {
   history.replaceState(null, '', '#project=' + encodeURIComponent(projectId));
+  // 切到「导入工程」时必须解除「任务产物绑定磁盘」的状态，
+  // 否则读文件仍指向上一个任务的 output/<task>/project，工程里的 Core/Src/main.c 会找不到
+  if (typeof IDE !== 'undefined' && IDE.unbindDisk) IDE.unbindDisk();
   try {
     const info = await API.get('/api/project/' + projectId + '/files');
     store.projectBase = info.base || 'work';
