@@ -563,3 +563,38 @@ ZIP 会先校验条目名（拒绝绝对路径/盘符/`..`），支持 `stm32_xx
 `platform` 可为 `auto/stm32/arduino/esp32`，`category` 可为 `auto/build/fault/flash/uart/i2c/interrupt/gpio/sensor/general`。结果保留 `ok/data/output`，新增 `report_markdown`；`data` 包含 `evidence`、`registers`、`fault_flags`、`likely_causes`、`steps`、`missing_info`、`suggestions`。每步含 `method/expected/if_failed`。BFAR/MMFAR 仅在 VALID 位置位时作为有效故障地址解释。
 
 输入类型、空输入或超长输入返回 HTTP 400。诊断在本地执行，不连接探针、不执行代码，不调用远端模型。
+
+---
+
+## 本地文件夹读写 API（Studio 真 IDE）
+
+Studio 的代码区现在是可编辑的 Monaco 编辑器，底层通过下列接口读写**真实本地目录**。实现见 `src/fsapi.cpp`。
+
+**安全模型**：浏览与读取只读放开；**所有写操作必须显式给出 `root`（工作区根目录）**，目标路径经 `weakly_canonical` 规范化后必须仍在 `root` 之内，`../` 穿越与符号链接逃逸一律 403。系统目录（Windows / Program Files / ProgramData / $Recycle.Bin 等）禁止写入。
+
+| 接口 | 方法 | 说明 |
+|------|------|------|
+| `/api/fs/roots` | GET | 返回候选根目录（当前项目、用户目录、各盘符） |
+| `/api/fs/list?path=` | GET | 列目录；`path` 为空时列盘符。返回 `entries[]`（name/path/dir/size/mtime）与 `parent` |
+| `/api/fs/read?path=` | GET | 读文件（≤4MB），返回 `content`、`mtime`、`binary`、`truncated`；二进制文件不给 `content` |
+| `/api/fs/write` | POST | 原子写文件，支持 `mtime` 并发冲突检测 |
+| `/api/fs/mkdir` | POST | 新建目录（含中间层） |
+| `/api/fs/rename` | POST | 重命名 / 移动，目标存在返回 409 |
+| `/api/fs/delete` | POST | 删除，移入 `<root>/.mwb-trash/` 可找回；非空目录需 `recursive:true` |
+
+写入示例：
+
+```json
+POST /api/fs/write
+{ "root": "D:/work/proj", "path": "D:/work/proj/src/main.c", "content": "...", "mtime": 1796566142.0 }
+```
+
+| 状态码 | 含义 |
+|--------|------|
+| 200 | 成功，返回 `mtime`（下次保存带上它做冲突检测）与 `created` |
+| 400 | 参数缺失 / JSON 非法 / `root` 不是目录 |
+| 403 | 路径越界（不在 `root` 内）或命中系统目录 |
+| 409 | `mtime` 与磁盘不一致（文件被外部修改），需前端确认后重写 |
+| 413 | 内容超过 8MB |
+
+路径全程按 UTF-8 处理（`fs::u8path`），中文目录可用。删除默认进回收目录，不会立即丢数据。

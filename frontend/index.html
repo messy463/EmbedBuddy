@@ -58,7 +58,7 @@ if (location.protocol === 'file:') {
     </div>
     <div class="side-body">
       <section class="side-pane active" id="side-explorer">
-        <div class="pane-head"><span>工程文件</span><button class="mini" id="btn-refresh-ws" title="刷新">↻</button></div>
+        <div class="pane-head"><span>工程文件</span><span class="spacer"></span><button class="mini" id="btn-open-folder" title="打开本地文件夹">📂</button><button class="mini" id="btn-refresh-ws" title="刷新">↻</button></div>
         <div class="tree" id="file-tree"><div class="empty">尚未加载工程或任务产物</div></div>
         <div class="pane-head"><span>已导入工程</span></div>
         <div class="list" id="project-list"><div class="empty">暂无导入工程</div></div>
@@ -96,6 +96,7 @@ if (location.protocol === 'file:') {
       <button data-tab="build">构建验证</button>
       <button data-tab="result">成品</button>
       <span class="spacer"></span>
+      <button class="mini" id="btn-save" title="保存当前文件（Ctrl+S）">保存 Ctrl+S</button>
       <button class="mini" id="btn-explain" title="用大模型讲解当前行">AI 讲解</button>
       <span class="tab-hint" id="center-hint">未打开文件</span>
     </div>
@@ -195,8 +196,10 @@ if (location.protocol === 'file:') {
 <input type="file" id="zip-input" accept=".zip" hidden>
 
 <script src="/static/js/core.js"></script>
+<script src="/static/vendor/monaco/vs/loader.js"></script>
 <script src="/static/js/debug.js"></script>
 <script src="/static/js/editor.js"></script>
+<script src="/static/js/ide.js"></script>
 <script src="/static/js/dag.js"></script>
 <script src="/static/js/diagram.js"></script>
 <script src="/static/js/agent.js"></script>

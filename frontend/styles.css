@@ -509,3 +509,58 @@ table.tbl tr:hover td { background: var(--panel-3); }
 @media (max-width: 900px) {
   .diagram-row { grid-template-columns: 1fr; }
 }
+
+/* ============================================================
+   Monaco 真 IDE（ide.js）
+   ============================================================ */
+.editor { position: relative; }
+.editor:has(#monaco-host) { overflow: hidden; padding: 0; }
+#monaco-host { position: absolute; inset: 0; }
+.monaco-editor .margin { background: var(--bg-2); }
+
+/* 标签上的未保存圆点 */
+.ftab.dirty > span:first-child { font-style: italic; }
+.ftab .dot {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--amber, #f59e0b);
+  display: inline-block; margin-right: 6px; flex: 0 0 auto;
+}
+
+/* 打开文件夹选择器 */
+.ide-picker-mask {
+  position: fixed; inset: 0; z-index: 9000; background: rgba(4, 8, 14, .62);
+  display: flex; align-items: center; justify-content: center; padding: 24px;
+}
+.ide-picker {
+  width: min(680px, 94vw); max-height: 76vh; display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--border-2); border-radius: 12px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, .5); overflow: hidden;
+}
+.ip-head { padding: 14px 16px; font-weight: 650; border-bottom: 1px solid var(--border); }
+.ip-path { padding: 10px 16px; border-bottom: 1px solid var(--border); }
+.ip-path input {
+  width: 100%; box-sizing: border-box; background: var(--bg-2); color: var(--text);
+  border: 1px solid var(--border-2); border-radius: 8px; padding: 8px 10px;
+  font-family: var(--mono); font-size: 12.5px;
+}
+.ip-list { flex: 1; overflow: auto; padding: 6px 8px; }
+.ip-item {
+  padding: 7px 10px; border-radius: 7px; cursor: pointer; font-size: 13px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ip-item:hover { background: var(--accent-soft); color: var(--accent); }
+.ip-empty, .ip-err { padding: 18px 12px; color: var(--text-3); font-size: 12.5px; text-align: center; }
+.ip-err { color: var(--red, #ef4444); }
+.ip-foot {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 16px; border-top: 1px solid var(--border); background: var(--panel-2);
+}
+
+/* 文件树右键菜单 */
+.ide-menu {
+  position: fixed; z-index: 9100; min-width: 150px; padding: 5px;
+  background: var(--panel); border: 1px solid var(--border-2); border-radius: 9px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .45);
+}
+.ide-menu-item { padding: 7px 10px; border-radius: 6px; font-size: 12.5px; cursor: pointer; }
+.ide-menu-item:hover { background: var(--accent-soft); color: var(--accent); }
+.ide-menu-sep { height: 1px; margin: 4px 6px; background: var(--border); }

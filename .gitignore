@@ -21,3 +21,11 @@ release/
 # 临时文件
 _probe.log
 _compile.log
+_download/
+_probe.exe
+
+# IDE 文件 API 的删除回收站与测试临时目录
+.mwb-trash/
+_ide_scratch/
+_edge_profile_ide/
+_edge_prof/
