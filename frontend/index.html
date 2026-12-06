@@ -103,6 +103,7 @@ if (location.protocol === 'file:') {
     <div class="center-body">
       <section class="tab-pane active" id="tab-code">
         <div class="file-tabs" id="file-tabs"></div>
+        <div class="code-toolbar" id="code-toolbar" aria-label="源码操作" hidden></div>
         <div class="editor" id="editor">
           <div class="editor-empty">
             <div class="empty-icon">⌘</div>
@@ -114,11 +115,11 @@ if (location.protocol === 'file:') {
 
       <section class="tab-pane" id="tab-dag">
         <div class="dag-head">
-          <span id="dag-title">任务流程</span>
+          <span id="dag-title">固件开发流程</span>
           <span class="spacer"></span>
-          <span class="muted" id="dag-legend">节点状态来自后端真实事件</span>
+          <span class="muted" id="dag-legend">按开发阶段展示，进度来自实际执行结果</span>
         </div>
-        <div class="dag-wrap" id="dag-view"><div class="empty">提交任务后展示 Agent 执行流程</div></div>
+        <div class="dag-wrap" id="dag-view"><div class="empty">提交需求后展示引脚规划、驱动拆分、业务代码、编译验证与文件交付</div></div>
       </section>
 
       <section class="tab-pane" id="tab-diff">
@@ -194,6 +195,7 @@ if (location.protocol === 'file:') {
 <input type="file" id="zip-input" accept=".zip" hidden>
 
 <script src="/static/js/core.js"></script>
+<script src="/static/js/debug.js"></script>
 <script src="/static/js/editor.js"></script>
 <script src="/static/js/dag.js"></script>
 <script src="/static/js/diagram.js"></script>

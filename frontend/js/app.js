@@ -312,7 +312,7 @@ async function finalizeTask(task) {
   setTaskBadge(task.status === 'done' ? '已完成' : (task.status === 'failed' ? '失败' : '已取消'),
     task.status === 'done' ? 'done' : 'fail');
   $('#build-status').innerHTML = task.status === 'done'
-    ? '<i class="dot"></i>任务完成'
+    ? '<i class="dot"></i>' + (task.spec && task.spec.delivery === 'source_export' ? '源码已交付' : '任务完成')
     : '<i class="dot warn"></i>' + (task.status === 'failed' ? '任务失败' : '已取消');
   $('#btn-cancel-task').style.display = 'none';
   if (task.status === 'done') $('#btn-open-zip').style.display = '';
@@ -508,6 +508,12 @@ function toolchainCard() {
     return '<div class="card"><div class="card-body muted">正在检测构建环境…</div></div>';
   }
   const arm = !!tc.arm_available;
+  const splTask = store.task && !store.task.project_mode && store.task.spec && store.task.spec.code_framework === 'spl';
+  if (splTask) return `<div class="card"><div class="card-head"><h3>STM32 标准库 · Keil 验证环境</h3></div><div class="card-body">
+    <p>新建工程使用 SPL；STM32CubeF1/HAL 包不能代替标准库。下载 ZIP 后按 README.md 接入 ST STM32F10x SPL 并使用 Keil 编译。</p>
+    <div class="kv"><div>Arm GCC：<b>${esc(tc.arm_gcc || '未检测到')}</b></div><div>本地 SPL 检查路径：<code>MINIBUDDY_SPL_F1</code></div></div>
+    <p class="muted">源码导出独立于本机编译器。未完成链接时不会提供或宣称生成了可烧录 HEX。</p>
+    </div></div>`;
   const fw = tc.firmware || {};
   const fwOk = !!fw.valid;
   return `<div class="card"><div class="card-head"><h3>构建环境</h3>
@@ -530,6 +536,8 @@ async function ensureToolchain() {
 
 function verifyBadge(d) {
   if (!d) return '<span class="badge">未验证</span>';
+  if (d.source_export && !d.success && !d.errors)
+    return '<span class="badge warn">源码已交付 · 待 IDE 编译验证</span>';
   if (d.success && (d.level === 'artifacts' || d.level === 'linked'))
     return '<span class="badge ok">✓ 真实构建通过</span>';
   if (d.success) return '<span class="badge warn">⚠ ' + esc(d.level_label || '已通过') + '</span>';
@@ -556,7 +564,7 @@ function renderResultPanel(task) {
     ${data ? verifyBadge(data) : ''}<span class="spacer"></span>
     ${task.status === 'done' ? '<button class="btn small ghost" id="btn-save-lib">保存到学习库</button>' : ''}
     ${canZip ? `<a class="btn small primary" href="/api/zip/${task.id}">⬇ 下载工程 ZIP</a>` : ''}
-    ${canZip ? `<a class="btn small ghost" href="/api/task/${task.id}/report" target="_blank">修改报告</a>` : ''}
+    ${canZip && task.project_mode ? `<a class="btn small ghost" href="/api/task/${task.id}/report" target="_blank">修改报告</a>` : ''}
     ${canZip && task.project_mode ? `<a class="btn small ghost" href="/api/task/${task.id}/changes" target="_blank">变更清单</a>` : ''}
   </div><div class="card-body">`;
   html += `<div class="kv">
@@ -566,6 +574,14 @@ function renderResultPanel(task) {
     <div>工程文件：<b>${files.length}</b> 个</div>
   </div>`;
   if (task.summary) html += `<div style="margin-top:8px;font-size:12.5px;line-height:1.7">${esc(task.summary)}</div>`;
+  if (spec.delivery === 'source_export') {
+    const spl = task.platform === 'stm32';
+    html += `<div class="card" style="margin-top:12px"><div class="card-body">
+      <b>${spl ? 'Keil · STM32 标准外设库（SPL）' : 'Arduino IDE · 同名 Sketch'}</b>
+      <p>${spl ? '下载 ZIP 后先读 README.md：按芯片型号准备 ST 标准库，将独立驱动及头文件加入 Keil 工程。已导入的 HAL 工程保持原框架。' : '下载 ZIP 后打开 Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino，选择开发板和串口，安装 README.md 中列出的依赖库后编译上传。'}</p>
+      <p class="muted">${data && data.success ? '当前环境编译检查结果见上方验证标记；烧录及真机测试仍需在目标 IDE 完成。' : '当前交付为源码和 .md 说明，尚未通过完整目标板编译，不包含已验证的可烧录固件。'}</p>
+    </div></div>`;
+  }
   if (spec.components && spec.components.length) {
     html += '<div style="margin-top:10px"><b style="font-size:12.5px">外设组件</b><table class="tbl"><thead><tr><th>组件</th><th>引脚</th><th>参数</th></tr></thead><tbody>' +
       spec.components.map(c => `<tr><td>${esc(c.name || c.id)}</td><td style="font-family:var(--mono)">${esc(kvText(c.pins))}</td><td>${esc(kvText(c.params))}</td></tr>`).join('') +
@@ -996,27 +1012,7 @@ async function renderDeps() {
 }
 
 function openDebug() {
-  openModal({
-    title: '硬件调试诊断',
-    body: `<label>描述故障现象</label><textarea id="debug-text" rows="3" placeholder="例如：串口输出乱码，波特率 115200"></textarea>
-      <div id="debug-result" style="margin-top:10px"></div>`,
-    buttons: [
-      { label: '关闭', cls: 'btn ghost' },
-      {
-        label: '诊断', cls: 'btn primary', keepOpen: true, onClick: async () => {
-          const text = ($('#debug-text').value || '').trim();
-          const box = $('#debug-result');
-          if (!text) { box.textContent = '请输入故障现象'; return; }
-          box.textContent = '诊断中…';
-          try {
-            const r = await API.post('/api/debug', { symptom: text });
-            box.innerHTML = `<div class="badge ok">${esc(r.data && r.data.matched_fault || '通用排查')}</div>
-              <pre style="white-space:pre-wrap;margin-top:8px;font-size:12px">${esc(r.output || '')}</pre>`;
-          } catch (e) { box.textContent = '诊断失败：' + e.message; }
-        }
-      }
-    ]
-  });
+  DebugDesk.open();
 }
 
 async function openLibrary() {

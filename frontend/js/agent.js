@@ -136,7 +136,7 @@ const Agent = {
     if (task.steps && task.steps.length && this.lastStepCount === 0) {
       this.lastStepCount = task.steps.length;
       const planner = (task.spec && task.spec.planner) === 'llm' ? 'LLM 动态规划' : '规则引擎';
-      this.add('agent', '已生成执行计划：<b>' + task.steps.length + '</b> 个步骤（' + planner + '），开始执行。', { html: true });
+      this.add('agent', '已确认开发计划（' + planner + '）：规划引脚与时钟资源、拆分驱动接口、编写主程序、检查编译并导出代码与说明。可在「任务流程」查看实际模块和文件。');
     }
 
     // 等待确认（工程修改）

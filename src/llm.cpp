@@ -115,7 +115,9 @@ const char* kPlanPrompt = R"(你是嵌入式工程生成 Agent 的规划器。�
 2. deps 引用已定义步骤的 id，形成有向无环图
 3. 最后一步必须是 report_exporter
 4. 典型链路（必须覆盖）：board_info_query 与 file_reader 并行 -> pin_validate -> firmware_codegen 与 hardware_doc_generator 与 bom_generator 并行 -> compile_invoker（依赖 firmware_codegen）-> project_assemble（依赖 compile_invoker、hardware_doc_generator、bom_generator）-> file_writer -> report_exporter
-5. args 只需填该工具真正需要的参数)";
+5. args 只需填该工具真正需要的参数
+6. title 要描述实际嵌入式开发动作：确认功能和芯片、规划引脚/时钟/中断、编写独立驱动.c/.h、编写main业务、编译定位错误、整理Keil或Arduino工程和.md说明。不要用笼统的处理事件、执行任务等标题。
+7. 新建STM32代码使用SPL标准外设库，独立模块；已导入工程保留原有框架。)";
 
 } // namespace
 

@@ -1330,6 +1330,110 @@ void write_host_stubs(const fs::path& wd, bool arduino_like) {
 
 static void finish_report(const fs::path& wd, const BuildResult& br);
 
+// SPL and Cube HAL use different headers, startup files and macros. Never check
+// a Keil/SPL export against the HAL stubs or silently rewrite it into HAL.
+static bool uses_spl(const SourceFiles& sources) {
+    for (const auto& kv : sources) {
+        if (kv.first.find("stm32f10x_conf.h") != std::string::npos ||
+            kv.second.find("#include \"stm32f10x.h\"") != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
+static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOptions& opt,
+                                    const Toolchain& tc, const fs::path& wd, BuildResult br) {
+    const auto start = now_ms();
+    br.files = sources;
+    br.strategy = "keil-spl";
+    br.target = opt.mcu + " / STM32F1 Standard Peripheral Library / Keil";
+    br.real_build = false;
+    br.compiler = tc.arm_ok() ? tc.arm_gcc : "未检测到 Arm GCC";
+    for (const auto& kv : sources) {
+        if (!safe_rel_name(kv.first) || !write_file((wd / kv.first).generic_string(), kv.second)) {
+            br.error = "SPL 工程源码写入失败: " + kv.first;
+            finish_report(wd, br);
+            return br;
+        }
+    }
+    std::vector<fs::path> roots = {wd / "Libraries", fs::path("data/STM32F10x_StdPeriph_Lib/Libraries")};
+    if (const char* env = std::getenv("MINIBUDDY_SPL_F1")) {
+        if (*env) { roots.insert(roots.begin(), fs::path(env)); roots.insert(roots.begin(), fs::path(env) / "Libraries"); }
+    }
+    fs::path root, device, core, driver_inc;
+    for (const auto& candidate : roots) {
+        const auto d = candidate / "CMSIS/CM3/DeviceSupport/ST/STM32F10x";
+        const auto c = candidate / "CMSIS/CM3/CoreSupport";
+        std::error_code ec;
+        if (fs::exists(d / "stm32f10x.h", ec) && fs::exists(c / "core_cm3.h", ec) &&
+            fs::exists(candidate / "STM32F10x_StdPeriph_Driver/inc/stm32f10x_gpio.h", ec)) {
+            root = candidate; device = d; core = c;
+            driver_inc = candidate / "STM32F10x_StdPeriph_Driver/inc";
+            break;
+        }
+        // Keil DFP contains the same SPL API in Device/StdPeriph_Driver.
+        for (const auto& dev : {candidate / "Device", candidate}) {
+            if (!fs::exists(dev / "Include/stm32f10x.h", ec) ||
+                !fs::exists(dev / "StdPeriph_Driver/inc/stm32f10x_gpio.h", ec)) continue;
+            std::vector<fs::path> core_candidates;
+            if (const char* env = std::getenv("MINIBUDDY_CMSIS")) if (*env) {
+                core_candidates.push_back(fs::path(env));
+                core_candidates.push_back(fs::path(env) / "CMSIS/Core/Include");
+            }
+            // <pack>/Keil/STM32F1xx_DFP/<version>/Device -> <pack>/ARM/CMSIS
+            fs::path packs = dev.parent_path().parent_path().parent_path().parent_path();
+            fs::path versions = packs / "ARM/CMSIS";
+            if (fs::is_directory(versions, ec)) {
+                for (fs::directory_iterator it(versions, ec), end; it != end && !ec; it.increment(ec))
+                    core_candidates.push_back(it->path() / "CMSIS/Core/Include");
+            }
+            for (const auto& cm : core_candidates) if (fs::exists(cm / "core_cm3.h", ec)) {
+                root = dev; device = dev / "Include"; core = cm;
+                driver_inc = dev / "StdPeriph_Driver/inc";
+                break;
+            }
+            if (!root.empty()) break;
+        }
+        if (!root.empty()) break;
+    }
+    if (root.empty()) br.missing.push_back("STM32F10x SPL 官方库（MINIBUDDY_SPL_F1 指向解压目录或 Libraries）");
+    if (!tc.arm_ok()) br.missing.push_back("Arm GNU Toolchain（可在 Keil 中编译导出工程）");
+    br.log = "[keil-spl] 标准库源码交付；禁止使用 Cube HAL 驱动或主机桩头文件冒充验证。\n";
+    if (br.missing.empty()) {
+        std::vector<std::string> args = {"-mcpu=cortex-m3", "-mthumb", "-std=c99", "-fsyntax-only", "-Wall",
+            "-DSTM32F10X_MD", "-DUSE_STDPERIPH_DRIVER", "-DHSE_VALUE=8000000", "-I.",
+            "-I" + fs::absolute(device).generic_string(), "-I" + fs::absolute(core).generic_string(),
+            "-I" + fs::absolute(driver_inc).generic_string()};
+        std::set<std::string> dirs;
+        for (const auto& kv : sources) if (ends_with(kv.first, ".h")) dirs.insert(fs::path(kv.first).parent_path().generic_string());
+        for (const auto& d : dirs) args.push_back("-I" + d);
+        for (const auto& kv : sources) if (ends_with(kv.first, ".c")) args.push_back(kv.first);
+        br.log += "[cmd] " + format_cmd(tc.arm_gcc, args) + "\n";
+        ProcResult pr = run_process(tc.arm_gcc, args, wd.generic_string(), opt.per_cmd_timeout_ms, opt.max_output_bytes);
+        br.log += pr.joined();
+        br.attempts = 1;
+        br.diagnostics = parse_diagnostics(pr.joined(), wd.generic_string());
+        for (const auto& d : br.diagnostics) {
+            if (d.severity == "warning") ++br.warnings;
+            else if (d.severity == "error" || d.severity == "fatal") ++br.errors;
+        }
+        const bool checked = pr.started && pr.exit_code == 0;
+        if (checked) br.level = VerifyLevel::syntax;
+        else if (br.errors == 0) br.errors = 1;
+        br.error = checked ? "SPL 已通过 Arm 语法检查；尚未链接、生成 HEX 或烧录，请使用导出的 Keil 工程完成验证"
+                           : "SPL 语法检查未通过，请查看诊断并在 Keil 中修复后编译";
+    } else {
+        br.error = "源码已准备，当前环境未完成 SPL 编译验证：";
+        for (const auto& m : br.missing) br.error += m + "；";
+    }
+    br.degraded = true;
+    br.log += "\n" + br.error + "\n";
+    br.duration_ms = now_ms() - start;
+    finish_report(wd, br);
+    write_progress(wd, "failed", "待 IDE 编译验证", br.attempts, 0, br.errors, br.warnings, br.error, br.strategy);
+    return br;
+}
+
 // ------------------------------------------------------------
 // 真实编译（arm-direct）
 // ------------------------------------------------------------
@@ -1648,7 +1752,13 @@ OneBuild build_external(const std::string& strategy, const Toolchain& tc,
         b.ok = pr.started && pr.exit_code == 0;
     } else if (strategy == "arduino-cli") {
         exe = tc.arduino_cli;
-        args = {"compile", "--fqbn", "arduino:avr:uno", "."};
+        // Arduino requires the primary .ino name to match its parent folder.
+        const std::string sketch = "Arduino/MiniEmbedBuddy";
+        auto main = sources.find("src/main.ino");
+        if (main != sources.end())
+            write_file((wd / sketch / "MiniEmbedBuddy.ino").generic_string(), main->second);
+        const std::string fqbn = opt.platform == "esp32" ? "esp32:esp32:esp32" : "arduino:avr:uno";
+        args = {"compile", "--fqbn", fqbn, sketch};
         log += "\n[arduino-cli] " + format_cmd(exe, args) + "\n";
         ProcResult pr = run_process(exe, args, wd.generic_string(), 300000, opt.max_output_bytes);
         log += pr.joined();
@@ -1690,6 +1800,7 @@ std::string choose_strategy(const BuildOptions& opt, const Toolchain& tc,
     if (!opt.strategy_override.empty()) return opt.strategy_override;
     bool arduino_like = (opt.platform == "arduino" || opt.platform == "esp32");
     if (arduino_like) {
+        if (opt.platform == "arduino" && !tc.arduino_cli.empty()) return "arduino-cli";
         if (!tc.pio.empty()) return "platformio";
         if (!tc.arduino_cli.empty()) return "arduino-cli";
         if (tc.host_ok() && opt.allow_syntax_fallback) return "host-syntax";
@@ -1780,6 +1891,8 @@ BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt
 
     // 1) 工具链与固件包
     Toolchain tc = detect_toolchain(opt.toolchain_dir);
+    if (opt.platform == "stm32" && uses_spl(sources))
+        return check_spl_sources(sources, opt, tc, wd, br);
     FirmwarePackage fw = find_cubef1(opt.mcu, opt.cubefw_dir);
     br.compiler = tc.arm_ok() ? ("arm-none-eabi-gcc " + tc.arm_version)
                               : (tc.host_ok() ? ("host " + fs::path(tc.host_cc).filename().string())

@@ -533,7 +533,9 @@ ZIP 会先校验条目名（拒绝绝对路径/盘符/`..`），支持 `stm32_xx
 }
 ```
 
-**任务成功判定与真实编译结果一致**：`compile_invoker` 步骤 `ok=true` 当且仅当构建达到要求等级（STM32 默认要求真实链接+产物）。构建失败时该步骤为 `failed`，任务整体为 `failed`，并在 `error` 中给出原因。
+**源码交付与固件验证分别判定**：新建任务 `spec.delivery="source_export"` 表示交付独立源码、README 和 ZIP。编译检查已经执行但缺少 SDK 或检查失败时，`compile_invoker` 步骤仍可结束，`data.success=false`、`data.source_export=true` 和 `data.error` 会原样保留，后续继续导出文件；此时 `done` 仅表示源码交付完成。既有任务及导入工程仍使用严格编译成功条件，不将失败构建冒充成功固件。
+
+新建 STM32 使用 `spec.code_framework="spl"`；构建策略 `keil-spl` 仅在发现真实 SPL 和 Arm GCC 时进行语法检查，不使用 HAL 桩头文件，不声称已链接或生成 HEX。Keil `.uvprojx` 和使用说明随 ZIP 交付。
 
 ### 3. 日志与报告下载
 
@@ -543,3 +545,21 @@ ZIP 会先校验条目名（拒绝绝对路径/盘符/`..`），支持 `stm32_xx
 ### 4. 产物下载 `GET /api/artifact/:id/:name`
 
 `name` 仅允许 `fw.elf` / `fw.hex` / `fw.bin` / `fw.map`（其它返回 404），响应 `application/octet-stream`。
+
+### 5. 证据诊断 `POST /api/debug`
+
+兼容旧请求 `{ "symptom": "串口乱码" }`。新请求接受以下字符串字段：
+
+```json
+{
+  "platform": "stm32",
+  "category": "fault",
+  "symptom": "进入 HardFault",
+  "log": "CFSR=0x00008200 HFSR=0x40000000 BFAR=0x20000004 PC=0x08001234",
+  "code": ""
+}
+```
+
+`platform` 可为 `auto/stm32/arduino/esp32`，`category` 可为 `auto/build/fault/flash/uart/i2c/interrupt/gpio/sensor/general`。结果保留 `ok/data/output`，新增 `report_markdown`；`data` 包含 `evidence`、`registers`、`fault_flags`、`likely_causes`、`steps`、`missing_info`、`suggestions`。每步含 `method/expected/if_failed`。BFAR/MMFAR 仅在 VALID 位置位时作为有效故障地址解释。
+
+输入类型、空输入或超长输入返回 HTTP 400。诊断在本地执行，不连接探针、不执行代码，不调用远端模型。

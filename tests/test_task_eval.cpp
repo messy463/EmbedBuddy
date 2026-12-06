@@ -216,6 +216,24 @@ int main() {
         check(!v.ok, "导出步骤 failed → 失败", v.reason);
     }
 
+    // Source delivery is explicitly separate from firmware validation.
+    {
+        Task t = base_task(dir);
+        t.spec["delivery"] = "source_export";
+        t.steps[2].data = {{"success", false}, {"level", "none"}, {"error", "SPL SDK missing"}};
+        t.steps[1].files = {{"Core/Src/main.c", "int main(void) { return 0; }"},
+                            {"README.md", "# Keil integration"}};
+        write_file(dir + "/project/Core/Src/main.c", t.steps[1].files[0].second);
+        write_file(dir + "/project/README.md", t.steps[1].files[1].second);
+        auto v = evaluate_task_success(t, dir);
+        check(v.ok, "Source ZIP may be delivered while build success remains false", v.reason);
+        fs::remove(dir + "/project/README.md");
+        v = evaluate_task_success(t, dir);
+        check(!v.ok, "Source delivery requires an exported README.md", v.reason);
+        t.spec.erase("delivery");
+        v = evaluate_task_success(t, dir);
+        check(!v.ok, "Legacy strict firmware mode still rejects unverified builds", v.reason);
+    }
     fs::remove_all(dir, ec);
     std::cout << "\n结果: " << passed << " 通过, " << failed << " 失败\n";
     return failed ? 1 : 0;

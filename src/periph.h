@@ -124,6 +124,9 @@ bool assign_component_pins(ComponentSpec& spec, std::vector<PeriphIssue>& issues
 std::vector<PeriphIssue> validate_component_spec(const ComponentSpec& spec);
 GeneratedProject generate_from_spec(const ComponentSpec& spec);
 
+// SPL fallback for LED/key/DHT11+buzzer specifications outside the component path.
+GeneratedProject generate_stm32_spl_template(const json& spec);
+
 // 从 spec JSON（spec.components/spec.logic/spec.params）还原组件组合
 ComponentSpec component_spec_from_json(const json& spec);
 

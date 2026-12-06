@@ -1,4 +1,5 @@
 #include "agent.h"
+#include "diagnostic.h"
 #include "llm.h"
 #include "library.h"
 #include "build.h"
@@ -457,13 +458,9 @@ int main() {
             res.set_content("{\"error\":\"bad json\"}", "application/json");
             return;
         }
-        std::string symptom = body.value("symptom", "");
-        if (symptom.find_first_not_of(" \t\r\n") == std::string::npos) {
-            res.status = 400;
-            res.set_content("{\"error\":\"symptom required\"}", "application/json");
-            return;
-        }
-        res.set_content(agent.diagnose(symptom).dump(), "application/json; charset=utf-8");
+        auto result = diagnose_evidence(body);
+        if (!result.value("ok", false)) res.status = 400;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
     });
 
     // ---------- 代码行级讲解 ----------

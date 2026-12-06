@@ -185,9 +185,9 @@ int main(int argc, char** argv) {
 
         // 场景特征断言
         if (sc.name == "S2") {
-            std::string periph = get_file(proj, "Core/Src/mwb_periph.c");
-            check(periph.find("HAL_GPIO_EXTI_Callback") != std::string::npos,
-                  "S2 生成 EXTI 回调");
+            std::string periph = get_file(proj, "Core/Src/bsp_key.c");
+            check(periph.find("EXTI_GetITStatus") != std::string::npos,
+                  "S2 生成 SPL EXTI 状态处理");
             check(periph.find("EXTI9_5_IRQHandler") != std::string::npos,
                   "S2 按键 PB5 使用 EXTI9_5 中断向量");
             check(get_file(proj, "Core/Src/main.c").find("MWB_LED_Toggle") != std::string::npos,
@@ -195,15 +195,15 @@ int main(int argc, char** argv) {
         }
         if (sc.name == "S3") {
             std::string mainc = get_file(proj, "Core/Src/main.c");
-            std::string periph = get_file(proj, "Core/Src/mwb_periph.c");
+            std::string periph = get_file(proj, "Core/Src/bsp_usart.c");
             check(mainc.find("MWB_USART_Printf") != std::string::npos,
                   "S3 生成 USART 状态输出");
             check(mainc.find("LED = %s") != std::string::npos,
                   "S3 输出 LED 当前状态");
             check(periph.find("USART1_IRQHandler") != std::string::npos,
                   "S3 生成 USART1 中断处理");
-            check(periph.find("HAL_UART_RxCpltCallback") != std::string::npos,
-                  "S3 支持串口接收中断");
+            check(periph.find("USART_ReceiveData") != std::string::npos,
+                  "S3 支持 SPL 串口接收中断");
             check(get_file(proj, "Core/Inc/mwb_config.h").find("MWB_UART_BAUD") !=
                       std::string::npos,
                   "S3 配置头包含波特率");
@@ -211,14 +211,13 @@ int main(int argc, char** argv) {
     }
 
     // ---------------- T3 真实编译验证 ----------------
-    std::cout << "\n[T3] 三个验收场景真实编译（arm-none-eabi-gcc）\n";
+    std::cout << "\n[T3] 标准库 Arm 语法检查；Keil 链接另由 keil_spl_acceptance.ps1 验证\n";
     if (!do_build) {
         std::cout << "  [SKIP] --no-build\n";
     } else {
         Toolchain tc = detect_toolchain();
-        FirmwarePackage fw = find_cubef1("STM32F103C8T6");
-        if (!tc.arm_ok() || !fw.valid()) {
-            std::cout << "  [SKIP] 缺少 Arm GNU Toolchain 或 STM32CubeF1\n";
+        if (!tc.arm_ok()) {
+            std::cout << "  [SKIP] 缺少 Arm GNU Toolchain\n";
         } else {
             for (size_t i = 0; i < projects.size() && i < scenarios.size(); ++i) {
                 BuildResult br;
@@ -229,12 +228,15 @@ int main(int argc, char** argv) {
                           << " ram=" << br.ram.value("used", 0LL)
                           << " artifacts=" << br.artifacts.size() << "\n";
                 if (!ok) std::cout << "        失败原因: " << one_line(br.error) << "\n";
-                check(ok, scenarios[i].name + " 真实构建通过", one_line(br.error));
-                check(br.level == VerifyLevel::artifacts,
-                      scenarios[i].name + " 达到产物等级（ELF/HEX/BIN/MAP）",
-                      verify_level_key(br.level));
-                check(br.artifacts.size() >= 3,
-                      scenarios[i].name + " 产物 >= 3 个");
+                (void)ok;
+                if (!br.missing.empty()) {
+                    std::cout << "  [SKIP] SPL 官方库未配置\n";
+                    continue;
+                }
+                check(br.level == VerifyLevel::syntax && br.errors == 0,
+                      scenarios[i].name + " 使用真实 SPL 头文件通过 Arm 语法检查", one_line(br.error));
+                check(!br.ok && !br.real_build && br.artifacts.empty(),
+                      scenarios[i].name + " 语法检查不冒充编译链接/烧录产物");
             }
         }
     }
@@ -389,14 +391,16 @@ int main(int argc, char** argv) {
               "配置头包含 TIM2 PWM 实例");
         if (do_build) {
             Toolchain tc = detect_toolchain();
-            FirmwarePackage fw = find_cubef1("STM32F103C8T6");
-            if (tc.arm_ok() && fw.valid()) {
+            if (tc.arm_ok()) {
                 BuildResult br;
                 bool okb = build_project(proj, "periph_multi", br);
                 std::cout << "        multi: ok=" << (okb ? "true" : "false")
                           << " level=" << verify_level_key(br.level)
                           << " flash=" << br.flash.value("used", 0LL) << "\n";
-                check(okb, "多定时器组合工程真实构建通过", one_line(br.error));
+                (void)okb;
+                if (br.missing.empty())
+                    check(br.level == VerifyLevel::syntax && br.errors == 0,
+                          "多定时器组合通过真实 SPL Arm 语法检查", one_line(br.error));
             }
         }
     }

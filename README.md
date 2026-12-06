@@ -10,10 +10,21 @@
 
 ## 一、快速开始
 
+### 当前代码交付与诊断方式
+
+- 新建 STM32F103C8T6 工程默认使用 **SPL 标准外设库**，按 `board`、`bsp_*.c/.h` 和 `main.c` 分层，导出 Keil `.uvprojx`、`setup_keil.ps1`、`README.md`、`PROJECT.md`。ST SDK 不随生成代码捆绑；先按导出说明接入 SPL V3.5.0，再在 Keil 编译、配置下载器和烧录。
+- Arduino/ESP32 导出 `Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino`，在 Arduino IDE 打开同名 sketch，选择板型/串口并按说明安装依赖。仍保留 `src/main.ino` 供 PlatformIO 兼容。
+- **源码交付与编译验证独立**：生成任务即使本机没有目标 SDK，也会交付源代码和 `.md` 说明；构建面板会如实保留未验证/失败信息。导入工程继续保留原框架与严格构建检查，不自动转换为 SPL。
+- 可通过 `MINIBUDDY_SPL_F1` 指向 ST SPL 解压目录（或其中 `Libraries`）。检测到真实 Arm GCC 和 SPL 头文件时执行目标平台语法检查；语法通过不代表已链接或有可烧录 HEX。
+- 编辑器提供保留缩进的嵌入式 C/C++ 高亮、复制当前完整文件、单文件下载和代码/说明 ZIP。任务流程按实际开发阶段和文件展示，底部终端仍可查看原始事件。
+- 调试诊断支持现象、日志、相关代码与 Cortex-M 故障寄存器证据；给出验证步骤、预期结果和下一步，并可复制/下载 Markdown 报告。本地分析不连接下载器，也不执行擦除或烧录。
+
+诊断设计参考：[Memfault Cortex-M fault example](https://github.com/memfault/interrupt/tree/master/example/cortex-m-fault-debug)、[CVRA arm-cortex-tools fault decoder](https://github.com/cvra/arm-cortex-tools/blob/master/fault.c)。Arduino 文件布局遵循 [Arduino Sketch specification](https://docs.arduino.cc/arduino-cli/sketch-specification/)。仅参考诊断方法，未将示例实现直接复制进应用。
+
 ### 环境要求
 - Windows + MinGW-w64 `g++`（已用 g++ 15.2 验证）
 - 无需第三方库：`cpp-httplib`、`nlohmann/json` 均为单头文件，已放 `include/`
-- **真实编译（可选）**：Arm GNU Toolchain（`arm-none-eabi-gcc`）+ STM32CubeF1 固件包。装在 `C:\ST\STM32CubeCLT_*\GNU-tools-for-STM32\bin` 与 `%USERPROFILE%\STM32Cube\Repository\STM32Cube_FW_F1_*` 会被自动发现；缺失时 STM32 任务会明确失败并提示原因，不会伪造编译成功
+- **编译验证（可选）**：新建标准库工程使用 ST SPL + Keil；本机 Arm GCC 可配合 `MINIBUDDY_SPL_F1` 检查真实 SPL 头文件。已有 HAL 工程仍使用 Arm GNU Toolchain + STM32CubeF1 进行交叉编译。缺少依赖会显示未验证原因，不会伪造成功。
 
 ### 编译与运行
 ```bash
@@ -51,7 +62,7 @@ Windows 用户也可以直接双击项目根目录的 `start.bat`。脚本会自
 | 一句话输入 | 产出 |
 |-----------|------|
 | Arduino Uno，每隔 500ms 闪烁 LED，输出完整工程和接线说明 | Arduino 工程 + wiring.md + ZIP |
-| 使用 STM32F103C8T6，读取 DHT11 温湿度，大于 35℃ 开启蜂鸣器报警，输出完整 HAL 工程，给出引脚接线说明 | HAL 工程（main.c + dht11.c/h）+ wiring.md + ZIP |
+| 使用 STM32F103C8T6，读取 DHT11 温湿度，大于 35℃ 开启蜂鸣器报警，输出 Keil 标准库工程和接线说明 | SPL 多文件工程（main + board + bsp_dht11/bsp_buzzer.c/h）+ README.md + wiring.md + ZIP |
 
 产物：`output/<task_id>/project/`（工程文件）、`project.zip`（可下载）、`events.json`（事件流）、`execution_log.md`（过程记录）。
 

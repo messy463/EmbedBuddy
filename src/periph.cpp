@@ -290,6 +290,9 @@ namespace {
 
 struct Cfg {
     bool led = false, key = false, exti = false, uart = false, timer = false, pwm = false;
+    bool dht = false, buzzer = false;
+    std::string dht_pin = "PB0", buzzer_pin = "PB1";
+    double threshold = 35.0;
     std::string led_pin = "PC13";
     std::string key_pin = "PB5";
     std::string uart_tx = "PA9";
@@ -407,7 +410,10 @@ struct Allocator {
 };
 
 // ---------------- 代码生成 ----------------
-std::string gen_config_h(const Cfg& c) {
+#include "spl_codegen.inc"
+
+// Legacy HAL templates are retained as reference only; new exports use SPL below.
+[[maybe_unused]] std::string gen_config_h(const Cfg& c) {
     std::ostringstream o;
     o << "#ifndef MWB_CONFIG_H\n#define MWB_CONFIG_H\n\n";
     o << "/* ============================================================\n"
@@ -469,7 +475,7 @@ std::string gen_config_h(const Cfg& c) {
     return o.str();
 }
 
-std::string gen_periph_h(const Cfg& c) {
+[[maybe_unused]] std::string gen_periph_h(const Cfg& c) {
     std::ostringstream o;
     o << "#ifndef MWB_PERIPH_H\n#define MWB_PERIPH_H\n\n";
     o << "#include \"mwb_config.h\"\n\n";
@@ -508,7 +514,7 @@ std::string gen_periph_h(const Cfg& c) {
     return o.str();
 }
 
-std::string gen_periph_c(const Cfg& c) {
+[[maybe_unused]] std::string gen_periph_c(const Cfg& c) {
     std::ostringstream o;
     o << "#include \"mwb_periph.h\"\n\n";
     if (c.uart) o << "#include <stdarg.h>\n#include <stdio.h>\n#include <string.h>\n\n";
@@ -799,7 +805,7 @@ std::string gen_periph_c(const Cfg& c) {
     return o.str();
 }
 
-std::string gen_main_c(const Cfg& c) {
+[[maybe_unused]] std::string gen_main_c(const Cfg& c) {
     std::ostringstream o;
     o << "#include \"mwb_periph.h\"\n\n";
     o << "static void SystemClock_Config(void);\n";
@@ -907,7 +913,7 @@ void Error_Handler(void)
     return o.str();
 }
 
-std::string gen_project_md(const Cfg& c, const ComponentSpec& spec) {
+[[maybe_unused]] std::string gen_project_md(const Cfg& c, const ComponentSpec& spec) {
     std::ostringstream o;
     o << "# 工程配置说明（MiniEmbedBuddy 外设组件引擎）\n\n";
     o << "- 目标 MCU：STM32F103C8T6（Cortex-M3，64KB Flash / 20KB RAM）\n";
@@ -967,7 +973,7 @@ std::string gen_project_md(const Cfg& c, const ComponentSpec& spec) {
 class Stm32F1Backend : public PlatformBackend {
 public:
     std::string id() const override { return "stm32f1"; }
-    std::string display_name() const override { return "STM32F1 系列（HAL）"; }
+    std::string display_name() const override { return "STM32F103 标准外设库（SPL / Keil）"; }
 
     bool match(const std::string& mcu) const override {
         std::string u = mcu;
@@ -1281,19 +1287,7 @@ public:
     }
 
     GeneratedProject generate(const ComponentSpec& spec) const override {
-        GeneratedProject out;
-        Cfg c = resolve_cfg(spec);
-        out.files["Core/Inc/mwb_config.h"] = gen_config_h(c);
-        out.files["Core/Inc/mwb_periph.h"] = gen_periph_h(c);
-        out.files["Core/Src/mwb_periph.c"] = gen_periph_c(c);
-        out.files["Core/Src/main.c"] = gen_main_c(c);
-        out.files["PROJECT.md"] = gen_project_md(c, spec);
-        out.summary = "已生成 STM32F1 组件工程：" + std::to_string(spec.components.size()) +
-                      " 个外设组件，逻辑 " + c.logic;
-        out.meta = json{{"platform", "stm32f1"}, {"logic", c.logic},
-                        {"components", (int)spec.components.size()},
-                        {"files", (int)out.files.size()}};
-        return out;
+        return spl_project(resolve_cfg(spec), spec);
     }
 };
 
@@ -1518,6 +1512,28 @@ GeneratedProject generate_from_spec(const ComponentSpec& spec) {    PlatformBack
         b->assign(copy, issues);
     }
     return b->generate(copy);
+}
+
+GeneratedProject generate_stm32_spl_template(const json& spec) {
+    Cfg cfg;
+    cfg.logic = "blink";
+    const auto params = spec.value("params", json::object());
+    cfg.period_ms = params.value("period_ms", 500);
+    cfg.threshold = params.value("threshold", 35.0);
+    for (const auto& a : spec.value("assigns", json::array())) {
+        std::string name = lower(a.value("name", ""));
+        const auto p = a.value("pin", "");
+        if (!pin_exists_on_chip(parse_pin(p))) return GeneratedProject{};
+        if (name == "led") { cfg.led = true; cfg.led_pin = p; cfg.led_active_low = (p == "PC13"); }
+        else if (name == "key") { cfg.key = true; cfg.key_pin = p; cfg.logic = "poll_toggle"; }
+        else if (name == "dht11") { cfg.dht = true; cfg.dht_pin = p; cfg.logic = "temperature_alarm"; }
+        else if (name == "buzzer") { cfg.buzzer = true; cfg.buzzer_pin = p; }
+    }
+    if (!cfg.led && !cfg.dht && !cfg.key) return GeneratedProject{};
+    ComponentSpec components;
+    components.params = params;
+    components.logic = cfg.logic;
+    return spl_project(cfg, components);
 }
 
 json assigns_from_spec(const ComponentSpec& spec) {

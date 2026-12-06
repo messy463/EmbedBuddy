@@ -9,6 +9,10 @@ const Editor = {
   loader: null,          // async (path) => content
   hintEl: null,
   cursorLine: 1,
+  openRequest: 0,
+  tabSize: 4,
+  fontSize: 13,
+  wrap: false,
 
   /* ---------------- 文件树 ---------------- */
   setTreeFiles(list, keepOpen) {
@@ -107,7 +111,8 @@ const Editor = {
 
   async open(path, content, silent) {
     if (!path) return;
-    if (!content && store.files.has(path)) content = store.files.get(path);
+    const request = ++this.openRequest;
+    if ((content === undefined || content === null) && store.files.has(path)) content = store.files.get(path);
     if (content === undefined || content === null) {
       if (store.files.has(path)) content = store.files.get(path);
       else if (this.loader) {
@@ -118,7 +123,9 @@ const Editor = {
       }
     }
     store.files.set(path, content);
+    if (request !== this.openRequest) return;
     if (!store.openTabs.includes(path)) store.openTabs.push(path);
+    if (store.activeFile !== path) this.cursorLine = 1;
     store.activeFile = path;
     this.renderTabs();
     this.renderContent(content);
@@ -132,25 +139,38 @@ const Editor = {
   renderContent(code) {
     const host = $('#editor');
     if (!host) return;
-    const lines = String(code).split('\n');
+    code = String(code).replace(/\r\n?/g, '\n');
+    const top = host.scrollTop, left = host.scrollLeft;
+    const lines = code.split('\n');
     const path = store.activeFile || '';
+    const language = this.language(path);
+    this.renderToolbar(path, code, language);
     const errLines = {}, warnLines = {};
     this.diags.forEach(d => {
       if (normalizePath(d.file) !== normalizePath(path)) return;
       if (!d.line) return;
       if (d.severity === 'warning') warnLines[d.line] = true; else errLines[d.line] = true;
     });
-    const gutter = lines.map((_, i) => {
+    const numberLines = lines.map((_, i) => {
       const n = i + 1;
       const cls = errLines[n] ? ' err' : (warnLines[n] ? ' warn' : '');
       return `<span class="ln${cls}">${n}</span>`;
-    }).join('');
-    const body = this.highlightC(code).split('\n').map((ln, i) => {
+    });
+    const highlighted = language === 'C' || language === 'C++' || language === 'Arduino'
+      ? this.highlightC(code) : esc(code);
+    const codeLines = highlighted.split('\n').map((ln, i) => {
       const n = i + 1;
       const cls = errLines[n] ? ' errline' : '';
       return `<span class="line${cls}" data-line="${n}">${ln || ' '}</span>`;
-    }).join('');
-    host.innerHTML = `<div class="code-wrap"><div class="gutter">${gutter}</div><pre class="code">${body}</pre></div>`;
+    });
+    host.classList.toggle('wrap-lines', this.wrap);
+    host.style.setProperty('--code-size', this.fontSize + 'px');
+    host.style.setProperty('--code-tabs', this.tabSize);
+    // A single table row per source line keeps gutter, wrapped code and diagnostics aligned.
+    host.innerHTML = `<div class="code-wrap" role="region" aria-label="${esc(path)} 源码"><table class="source-table"><tbody>` +
+      lines.map((_, i) => `<tr><td class="gutter">${numberLines[i]}</td><td class="code">${codeLines[i]}</td></tr>`).join('') + '</tbody></table></div>';
+    host.scrollTop = top;
+    host.scrollLeft = left;
     // 点击行号：定位并记录当前行（供 AI 讲解使用）
     $$('#editor .gutter .ln').forEach((g, i) => {
       g.onclick = () => { this.cursorLine = i + 1; this.markLine(i + 1); this.gotoLine(path, i + 1); };
@@ -161,6 +181,75 @@ const Editor = {
         if (n) { this.cursorLine = n; this.markLine(n); }
       };
     });
+  },
+
+  language(path) {
+    if (/\.ino$/i.test(path)) return 'Arduino';
+    if (/\.(cpp|cxx|cc|hpp|hxx)$/i.test(path)) return 'C++';
+    if (/\.(c|h)$/i.test(path)) return 'C';
+    if (/\.md$/i.test(path)) return 'Markdown';
+    if (/\.json$/i.test(path)) return 'JSON';
+    if (/\.(s|asm)$/i.test(path)) return '汇编';
+    return '文本';
+  },
+
+  renderToolbar(path, code, language) {
+    const bar = $('#code-toolbar');
+    if (!bar) return;
+    const task = store.task || {};
+    const spec = task.spec || {};
+    const target = language === 'Arduino' ? 'Arduino IDE · sketch'
+      : spec.code_framework === 'spl' ? 'STM32 标准外设库 · Keil'
+      : /stm32f10x\.h/.test(code) ? 'STM32 标准外设库 · Keil'
+      : /stm32\w*_hal\.h/.test(code) ? 'STM32 HAL · 保留原工程框架' : language;
+    const canExport = !!task.id && (task.has_zip || task.status === 'done' || task.status === 'archived');
+    bar.innerHTML = `<div class="code-meta"><b>${esc(language)}</b><span>${esc(target)}</span>` +
+      `<span>${code.split('\n').length} 行 · UTF-8 · ${this.tabSize} 列 Tab</span></div>` +
+      '<div class="code-actions">' +
+      `<button class="btn small ghost" id="code-wrap" aria-pressed="${this.wrap}" title="切换长行自动换行">${this.wrap ? '取消换行' : '自动换行'}</button>` +
+      '<button class="btn small ghost" id="code-smaller" aria-label="缩小代码字号">A−</button>' +
+      '<button class="btn small ghost" id="code-larger" aria-label="放大代码字号">A+</button>' +
+      '<button class="btn small" id="code-download">下载当前文件</button>' +
+      '<button class="btn small primary" id="code-copy">复制当前文件</button>' +
+      (canExport ? `<a class="btn small" href="/api/zip/${encodeURIComponent(task.id)}" title="导出独立源码文件和 Markdown 说明">导出工程 + .md</a>` : '') + '</div>';
+    bar.hidden = false;
+    $('#code-copy').onclick = async () => {
+      const button = $('#code-copy');
+      try {
+        await this.copyText(store.files.get(path) || '');
+        if (button && button.isConnected) button.textContent = '已复制 ✓';
+        toast('已复制 ' + path + '（不含行号）', 'ok');
+      } catch (e) { toast('复制失败：请选中源码后按 Ctrl+C', 'err'); }
+    };
+    $('#code-download').onclick = () => this.download(path, store.files.get(path) || '');
+    $('#code-wrap').onclick = () => { this.wrap = !this.wrap; this.renderContent(code); };
+    $('#code-smaller').onclick = () => { this.fontSize = Math.max(10, this.fontSize - 1); this.renderContent(code); };
+    $('#code-larger').onclick = () => { this.fontSize = Math.min(22, this.fontSize + 1); this.renderContent(code); };
+  },
+
+  async copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(String(text)); return; } catch (_) { /* use selection fallback */ }
+    }
+    const field = document.createElement('textarea');
+    field.value = String(text);
+    field.style.cssText = 'position:fixed;left:-9999px;top:0';
+    document.body.appendChild(field);
+    const active = document.activeElement;
+    try {
+      field.focus(); field.select();
+      if (!document.execCommand('copy')) throw new Error('copy unavailable');
+    } finally { field.remove(); if (active && active.focus) active.focus(); }
+  },
+
+  download(path, text) {
+    const url = URL.createObjectURL(new Blob([String(text)], { type: 'text/plain;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = path.split('/').pop();
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast('已导出 ' + path, 'ok');
   },
 
   markLine(n) {
@@ -181,6 +270,8 @@ const Editor = {
     if (!host) return;
     const hint = $('#center-hint');
     if (hint) hint.textContent = msg || '未打开文件';
+    const bar = $('#code-toolbar');
+    if (bar) { bar.hidden = true; bar.innerHTML = ''; }
     host.innerHTML = `<div class="editor-empty"><div class="empty-icon">⌘</div><p>${esc(msg || '未打开文件')}</p></div>`;
   },
 
@@ -197,6 +288,7 @@ const Editor = {
     const known = Array.from((store.treeFiles || new Map()).keys()).find(p => normalizePath(p) === target || p.endsWith(target));
     const path = known || file;
     this.open(path).then(() => {
+      this.cursorLine = Math.max(1, Number(line) || 1);
       const el = $(`#editor .line[data-line="${line}"]`);
       if (el) {
         el.classList.add('hl');
@@ -212,11 +304,16 @@ const Editor = {
   highlightC(code) {
     const KEYWORDS = new Set(('if else for while do return switch case break continue default ' +
       'static const volatile extern inline sizeof typedef struct union enum goto void ' +
-      'register unsigned signed short long').split(' '));
+      'register unsigned signed short long class public private protected virtual override ' +
+      'namespace using template typename auto new delete nullptr true false constexpr ' +
+      'alignas alignof restrict __IO __I __O __weak __irq __asm __inline').split(' '));
     const TYPES = new Set(('uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t ' +
       'size_t char int float double bool HAL_StatusTypeDef GPIO_InitTypeDef GPIO_PinState ' +
       'UART_HandleTypeDef TIM_HandleTypeDef RCC_OscInitTypeDef RCC_ClkInitTypeDef ' +
-      'TIM_OC_InitTypeDef TIM_Base_InitTypeDef IRQn_Type').split(' '));
+      'TIM_OC_InitTypeDef TIM_Base_InitTypeDef IRQn_Type FunctionalState BitAction ' +
+      'FlagStatus ITStatus ErrorStatus NVIC_InitTypeDef EXTI_InitTypeDef ' +
+      'USART_InitTypeDef TIM_TimeBaseInitTypeDef TIM_OCInitTypeDef ' +
+      'ADC_InitTypeDef DMA_InitTypeDef I2C_InitTypeDef SPI_InitTypeDef String byte boolean word').split(' '));
     let inBlock = false;
     const lines = String(code).split('\n');
     return lines.map(line => {
@@ -354,7 +451,7 @@ const Editor = {
     host.innerHTML = html;
     const cp = $('#diff-copy');
     if (cp) cp.onclick = () => {
-      navigator.clipboard.writeText(src).then(() => toast('Diff 已复制', 'ok')).catch(() => {});
+      this.copyText(src).then(() => toast('Diff 已复制', 'ok')).catch(() => toast('复制 Diff 失败', 'err'));
     };
   }
 };

@@ -327,3 +327,12 @@ node tests/studio_e2e.mjs              # 46 项：真实浏览器点击
 - 五个模块已稳定协同：**真实任务、真实编译、真实交付、真实异常处理**。
 - 课程六项硬性要求全部满足，并有可复现测试与截图。
 - 所有测试数据来自本机实际运行；未测试能力已在第 8 节明确列出，无伪造成功状态。
+# 2026-12-06 标准库与诊断升级验收补充
+
+- HTTP 生成/诊断/实际 ZIP 内容验收：`node tests/studio_upgrade_acceptance.cjs`，193 项通过、0 失败。覆盖 5 类 STM32 场景和 Arduino LED/DHT11、标准库无 HAL 混入、独立驱动、README/BUILD_STATUS、实际 ZIP 字节与文件内容。
+- 组件回归 `tests/test_periph.exe`：77/77；任务交付判定：21/21；核心 DAG：14/14；寄存器证据诊断和编辑器/流程回归通过。全部前端 JS 语法检查通过。
+- 四类 SPL 导出（LED、按键串口、定时器 PWM、DHT11 蜂鸣器）使用本机真实 Keil ARMCC5 编译/链接并生成 AXF/HEX，均为 0 错误、0 警告。实际候选程序经 HTTP 生成的 `task_277` 同样完成 Keil 构建，日志在 `output/task_277/project/Keil/release_verification.log`。
+- 未执行硬件烧录或真机验证。新生成源码的 `done` 表示源码/说明交付完成；自动验证结论单独保存，未链接时不会声称有可烧录 HEX。
+- 浏览器视觉验收未完成：Computer Use 的 Windows 运行时因 `CreateProcessWithLogonW failed: 1920` 无法启动。已完成 HTTP、DOM 模拟回归和真实编译验证，不能替代视觉确认。
+- 额外运行的旧 HAL/GCC 构建回归在当前环境仍有失败：绝对临时目录不可用，改为进程内相对临时目录后又遇到 GCC 链接器对中文工作路径的编码问题。此项未记为通过，日志 `output/hal_build_upgrade_regression.log`；旧 HAL 严格构建判定仍保留，没有为通过测试放宽条件。
+- 正式 `minibuddy.exe` 已更新并在 8080 启动，旧二进制备份在 `output/pre_spl_upgrade/minibuddy.exe`；原有配置未修改。

@@ -40,6 +40,8 @@ void add(std::vector<std::string>& out, const std::string& s) {
 TaskVerdict evaluate_task_success(const Task& task, const std::string& output_dir) {
     TaskVerdict v;
     std::vector<std::string> reasons;
+    const bool source_delivery = !task.project_mode && task.spec.is_object() &&
+                                 task.spec.value("delivery", "") == "source_export";
 
     // 1) 所有步骤必须有明确的成功状态；skipped 视为未完成
     for (const auto& s : task.steps) {
@@ -65,7 +67,7 @@ TaskVerdict evaluate_task_success(const Task& task, const std::string& output_di
 
     // 3) 编译结果必须真实成功；STM32 必须达到 artifacts
     const Step* compile = find_step(task, "compile_invoker");
-    if (compile && compile->status == "done") {
+    if (compile && compile->status == "done" && !source_delivery) {
         const json& d = compile->data;
         if (!d.is_object() || !d.value("success", false)) {
             std::string err = d.is_object() ? d.value("error", "") : "";
@@ -120,6 +122,21 @@ TaskVerdict evaluate_task_success(const Task& task, const std::string& output_di
     // 4) 交付文件必须真实存在
     if (!file_nonempty(output_dir + "/project.zip"))
         add(reasons, "工程 ZIP 不存在或为空");
+
+    if (source_delivery) {
+        const Step* assembled = find_step(task, "project_assemble");
+        bool has_source = false, has_guide = false;
+        if (assembled) for (const auto& f : assembled->files) {
+            const auto& name = f.first;
+            auto suffix = [&](const std::string& s) {
+                return name.size() >= s.size() && name.compare(name.size() - s.size(), s.size(), s) == 0;
+            };
+            if (suffix(".c") || suffix(".ino")) has_source |= file_nonempty(output_dir + "/project/" + name);
+            if (suffix("README.md")) has_guide |= file_nonempty(output_dir + "/project/" + name);
+        }
+        if (!has_source) add(reasons, "源码文件未导出");
+        if (!has_guide) add(reasons, "README.md 使用说明未导出");
+    }
 
     if (task.project_mode) {
         if (!file_nonempty(output_dir + "/diff.patch")) add(reasons, "修改 Diff 不存在");

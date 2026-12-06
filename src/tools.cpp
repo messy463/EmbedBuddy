@@ -36,6 +36,33 @@ static std::string replace_all(std::string s, const std::string& from, const std
     return s;
 }
 
+// 同一 GPIO 端口上的多个外设会让模板重复输出相同的时钟使能语句
+// （例如 DHT11 与蜂鸣器都落在 GPIOB），这里把完全相同的 __HAL_RCC_*_CLK_ENABLE(); 行去重，
+// 只保留首次出现的那一行，其余整行丢弃（不留下空行）。
+static std::string dedupe_clk_enable_lines(const std::string& code) {
+    std::istringstream in(code);
+    std::ostringstream out;
+    std::set<std::string> seen;
+    std::string line;
+    bool first = true;
+    while (std::getline(in, line)) {
+        if (!first) out << "\n";
+        first = false;
+        const size_t b = line.find_first_not_of(" \t\r");
+        const size_t e = line.find_last_not_of(" \t\r");
+        if (b != std::string::npos) {
+            const std::string core = line.substr(b, e - b + 1);
+            const bool is_clk = core.rfind("__HAL_RCC_", 0) == 0 &&
+                                core.size() > 12 &&
+                                core.compare(core.size() - 3, 3, "();") == 0;
+            if (is_clk && !seen.insert(core).second) continue;
+        }
+        out << line;
+    }
+    if (!code.empty() && code.back() == '\n') out << "\n";
+    return out.str();
+}
+
 static std::string html_escape(std::string s) {
     s = replace_all(std::move(s), "&", "&amp;");
     s = replace_all(std::move(s), "<", "&lt;");
@@ -527,7 +554,7 @@ private:
     static json find_assign(const json& spec, const std::string& name) {
         for (auto& a : spec.value("assigns", json::array()))
             if (a.value("name", "") == name) return a;
-        return json();
+        return json::object();
     }
 
     static void gen_arduino(ToolResult& r, const json& spec) {
@@ -546,7 +573,8 @@ private:
             std::string dht = std::to_string(arduino_pin(find_assign(spec, "DHT11").value("pin", "D2")));
             std::string buz = std::to_string(arduino_pin(find_assign(spec, "buzzer").value("pin", "D3")));
             double thresh = spec.value("params", json::object()).value("threshold", 35.0);
-            code = R"(#include <DHT.h>
+            code = R"(#include <Arduino.h>
+#include <DHT.h>
 
 #define DHTPIN   {{DHT}}
 #define DHTTYPE  DHT11
@@ -582,7 +610,9 @@ void loop() {
             r.output = "已生成 Arduino 工程源码：DHT11 温湿度采集 + 高温蜂鸣器报警";
         } else if (has_key) {
             std::string key_pin = std::to_string(arduino_pin(find_assign(spec, "key").value("pin", "D4")));
-            code = R"(const int LED_PIN = {{LED}};
+            code = R"(#include <Arduino.h>
+
+const int LED_PIN = {{LED}};
 const int KEY_PIN = {{KEY}};
 
 bool led_on = false;
@@ -609,7 +639,9 @@ void loop() {
             r.files.emplace_back("src/main.ino", code);
             r.output = "已生成 Arduino 工程源码：按键控制 LED（按下翻转，含消抖）";
         } else {
-            code = R"(const int LED_PIN = {{LED}};
+            code = R"(#include <Arduino.h>
+
+const int LED_PIN = {{LED}};
 
 void setup() {
     pinMode(LED_PIN, OUTPUT);
@@ -627,19 +659,23 @@ void loop() {
             r.files.emplace_back("src/main.ino", code);
             r.output = "已生成 Arduino 工程源码：LED 闪烁";
         }
+        // Arduino IDE requires the sketch filename to match its directory.
+        // Keep src/main.ino for the existing PlatformIO / build-engine path.
+        r.files.emplace_back("Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino", code);
+        r.data["framework"] = "arduino";
+        r.data["ide_entry"] = "Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino";
     }
 
     static void gen_stm32(ToolResult& r, const json& spec) {
-        json assigns = spec.value("assigns", json::array());
-        bool has_dht = false, has_key = false;
-        for (auto& a : assigns) {
-            std::string n = a.value("name", "");
-            if (n == "DHT11") has_dht = true;
-            if (n == "key") has_key = true;
+        auto project = generate_stm32_spl_template(spec);
+        if (project.files.empty()) {
+            r.ok = false;
+            r.error = "STM32 标准库模板生成失败，请检查 MCU、需求和引脚配置";
+            return;
         }
-        if (has_dht) gen_stm32_dht(r, spec);
-        else if (has_key) gen_stm32_key_led(r, spec);
-        else gen_stm32_led(r, spec);
+        for (const auto& f : project.files) r.files.emplace_back(f.first, f.second);
+        r.output = project.summary;
+        r.data = project.meta;
     }
 
     static void gen_stm32_led(ToolResult& r, const json& spec) {
@@ -696,6 +732,7 @@ void Error_Handler(void) { __disable_irq(); while (1) {} }
         main_c = replace_all(main_c, "{{LED_PIN}}", led.pin);
         main_c = replace_all(main_c, "{{LED_CLK}}", led.clk);
         main_c = replace_all(main_c, "{{MS}}", std::to_string(ms));
+        main_c = dedupe_clk_enable_lines(main_c);
         r.files.emplace_back("src/main.c", main_c);
         r.output = "已生成 STM32 HAL 工程源码：LED 闪烁";
     }
@@ -776,6 +813,7 @@ void Error_Handler(void) { __disable_irq(); while (1) {} }
         main_c = replace_all(main_c, "{{KEY_PORT}}", key.port);
         main_c = replace_all(main_c, "{{KEY_PIN}}", key.pin);
         main_c = replace_all(main_c, "{{KEY_CLK}}", key.clk);
+        main_c = dedupe_clk_enable_lines(main_c);
         r.files.emplace_back("src/main.c", main_c);
         r.output = "已生成 STM32 HAL 工程源码：按键控制 LED（按下翻转，含消抖）";
     }
@@ -939,6 +977,7 @@ void Error_Handler(void) { __disable_irq(); while (1) {} }
         main_c = replace_all(main_c, "{{THRESH}}", th.str());
         main_c = replace_all(main_c, "{{DHT_CLK}}", dht.clk);
         main_c = replace_all(main_c, "{{BZ_CLK}}", buz.clk);
+        main_c = dedupe_clk_enable_lines(main_c);
 
         r.files.emplace_back("src/main.c", main_c);
         r.files.emplace_back("src/dht11.h", dht_h);
@@ -953,42 +992,68 @@ void Error_Handler(void) { __disable_irq(); while (1) {} }
 class ProjectAssembleTool : public Tool {
 public:
     std::string name() const override { return "project_assemble"; }
-    std::string description() const override { return "组装 PlatformIO/HAL 工程目录结构"; }
+    std::string description() const override { return "组装 Keil 标准库 / Arduino IDE 工程、独立驱动和 Markdown 使用说明"; }
     ToolResult run(const json& args) override {
         ToolResult r;
         std::string platform = args.value("platform", "stm32");
         std::string mcu = args.value("mcu", "");
         json codefiles = args.value("codefiles", json::array());
 
-        std::string pio;
-        if (platform == "arduino") {
-            pio = "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\n";
-        } else if (platform == "esp32") {
-            pio = "[env:esp32dev]\nplatform = espressif32\nboard = esp32dev\nframework = arduino\n";
-        } else {
-            pio = "[env:bluepill_f103c8]\nplatform = ststm32\nboard = bluepill_f103c8\nframework = stm32cube\n";
-        }
-
-        std::vector<std::pair<std::string, std::string>> out;
-        out.emplace_back("platformio.ini", pio);
-        std::set<std::string> dirs;
+        std::map<std::string, std::string> out;
+        bool has_dht = false;
         for (auto& f : codefiles) {
-            std::string name = f["name"].get<std::string>();   // 如 src/main.c
+            std::string name = f["name"].get<std::string>();
             std::string content = f["content"].get<std::string>();
-            out.emplace_back(name, content);
-            size_t p = name.rfind('/');
-            if (p != std::string::npos) dirs.insert(name.substr(0, p));
+            if (content.find("#include <DHT.h>") != std::string::npos) has_dht = true;
+            out[name] = content;
         }
-
-        for (auto& [n, c] : out) r.files.emplace_back(n, c);
+        const bool arduino = platform == "arduino" || platform == "esp32";
+        if (platform == "arduino") {
+            out["platformio.ini"] = "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\nmonitor_speed = 115200\n";
+        } else if (platform == "esp32") {
+            out["platformio.ini"] = "[env:esp32dev]\nplatform = espressif32\nboard = esp32dev\nframework = arduino\nmonitor_speed = 115200\n";
+        }
+        if (arduino) {
+            if (has_dht) out["platformio.ini"] += "lib_deps =\n    adafruit/DHT sensor library\n    adafruit/Adafruit Unified Sensor\n";
+            if (out.count("src/main.ino")) out["Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino"] = out.at("src/main.ino");
+            std::string board = platform == "esp32" ? "ESP32 Dev Module（安装 Espressif ESP32 开发板包）" : "Arduino Uno（Arduino AVR Boards）";
+            out["README.md"] = "# Arduino IDE 可直接打开的工程\n\n"
+                "## 打开与上传\n\n1. 解压 ZIP，双击 `Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino`。"
+                "草图目录与 .ino 文件同名，可在 Arduino IDE 中直接打开。\n"
+                "2. 工具 → 开发板选择 **" + board + "**，然后选择实际串口。\n" +
+                (has_dht ? "3. 在库管理器安装 Adafruit 的 **DHT sensor library** 和 **Adafruit Unified Sensor**。\n" : "3. 本草图只使用 Arduino 核心 API，无额外第三方库。\n") +
+                "4. 点击“验证”检查编译，再点击“上传”。串口监视器设为 115200。\n\n"
+                "## 两种开发入口\n\n- Arduino IDE：`Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino`。\n"
+                "- PlatformIO：`platformio.ini` 与 `src/main.ino`。两份草图初始内容相同，后续请选择一个入口编辑。\n\n"
+                "## 接线与验证\n\n接线见 `wiring.md`；先核对板型、电压与引脚，再接 USB 上传。"
+                "生成源码不表示已在本机 Arduino IDE 编译，更不表示已上传到板子。真实验证状态见 `BUILD_STATUS.md`。\n";
+            out["project_manifest.json"] = json{{"framework", "arduino"}, {"mcu", mcu},
+                {"ide", "Arduino IDE"}, {"ide_entry", "Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino"},
+                {"libraries", has_dht ? json::array({"DHT sensor library", "Adafruit Unified Sensor"}) : json::array()}}.dump(2);
+        }
+        const json verification = args.value("verification", json::object());
+        std::string status = "# 本次生成的验证状态\n\n";
+        if (verification.is_object() && !verification.empty()) {
+            status += "- 检查结果：" + std::string(verification.value("success", false) ? "通过" : "未通过或环境依赖缺失") + "\n";
+            status += "- 验证等级：" + verification.value("level_label", verification.value("level", "未验证")) + "\n";
+            if (verification.contains("error") && verification["error"].is_string()) status += "- 说明：" + verification["error"].get<std::string>() + "\n";
+            status += "\n```json\n" + verification.dump(2) + "\n```\n";
+        } else status += "尚无自动构建结果。请按 README.md 在对应 IDE 编译，不能把源码导出视为编译或烧录成功。\n";
+        status += "\n本软件不会在导出操作中自动对真实板卡执行烧录。\n";
+        out["BUILD_STATUS.md"] = status;
+        std::set<std::string> dirs;
+        for (const auto& [name, content] : out) {
+            r.files.emplace_back(name, content);
+            const size_t slash = name.rfind('/');
+            if (slash != std::string::npos) dirs.insert(name.substr(0, slash));
+        }
         r.data["directories"] = dirs;
         r.data["platform"] = platform;
 
         std::ostringstream os;
-        os << "工程目录结构（" << (platform == "arduino" || platform == "esp32" ? "Arduino/PlatformIO" : "STM32 HAL/PlatformIO") << "）：\n";
-        os << "├─ platformio.ini\n";
+        os << "工程目录结构（" << (arduino ? "Arduino IDE / PlatformIO" : "STM32 SPL / Keil MDK") << "）：\n";
         for (auto& [n, c] : out) {
-            if (n != "platformio.ini") os << "├─ " << n << "\n";
+            os << "├─ " << n << "\n";
         }
         r.output = os.str();
         return r;
@@ -1065,12 +1130,33 @@ public:
             }
         }
 
+        // 只输出与本任务真实相关的外设提示：纯 LED 任务不该出现 DHT11 / 蜂鸣器 / 温度阈值的注意事项
+        bool has_buzzer = false, has_dht = false, has_motor = false;
+        for (auto& a : assigns) {
+            const std::string n = a.value("name", "");
+            if (n == "buzzer") has_buzzer = true;
+            else if (n == "DHT11") has_dht = true;
+            else if (n == "motor" || n == "fan" || n == "relay") has_motor = true;
+        }
+        if (spec.value("mode", "") == "component") {
+            for (const auto& c : spec.value("components", json::array())) {
+                if (!c.is_object()) continue;
+                const std::string id = c.value("id", c.value("name", ""));
+                if (id == "buzzer") has_buzzer = true;
+                else if (id == "dht11" || id == "DHT11") has_dht = true;
+                else if (id == "motor" || id == "fan" || id == "relay") has_motor = true;
+            }
+        }
+
         os << "\n## 注意事项\n\n";
         for (auto& n : board.value("notes", json::array()))
             os << "- " << n.get<std::string>() << "\n";
-        os << "- 蜂鸣器/电机等感性负载**不可直接接 GPIO**，须经三极管/MOSFET 驱动并加续流二极管。\n";
-        os << "- DHT11 上电后需稳定 1s 再读取，读取间隔建议 ≥1s。\n";
-        if (thresh > 0) os << "- 温度阈值 " << thresh << " ℃，超过则蜂鸣器报警。\n";
+        if (has_buzzer || has_motor)
+            os << "- 蜂鸣器/电机等感性负载**不可直接接 GPIO**，须经三极管/MOSFET 驱动并加续流二极管。\n";
+        if (has_dht)
+            os << "- DHT11 上电后需稳定 1s 再读取，读取间隔建议 ≥1s。\n";
+        if (has_dht && has_buzzer && thresh > 0)
+            os << "- 温度阈值 " << thresh << " ℃，超过则蜂鸣器报警。\n";
 
         std::string doc = os.str();
         auto diagrams = generate_diagrams(assigns, board, spec);

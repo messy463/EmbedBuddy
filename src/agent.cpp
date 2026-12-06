@@ -403,7 +403,8 @@ std::string Agent::project_file(const std::string& project_id, const std::string
     return "";
 }
 
-// 任务工作副本（output/<task>/work）文件列表：Studio 中「改工程」任务使用
+// 任务工作副本（output/<task>/work）文件列表：Studio 中「改工程」任务使用；
+// 生成类任务没有 work 副本，产物落在 output/<task>/project，这里一并作为可浏览工作区。
 json Agent::task_files(const std::string& task_id) {
     std::string dir = "output/" + task_id + "/work";
     std::string base = "work";
@@ -415,10 +416,14 @@ json Agent::task_files(const std::string& task_id) {
             auto it = tasks_.find(task_id);
             if (it != tasks_.end()) pid = it->second.project_id;
         }
-        if (!pid.empty() && fs::is_directory("output/" + pid + "/input", ec))
+        if (!pid.empty() && fs::is_directory("output/" + pid + "/input", ec)) {
             dir = "output/" + pid + "/input";
-        else
+        } else if (fs::is_directory("output/" + task_id + "/project", ec)) {
+            dir = "output/" + task_id + "/project";
+            base = "project";
+        } else {
             return json{{"error", "no work copy"}};
+        }
     }
     json files = json::array();
     for (const auto& rel : list_project_files(dir)) {
@@ -435,6 +440,7 @@ std::string Agent::task_file(const std::string& task_id, const std::string& rel,
     if (!project_path_ok(rel)) { err = "非法文件路径"; return ""; }
     std::vector<std::string> dirs;
     dirs.push_back("output/" + task_id + "/work");
+    dirs.push_back("output/" + task_id + "/project");
     {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = tasks_.find(task_id);
@@ -805,6 +811,10 @@ void Agent::understand(Task& task) {
     task.platform = board.value("platform", board.value("framework", "") == "arduino" ? "arduino" : "stm32");
     task.spec["mcu"] = task.mcu;
     task.spec["platform"] = task.platform;
+    // Generation delivers editable source independently of the installed compiler.
+    // Imported projects retain the stricter compile-before-success contract.
+    task.spec["delivery"] = "source_export";
+    task.spec["code_framework"] = task.platform == "stm32" ? "spl" : "arduino";
     auto feats = task.spec.value("features", json::array());
     if (feats.empty()) { feats = json::array({"led"}); task.spec["features"] = feats; }
     static const std::set<std::string> kAllowedFeatures = {
@@ -983,22 +993,22 @@ void Agent::build_fallback_dag(Task& task) {
     task.steps.clear();
     int id = 0;
 
-    Step s0; s0.id = id++; s0.tool = "require_parse"; s0.title = "需求解析"; s0.layer = 0;
+    Step s0; s0.id = id++; s0.tool = "require_parse"; s0.title = "确定功能、芯片与代码框架"; s0.layer = 0;
     task.steps.push_back(s0);
 
-    Step s1; s1.id = id++; s1.tool = "board_info_query"; s1.title = "查询板卡信息"; s1.layer = 1;
+    Step s1; s1.id = id++; s1.tool = "board_info_query"; s1.title = "确认板卡引脚与硬件约束"; s1.layer = 1;
     s1.args = {{"mcu", task.mcu}};
     task.steps.push_back(s1);
 
-    Step s2; s2.id = id++; s2.tool = "file_reader"; s2.title = "读取上传配置"; s2.layer = 1;
+    Step s2; s2.id = id++; s2.tool = "file_reader"; s2.title = "读取现有配置与开发参考"; s2.layer = 1;
     s2.args = {{"paths", json::array({"data/sample.ioc"})}};
     task.steps.push_back(s2);
 
-    Step s3; s3.id = id++; s3.tool = "pin_validate"; s3.title = "引脚冲突与风险校验"; s3.layer = 2;
+    Step s3; s3.id = id++; s3.tool = "pin_validate"; s3.title = "分配 GPIO、时钟、中断资源"; s3.layer = 2;
     s3.deps = {s1.id};
     task.steps.push_back(s3);
 
-    Step s4; s4.id = id++; s4.tool = "firmware_codegen"; s4.title = "生成固件代码"; s4.layer = 3;
+    Step s4; s4.id = id++; s4.tool = "firmware_codegen"; s4.title = "编写独立驱动、头文件与 main 业务"; s4.layer = 3;
     s4.deps = {s3.id};
     task.steps.push_back(s4);
 
@@ -1010,15 +1020,15 @@ void Agent::build_fallback_dag(Task& task) {
     s6.deps = {s3.id};
     task.steps.push_back(s6);
 
-    Step s7; s7.id = id++; s7.tool = "compile_invoker"; s7.title = "编译验证与自动修复"; s7.layer = 4;
+    Step s7; s7.id = id++; s7.tool = "compile_invoker"; s7.title = "检查目标平台编译与定位错误"; s7.layer = 4;
     s7.deps = {s4.id};
     task.steps.push_back(s7);
 
-    Step s8; s8.id = id++; s8.tool = "project_assemble"; s8.title = "组装工程目录"; s8.layer = 5;
+    Step s8; s8.id = id++; s8.tool = "project_assemble"; s8.title = "整理 IDE 工程、源码与使用说明"; s8.layer = 5;
     s8.deps = {s7.id, s5.id, s6.id};
     task.steps.push_back(s8);
 
-    Step s9; s9.id = id++; s9.tool = "file_writer"; s9.title = "写入沙箱并打包 ZIP"; s9.layer = 6;
+    Step s9; s9.id = id++; s9.tool = "file_writer"; s9.title = "导出代码文件和 Markdown 文档"; s9.layer = 6;
     s9.deps = {s8.id};
     task.steps.push_back(s9);
 
@@ -1171,6 +1181,15 @@ void Agent::run_step(Task& task, Step& step, json& ctx) {
         try { r = t->run(step.args); }
         catch (const std::exception& e) { r.ok = false; r.error = e.what(); }
 
+        if (step.tool == "compile_invoker" && !task.project_mode &&
+            task.spec.value("delivery", "") == "source_export" && !r.ok && r.data.is_object()) {
+            // The build report keeps success=false; only the source-delivery stage continues.
+            r.data["source_export"] = true;
+            r.data["delivery_note"] = "源码可导出；编译验证未通过，请在目标 IDE 中完成依赖配置和验证";
+            r.output += "\n源码交付继续：编译失败信息保留在验证报告中，不代表已经可烧录。";
+            r.ok = true;
+        }
+
         if (r.ok) {
             step.status = "done";
             step.output = r.output;
@@ -1233,6 +1252,7 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
         step.args["platform"] = task.platform;
         step.args["mcu"] = task.mcu;
         step.args["task_id"] = task.id;
+        step.args["source_export"] = !task.project_mode && task.spec.value("delivery", "") == "source_export";
         if (task.project_mode) {
             // 编译修改后的工作副本，使用受控 arm-direct 构建
             std::map<std::string, std::string> files =
@@ -1265,6 +1285,8 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
     } else if (step.tool == "project_assemble") {
         step.args["platform"] = task.platform;
         step.args["mcu"] = task.mcu;
+        step.args["spec"] = task.spec;
+        step.args["verification"] = ctx.value("compile_result", json::object());
         json codefiles = ctx.value("codefiles", json::array());
         for (auto& f : ctx.value("docfiles", json::array())) codefiles.push_back(f);
         for (auto& f : ctx.value("bomfiles", json::array())) codefiles.push_back(f);
@@ -1508,8 +1530,9 @@ void Agent::summarize(Task& task) {
         task.summary = "工程修改完成：修改 " + std::to_string(changed) +
                        " 个文件，交付物见 output/" + task.id + "/project.zip";
     } else {
-        task.summary = "已完成，共 " + std::to_string(task.steps.size()) +
-                       " 个步骤，成品见 output/" + task.id + "/project.zip";
+        task.summary = task.spec.value("delivery", "") == "source_export"
+            ? "源码与说明已导出：output/" + task.id + "/project.zip；请在 Keil / Arduino IDE 中完成目标板编译与烧录"
+            : "已完成，共 " + std::to_string(task.steps.size()) + " 个步骤，成品见 output/" + task.id + "/project.zip";
     }
 
     // 把真实构建验证结论写进任务摘要（等级如实标注，绝不夸大）
@@ -1525,7 +1548,8 @@ void Agent::summarize(Task& task) {
                 if (level == "artifacts") task.summary += "（ELF/HEX/BIN/MAP）";
             }
         }
-        if (s.data.is_object() && s.data.contains("flash") && s.data["flash"].is_object())
+        if (s.data.is_object() && s.data.contains("flash") && s.data["flash"].is_object() &&
+            s.data["flash"].value("used", 0LL) > 0)
             task.summary += "；Flash " + std::to_string(s.data["flash"].value("used", 0LL)) +
                             "B / RAM " + std::to_string(s.data.contains("ram")
                                 ? s.data["ram"].value("used", 0LL) : 0LL) + "B";
