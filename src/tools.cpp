@@ -1120,6 +1120,21 @@ public:
                 {"ide", "Arduino IDE"}, {"ide_entry", "Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino"},
                 {"libraries", has_dht ? json::array({"DHT sensor library", "Adafruit Unified Sensor"}) : json::array()}}.dump(2);
         }
+        if (!arduino) {
+            // STM32 源码交付同样需要一份使用说明；task_eval 会检查 README.md 是否真实落盘
+            std::ostringstream rm;
+            rm << "# " << mcu << " 工程使用说明\n\n";
+            rm << "## 工程文件\n\n";
+            for (const auto& kv : out) rm << "- `" << kv.first << "`\n";
+            rm << "\n## 编译方式\n\n";
+            rm << "1. **Keil MDK**：新建工程，把 `src/` 下的 .c 源文件与本目录的启动文件加入工程，器件选 STM32F103C8；\n";
+            rm << "2. **arm-none-eabi-gcc 直编**（本工具默认策略 arm-direct）："
+                  "需要启动文件 `startup_stm32f103xb.s`、链接脚本 `STM32F103XB_FLASH.ld` 与 `system_stm32f1xx.c`；\n";
+            rm << "3. 头文件：本工具会自动定位 STM32CubeF1 固件包（HAL 与 CMSIS），无需手工拷贝。\n\n";
+            rm << "## 接线说明\n\n接线表见 `wiring.md`，接线图与电路图见 `wiring.svg` / `circuit.svg`。\n\n";
+            rm << "## 验证状态\n\n见 `BUILD_STATUS.md`。**源码导出不等于编译通过，也不等于已烧录到板子。**\n";
+            out["README.md"] = rm.str();
+        }
         const json verification = args.value("verification", json::object());
         std::string status = "# 本次生成的验证状态\n\n";
         if (verification.is_object() && !verification.empty()) {

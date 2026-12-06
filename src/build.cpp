@@ -26,8 +26,50 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <vector>
 
 namespace mwb {
+
+// 选择一个「纯 ASCII 且可写」的临时目录注入给编译器。
+// 原因：gcc 的链接器 collect2 处理不了含中文等非 ASCII 字符的临时目录
+// （实测项目路径 C++大作业 会被转成 ???? 后报
+//  "Cannot create temporary file in ...: No such file or directory"），
+// 所以不能直接用项目下的构建目录做 TMP/TEMP。
+static std::wstring pick_ascii_temp_dir() {
+    auto ascii_only = [](const std::wstring& s) {
+        for (const wchar_t c : s) if (c > 127) return false;
+        return true;
+    };
+    auto writable = [](const std::wstring& s) {
+        if (s.empty()) return false;
+        const DWORD attr = GetFileAttributesW(s.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return false;
+        const std::wstring probe = s + L"\\~mwb_tmp_probe.tmp";
+        HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(h);
+        DeleteFileW(probe.c_str());
+        return true;
+    };
+
+    std::vector<std::wstring> cands;
+    wchar_t buf[MAX_PATH * 2] = {0};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH * 2);
+    if (n > 0 && n < MAX_PATH * 2) cands.push_back(std::wstring(buf, n) + L"\\Temp");
+    wchar_t win[MAX_PATH] = {0};
+    n = GetWindowsDirectoryW(win, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) cands.push_back(std::wstring(win, n) + L"\\Temp");
+    for (const wchar_t* key : {L"TEMP", L"TMP"}) {
+        wchar_t t[MAX_PATH * 2] = {0};
+        n = GetEnvironmentVariableW(key, t, MAX_PATH * 2);
+        if (n > 0 && n < MAX_PATH * 2) cands.push_back(std::wstring(t, n));
+    }
+    for (const auto& c : cands) if (ascii_only(c) && writable(c)) return c;
+    for (const auto& c : cands) if (writable(c)) return c;   // 没有纯 ASCII 的再退而求其次
+    return std::wstring();
+}
+
 
 namespace fs = std::filesystem;
 
@@ -271,11 +313,63 @@ ProcResult run_process(const std::string& exe,
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
 
+    // 子进程环境：显式注入可用的 TMP/TEMP。
+    // 父进程继承来的临时目录可能已失效（例如被回收的沙箱 temp、被清理的临时路径），
+    // 此时 gcc 会报 "Cannot create temporary file in ...: No such file or directory"，
+    // 与源码无关却让整个构建失败。这里统一把临时目录指到构建目录（保证存在且可写）。
+    std::wstring env_block;
+    {
+        std::wstring tmpdir = pick_ascii_temp_dir();
+        if (tmpdir.empty()) {
+            // 兜底：实在找不到可用的系统临时目录，就用构建目录（转成绝对路径）
+            tmpdir = wdir;
+            if (tmpdir.empty()) {
+                wchar_t buf[MAX_PATH] = {0};
+                const DWORD n = GetCurrentDirectoryW(MAX_PATH, buf);
+                if (n > 0 && n < MAX_PATH) tmpdir.assign(buf, n);
+            } else {
+                std::wstring full(MAX_PATH * 2, L'\0');
+                const DWORD n = GetFullPathNameW(tmpdir.c_str(), (DWORD)full.size(), &full[0], nullptr);
+                if (n > 0 && n < full.size()) tmpdir.assign(full.c_str(), n);
+            }
+        }
+        auto upper = [](wchar_t c) { return (c >= L'a' && c <= L'z') ? wchar_t(c - 32) : c; };
+        auto is_override = [&](const std::wstring& e) {
+            static const wchar_t* keys[] = {L"TMP=", L"TEMP=", L"TMPDIR="};
+            for (const wchar_t* k : keys) {
+                size_t n = 0;
+                while (k[n]) ++n;
+                if (e.size() < n) continue;
+                bool same = true;
+                for (size_t i = 0; i < n; ++i)
+                    if (upper(e[i]) != upper(k[i])) { same = false; break; }
+                if (same) return true;
+            }
+            return false;
+        };
+        if (wchar_t* cur = GetEnvironmentStringsW()) {
+            for (const wchar_t* p = cur; *p;) {
+                std::wstring entry(p);
+                p += entry.size() + 1;
+                if (is_override(entry)) continue;
+                env_block += entry;
+                env_block.push_back(L'\0');
+            }
+            FreeEnvironmentStringsW(cur);
+        }
+        if (!tmpdir.empty()) {
+            env_block += L"TMP=" + tmpdir;  env_block.push_back(L'\0');
+            env_block += L"TEMP=" + tmpdir; env_block.push_back(L'\0');
+            env_block += L"TMPDIR=" + tmpdir; env_block.push_back(L'\0');
+        }
+        env_block.push_back(L'\0');   // 环境块以双 null 结尾
+    }
+
     BOOL ok = CreateProcessW(wexe.c_str(),
                              cmdline.empty() ? nullptr : &cmdline[0],
                              nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW,
-                             nullptr,
+                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                             env_block.empty() ? nullptr : &env_block[0],
                              wdir.empty() ? nullptr : &wdir[0],
                              &si, &pi);
     if (!ok) {
