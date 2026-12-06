@@ -1,5 +1,6 @@
 #include "agent.h"
 #include "diagnostic.h"
+#include "fsapi.h"
 #include "llm.h"
 #include "library.h"
 #include "build.h"
@@ -746,6 +747,9 @@ int main() {
         bool ok = agent.revert_project(req.matches[1].str());
         res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
     });
+
+    // 本地文件夹读写 API（Studio 真 IDE：编辑器保存、文件树操作）
+    fsapi::register_routes(svr);
 
     std::cout << "MiniEmbedBuddy listening on http://localhost:" << port << std::endl;
     if (!svr.listen("127.0.0.1", port)) {
