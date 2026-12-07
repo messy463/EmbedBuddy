@@ -173,9 +173,23 @@ async function refreshConfig() {
   const pill = $('#llm-status');
   try {
     const cfg = await API.get('/api/config');
-    const on = cfg.enabled && cfg.has_key;
-    pill.innerHTML = `<i class="dot ${on ? '' : 'off'}"></i>${on ? (cfg.model + ' · 已连接') : '规则引擎'}`;
-    pill.title = cfg.enabled ? ('模型：' + cfg.model + (cfg.has_key ? '' : '（未配置 Key）')) : '未启用大模型';
+    store.online = !!cfg.online;
+    const localKey = (typeof localLlmKey === 'function') ? localLlmKey() : '';
+    const on = cfg.online ? !!localKey : (cfg.enabled && cfg.has_key);
+    pill.innerHTML = `<i class="dot ${on ? '' : 'off'}"></i>` +
+      (cfg.online
+        ? (localKey ? '自带 Key · 已配置' : '请填你的 Key')
+        : (on ? (cfg.model + ' · 已连接') : '规则引擎'));
+    pill.title = cfg.online
+      ? '线上版：Key 只存在你的浏览器，不会上传服务器'
+      : (cfg.enabled ? ('模型：' + cfg.model + (cfg.has_key ? '' : '（未配置 Key）')) : '未启用大模型');
+    // 线上模式关闭了本地文件 API，隐藏「打开文件夹」入口
+    const fb = $('#btn-open-folder');
+    if (fb) fb.style.display = cfg.online ? 'none' : '';
+    if (cfg.online && !localKey) {
+      const chip = $('#online-hint');
+      if (chip) chip.style.display = '';
+    }
   } catch (e) {
     pill.innerHTML = '<i class="dot warn"></i>配置未知';
   }
@@ -889,10 +903,11 @@ async function openLlmConfig() {
   openModal({
     title: '大模型 API 配置（OpenAI 兼容）',
     body: `
+      ${store.online ? '<p class="muted">线上版：Key 只保存在你自己的浏览器（localStorage），不会上传服务器，也不会写进服务器配置。</p>' : ''}
       <label>服务地址</label><input type="text" id="llm-host" value="${esc(cfg.host || 'https://api.deepseek.com')}">
       <label>接口路径</label><input type="text" id="llm-path" value="${esc(cfg.path || '/chat/completions')}">
       <label>模型</label><input type="text" id="llm-model" value="${esc(cfg.model || 'deepseek-chat')}">
-      <label>API Key（留空表示不修改）</label><input type="password" id="llm-key" placeholder="${cfg.has_key ? '已配置，留空保持不变' : '请输入 API Key'}">
+      <label>API Key${store.online ? '' : '（留空表示不修改）'}</label><input type="password" id="llm-key" value="${store.online ? esc((typeof localLlmKey === 'function' ? localLlmKey() : '')) : ''}" placeholder="${store.online ? '填写你自己的 API Key（如 sk-...）' : (cfg.has_key ? '已配置，留空保持不变' : '请输入 API Key')}">
       <div id="llm-test-result" style="margin-top:10px"></div>`,
     buttons: [
       { label: '关闭', cls: 'btn ghost' },
@@ -902,6 +917,11 @@ async function openLlmConfig() {
           const box = $('#llm-test-result');
           box.textContent = '测试中…';
           try {
+            // 线上模式：先把输入框里的 Key 临时存进 localStorage，测试请求才能带上它
+            if (store.online) {
+              const k = ($('#llm-key').value || '').trim();
+              if (k) { try { localStorage.setItem(LLM_KEY_STORAGE, k); } catch (e) {} }
+            }
             const r = await API.post('/api/llm/test');
             box.innerHTML = (r.ok ? '<span class="badge ok">✓ ' : '<span class="badge fail">✗ ') + esc(r.message) + '</span>';
           } catch (e) { box.innerHTML = '<span class="badge fail">✗ ' + esc(e.message) + '</span>'; }
@@ -911,13 +931,22 @@ async function openLlmConfig() {
         label: '保存', cls: 'btn primary', keepOpen: true,
         onClick: async () => {
           try {
+            const key = $('#llm-key').value.trim();
+            if (store.online) {
+              // 线上模式：只写浏览器本地，绝不发到服务器
+              if (!key) { toast('请填写你自己的 API Key', 'err'); return; }
+              try { localStorage.setItem(LLM_KEY_STORAGE, key); } catch (e) {}
+              toast('已保存到你的浏览器（不会上传服务器）', 'ok');
+              await refreshConfig();
+              closeModal();
+              return;
+            }
             const body = {
               host: $('#llm-host').value.trim(),
               path: $('#llm-path').value.trim(),
               model: $('#llm-model').value.trim(),
               enabled: true
             };
-            const key = $('#llm-key').value.trim();
             if (key) body.api_key = key;
             await API.post('/api/llm', body);
             toast('配置已保存', 'ok');

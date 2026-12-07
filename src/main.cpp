@@ -250,6 +250,9 @@ int main() {
         if (req.path.rfind("/api/", 0) != 0) return Result::Unhandled;
         std::string host = req.get_header_value("Host");
         for (char& c : host) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        // 线上模式（含隧道/反向代理）必须放行：此时 Host 是隧道域名，
+        // 而 /api/fs 已在线上模式关闭、服务端也不再接受 Key 写入，风险面已收敛。
+        if (online_mode()) return Result::Unhandled;
         const bool local_host = host == "127.0.0.1" + port_suffix || host == "localhost" + port_suffix ||
                                 (port == 80 && (host == "127.0.0.1" || host == "localhost"));
         // 浏览器的 Origin 省略默认的 80 端口。

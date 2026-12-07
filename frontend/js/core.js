@@ -6,8 +6,20 @@
 const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 
+const LLM_KEY_STORAGE = 'mwb-llm-key';
+
+// 线上模式：Key 只存在浏览器本地，随请求头透传给后端（不落盘、不进服务器 config.json）
+function localLlmKey() {
+  try { return localStorage.getItem(LLM_KEY_STORAGE) || ''; } catch (e) { return ''; }
+}
+
 const API = {
   async request(url, opts) {
+    opts = opts || {};
+    const key = localLlmKey();
+    if (key) {
+      opts.headers = Object.assign({}, opts.headers || {}, { 'X-LLM-Key': key });
+    }
     const res = await fetch(url, opts);
     const text = await res.text();
     let data = null;
@@ -48,6 +60,7 @@ const store = {
   projectId: null,
   projectBase: 'work',
   fsRoot: null,            // 当前绑定的本地工作区根目录（IDE 保存用）
+  online: false,           // 线上模式（服务端 MINIBUDDY_ONLINE=1）：Key 走浏览器、文件 API 关闭
   boundTaskId: null,       // 已把哪个任务的产物目录绑定成工作区
   files: new Map(),        // path -> content
   fileSizes: new Map(),
