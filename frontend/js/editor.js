@@ -17,7 +17,7 @@ const Editor = {
   /* ---------------- 文件树 ---------------- */
   setTreeFiles(list, keepOpen) {
     store.treeFiles = new Map();
-    (list || []).forEach(f => store.treeFiles.set(f.path, { size: f.size || 0, dir: !!f.dir }));
+    (list || []).forEach(f => store.treeFiles.set(f.path, { size: f.size || 0 }));
     this.renderTree();
     if (!keepOpen) {
       store.openTabs = [];
@@ -39,13 +39,12 @@ const Editor = {
     files.forEach(p => {
       const parts = p.split('/');
       let node = root;
-      const isDir = store.treeFiles.get(p).dir;
-      for (let i = 0; i < parts.length - (isDir ? 0 : 1); i++) {
+      for (let i = 0; i < parts.length - 1; i++) {
         const key = parts[i];
         if (!node.dirs.has(key)) node.dirs.set(key, { dirs: new Map(), files: [] });
         node = node.dirs.get(key);
       }
-      if (!isDir) node.files.push({ name: parts[parts.length - 1], path: p });
+      node.files.push({ name: parts[parts.length - 1], path: p });
     });
     const errFiles = new Set(this.diags.filter(d => d.severity !== 'warning' && d.file).map(d => normalizePath(d.file)));
     host.innerHTML = this.renderNode(root, '', 0, errFiles);
@@ -113,7 +112,6 @@ const Editor = {
   async open(path, content, silent) {
     if (!path) return;
     const request = ++this.openRequest;
-    const workspaceFiles = store.files;
     if ((content === undefined || content === null) && store.files.has(path)) content = store.files.get(path);
     if (content === undefined || content === null) {
       if (store.files.has(path)) content = store.files.get(path);
@@ -124,7 +122,6 @@ const Editor = {
         content = '';
       }
     }
-    if (workspaceFiles !== store.files) return;
     store.files.set(path, content);
     if (request !== this.openRequest) return;
     if (!store.openTabs.includes(path)) store.openTabs.push(path);
@@ -216,19 +213,15 @@ const Editor = {
       '<button class="btn small primary" id="code-copy">复制当前文件</button>' +
       (canExport ? `<a class="btn small" href="/api/zip/${encodeURIComponent(task.id)}" title="导出独立源码文件和 Markdown 说明">导出工程 + .md</a>` : '') + '</div>';
     bar.hidden = false;
-    const currentText = () => {
-      const model = typeof IDE !== 'undefined' && IDE.ready && IDE.models.get(path);
-      return model ? model.getValue() : store.files.get(path) || '';
-    };
     $('#code-copy').onclick = async () => {
       const button = $('#code-copy');
       try {
-        await this.copyText(currentText());
+        await this.copyText(store.files.get(path) || '');
         if (button && button.isConnected) button.textContent = '已复制 ✓';
         toast('已复制 ' + path + '（不含行号）', 'ok');
       } catch (e) { toast('复制失败：请选中源码后按 Ctrl+C', 'err'); }
     };
-    $('#code-download').onclick = () => this.download(path, currentText());
+    $('#code-download').onclick = () => this.download(path, store.files.get(path) || '');
     $('#code-wrap').onclick = () => { this.wrap = !this.wrap; this.renderContent(code); };
     $('#code-smaller').onclick = () => { this.fontSize = Math.max(10, this.fontSize - 1); this.renderContent(code); };
     $('#code-larger').onclick = () => { this.fontSize = Math.min(22, this.fontSize + 1); this.renderContent(code); };

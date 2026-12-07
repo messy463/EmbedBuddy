@@ -110,7 +110,7 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
   box-shadow: 0 0 18px rgba(56, 189, 248, .35);
 }
 .brand-text { line-height: 1.05; }
-.brand-text b { display: block; max-width: clamp(170px, 22vw, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; letter-spacing: .2px; }
+.brand-text b { font-size: 13.5px; letter-spacing: .2px; }
 .brand-text em { font-style: normal; font-size: 10.5px; color: var(--accent); margin-left: 5px; letter-spacing: 1.5px; text-transform: uppercase; }
 .top-actions { display: flex; align-items: center; gap: 8px; flex: 1; }
 .spacer { flex: 1; }
@@ -200,10 +200,7 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
 
 /* ================= 中间编辑区 ================= */
 .center { grid-area: center; background: var(--panel); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.center-tabs { display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--border); padding: 0 8px; height: 38px; background: var(--panel-2); overflow-x: auto; }
-.center-tabs button, .pane-head button { flex-shrink: 0; white-space: nowrap; }
-#center-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#generation-status { padding: 10px 16px; color: var(--accent); overflow-wrap: anywhere; border-bottom: 1px solid var(--border); }
+.center-tabs { display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--border); padding: 0 8px; height: 38px; background: var(--panel-2); }
 .center-tabs button {
   background: transparent; border: none; border-bottom: 2px solid transparent;
   color: var(--text-3); padding: 10px 12px 8px; cursor: pointer; font-size: 12.5px;
@@ -457,7 +454,7 @@ table.tbl tr:hover td { background: var(--panel-3); }
 }
 .modal-body input:focus, .modal-body textarea:focus, .modal-body select:focus { border-color: var(--accent); }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 16px 14px; }
-.modal .close { margin-left: auto; padding: 3px 7px; background: transparent; border: 0; cursor: pointer; color: var(--text-3); }
+.modal .close { margin-left: auto; cursor: pointer; color: var(--text-3); }
 .modal .close:hover { color: var(--red); }
 .result-list { display: flex; flex-direction: column; gap: 6px; }
 .result-list .row { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: var(--panel-2); }
@@ -499,15 +496,7 @@ table.tbl tr:hover td { background: var(--panel-3); }
   .brand-text em { display: none; }
   .term-body { font-size: 11px; }
 }
-@media (min-width: 1081px) { #btn-sidebar { display: none; } }
-@media (max-width: 660px) {
-  .topbar { gap: 5px; padding-inline: 5px; }
-  .brand-text, #build-status { display: none; }
-  .top-actions { gap: 4px; }
-  .top-actions .btn { padding-inline: 6px; white-space: nowrap; }
-  .top-actions #llm-status { max-width: 100px; overflow: hidden; white-space: nowrap; }
-}
-@media (max-width: 440px) { .top-actions #llm-status { display: none; } }
+#btn-sidebar { display: none; }
 
 /* 成品区：接线图 / 电路图 */
 .diagram-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
@@ -559,7 +548,6 @@ table.tbl tr:hover td { background: var(--panel-3); }
 }
 .ip-list { flex: 1; overflow: auto; padding: 6px 8px; }
 .ip-item {
-  display: block; width: 100%; text-align: left; color: var(--text); background: transparent; border: 0;
   padding: 7px 10px; border-radius: 7px; cursor: pointer; font-size: 13px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }

@@ -6,20 +6,8 @@
 const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 
-const LLM_KEY_STORAGE = 'mwb-llm-key';
-
-// 线上模式：Key 只存在浏览器本地，随请求头透传给后端（不落盘、不进服务器 config.json）
-function localLlmKey() {
-  try { return localStorage.getItem(LLM_KEY_STORAGE) || ''; } catch (e) { return ''; }
-}
-
 const API = {
   async request(url, opts) {
-    opts = opts || {};
-    const key = localLlmKey();
-    if (key) {
-      opts.headers = Object.assign({}, opts.headers || {}, { 'X-LLM-Key': key });
-    }
     const res = await fetch(url, opts);
     const text = await res.text();
     let data = null;
@@ -60,7 +48,6 @@ const store = {
   projectId: null,
   projectBase: 'work',
   fsRoot: null,            // 当前绑定的本地工作区根目录（IDE 保存用）
-  online: false,           // 线上模式（服务端 MINIBUDDY_ONLINE=1）：Key 走浏览器、文件 API 关闭
   boundTaskId: null,       // 已把哪个任务的产物目录绑定成工作区
   files: new Map(),        // path -> content
   fileSizes: new Map(),
@@ -145,14 +132,11 @@ function logConsole(text, cls) {
 /* ---------------- 模态框 ---------------- */
 function openModal(opt) {
   const mask = $('#modal');
-  if (mask.classList.contains('show') && mask.beforeClose && mask.beforeClose() === false) return null;
-  if (!mask.classList.contains('show')) mask.opener = document.activeElement;
-  mask.beforeClose = opt.beforeClose;
   mask.innerHTML = `
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal" role="dialog">
       <div class="modal-head">
-        <h3 id="modal-title">${esc(opt.title || '')}</h3>
-        <button type="button" class="close" id="modal-close" aria-label="关闭对话框">✕</button>
+        <h3>${esc(opt.title || '')}</h3>
+        <span class="close" id="modal-close">✕</span>
       </div>
       <div class="modal-body">${opt.body || ''}</div>
       <div class="modal-foot" id="modal-foot"></div>
@@ -169,39 +153,15 @@ function openModal(opt) {
   mask.classList.add('show');
   mask.onclick = e => { if (e.target === mask) closeModal(); };
   if (opt.onMount) opt.onMount(mask);
-  if (!mask.contains(document.activeElement)) $('#modal-close').focus();
   return mask;
 }
 
 function closeModal() {
   const mask = $('#modal');
-  if (!mask.classList.contains('show')) return true;
-  if (mask.beforeClose && mask.beforeClose() === false) return false;
   mask.classList.remove('show');
   mask.innerHTML = '';
-  mask.beforeClose = null;
-  if (mask.opener && mask.opener.isConnected) mask.opener.focus();
-  mask.opener = null;
-  return true;
 }
 
 document.addEventListener('keydown', e => {
-  const mask = $('#modal');
-  if ($('#ide-picker')) return;
-  if (!mask || !mask.classList.contains('show')) return;
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    closeModal();
-  } else if (e.key === 'Tab') {
-    const controls = $$('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]', mask)
-      .filter(el => el.tabIndex >= 0 && el.getClientRects().length);
-    const first = controls[0], last = controls[controls.length - 1];
-    if (first && e.shiftKey && (document.activeElement === first || !mask.contains(document.activeElement))) {
-      e.preventDefault();
-      last.focus();
-    } else if (first && !e.shiftKey && (document.activeElement === last || !mask.contains(document.activeElement))) {
-      e.preventDefault();
-      first.focus();
-    }
-  }
+  if (e.key === 'Escape') closeModal();
 });

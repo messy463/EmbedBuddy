@@ -29,8 +29,12 @@ const Agent = {
     });
     const sel = $('#project-select');
     if (sel) {
-      sel.onchange = async () => {
-        if (sel.value && !await loadProject(sel.value)) sel.value = store.projectId || '';
+      sel.onchange = () => {
+        store.projectId = sel.value || null;
+        if (store.projectId) {
+          Agent.add('system', '已选择工程 ' + store.projectId + '，可直接描述修改需求。');
+          loadProject(store.projectId);
+        }
       };
     }
     this.setMode('generate');
@@ -63,9 +67,8 @@ const Agent = {
   },
 
   add(role, text, opts) {
-    this.messages.push({ role, text: String(text || ''), time: Date.now(), html: opts && opts.html, task_id:this.taskId });
+    this.messages.push({ role, text: String(text || ''), time: Date.now(), html: opts && opts.html });
     this.render();
-    if (typeof Conversations !== 'undefined') Conversations.capture();
   },
 
   render() {
@@ -94,33 +97,20 @@ const Agent = {
     const text = (ta.value || '').trim();
     if (!text) { toast('请输入需求描述', 'err'); ta.focus(); return; }
     if (store.busy) { toast('当前任务仍在执行，请稍候或取消任务', 'err'); return; }
-    if (typeof IDE !== 'undefined' && IDE.dirty.size) { toast('请先保存已修改的文件，再提交开发任务', 'err'); return; }
     if (store.mode === 'modify' && !store.projectId) {
-      toast('请先在顶部打开工程，并选择要修改的工程', 'err');
+      toast('请先在左侧「导入工程」并选择要修改的工程', 'err');
       return;
     }
     this.add('user', text);
     ta.value = '';
     try {
       let res;
-      const destination = store.fsRoot;
       if (store.mode === 'generate') {
-        res = await API.post('/api/task', { input: text, conversation:Conversations.plain(this.messages).slice(0,-1).slice(-16) });
+        res = await API.post('/api/task', { input: text });
       } else {
-        let projectId = store.projectId;
-        if (projectId.startsWith('local:')) {
-          const item = IDE.recent().find(p => p.project_id === projectId);
-          if (!item) throw new Error('请重新选择本地工程文件夹');
-          const snapshot = await API.post('/api/project/import', { path: item.path });
-          projectId = snapshot.project_id;
-        }
-        res = await API.post('/api/project/' + projectId + '/task', { instruction: text });
+        res = await API.post('/api/project/' + store.projectId + '/task', { instruction: text });
       }
       this.resetTask();
-      this.taskId = res.task_id;
-      const lastUser = this.messages.filter(m => m.role === 'user').slice(-1)[0];
-      if (lastUser) lastUser.task_id = res.task_id;
-      if (destination) ProjectDelivery.roots.set(res.task_id,destination);
       this.add('agent', '已创建任务 <b>' + shortId(res.task_id) + '</b>，开始' +
         (store.mode === 'generate' ? '解析需求并生成工程…' : '扫描工程并生成修改计划…'), { html: true });
       startTask(res.task_id);
