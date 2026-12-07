@@ -1,6 +1,6 @@
 @echo off
 title MiniEmbedBuddy LOCAL - keep this window open
-cd /d C:\mwb
+cd /d "%~dp0"
 set MINIBUDDY_ONLINE=
 
 taskkill /IM minibuddy.exe /F >nul 2>&1
