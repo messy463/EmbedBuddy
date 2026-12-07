@@ -18,6 +18,32 @@ const IDE = {
   meta: new Map(),         // 相对路径 -> { mtime }
   dirty: new Set(),        // 有未保存改动的相对路径
   pickerPath: '',
+  workspaceVersion: 0,
+  models: new Map(),
+
+  mayLeave() {
+    return !this.dirty.size || confirm('工程中有 ' + this.dirty.size + ' 个文件尚未保存。放弃这些修改并切换吗？');
+  },
+
+  recent() {
+    try { return JSON.parse(localStorage.getItem('mwb-local-projects') || '[]').filter(p => typeof p.path === 'string' && p.project_id === 'local:' + p.path); }
+    catch (_) { return []; }
+  },
+
+  remember(path, count) {
+    const item = { project_id: 'local:' + path, path, name: path.split(/[\\/]/).filter(Boolean).pop() || path, files: count };
+    const recent = [item, ...this.recent().filter(p => p.project_id !== item.project_id)].slice(0, 12);
+    try { localStorage.setItem('mwb-local-projects', JSON.stringify(recent)); } catch (_) { /* session only */ }
+    return item;
+  },
+
+  resetModels() {
+    ++Editor.openRequest;
+    if (this.editor) this.editor.setModel(null);
+    for (const model of this.models.values()) model.dispose();
+    this.models.clear();
+    this.dirty.clear();
+  },
 
   /* ---------------- 启动 ---------------- */
   boot() {
@@ -41,6 +67,7 @@ const IDE = {
           this.mount();
           this.patch();
           this.ready = true;
+          if (store.activeFile && store.files.has(store.activeFile)) this.show(store.files.get(store.activeFile));
         } catch (e) {
           console.error('[IDE] Monaco 初始化失败', e);
           resolve(false);
@@ -86,7 +113,7 @@ const IDE = {
     });
     this.editor.onDidChangeModelContent(() => {
       const path = store.activeFile;
-      if (!path) return;
+      if (!path || this.models.get(path) !== this.editor.getModel()) return;
       if (this.editor.getValue() !== (store.files.get(path) || '')) this.dirty.add(path);
       else this.dirty.delete(path);
       Editor.renderTabs();
@@ -136,16 +163,20 @@ const IDE = {
     Editor.closeTab = function (path) {
       if (self.dirty.has(path) && !confirm('「' + path + '」有未保存的修改，仍要关闭吗？')) return;
       self.dirty.delete(path);
+      const model = self.models.get(path);
+      if (model) { self.models.delete(path); model.dispose(); }
+      if (store.fsRoot) { store.files.delete(path); self.meta.delete(path); }
       rawClose(path);
     };
     // 4) 文件树右键菜单
     const rawTree = Editor.renderTree.bind(Editor);
     Editor.renderTree = function () {
       rawTree();
-      $$('#file-tree .row.file').forEach(row => {
+      $$('#file-tree .row').forEach(row => {
         row.oncontextmenu = ev => {
+          if (!store.fsRoot) return;
           ev.preventDefault();
-          self.contextMenu(ev.clientX, ev.clientY, row.dataset.path);
+          self.contextMenu(ev.clientX, ev.clientY, row.dataset.path || row.dataset.dir);
         };
       });
     };
@@ -200,12 +231,13 @@ const IDE = {
     if (ov) ov.style.display = 'none';
     const path = store.activeFile || '';
     const desired = String(code == null ? '' : code).replace(/\r\n?/g, '\n');
-    const uri = this.monaco.Uri.parse('inmemory://mwb/' + encodeURI(path));
-    let model = this.monaco.editor.getModel(uri);
-    if (!model) model = this.monaco.editor.createModel(desired, this.mapLanguage(path), uri);
+    let model = this.models.get(path);
+    if (!model) {
+      model = this.monaco.editor.createModel(desired, this.mapLanguage(path));
+      this.models.set(path, model);
+    }
     if (this.editor.getModel() !== model) this.editor.setModel(model);
-    // 已保存到磁盘的内容同步到 store，供工具栏/AI 讲解读取
-    store.files.set(path, model.getValue());
+    this.editor.updateOptions({ fontSize: Editor.fontSize, wordWrap: Editor.wrap ? 'on' : 'off' });
     if (typeof Editor.renderToolbar === 'function') {
       try { Editor.renderToolbar(path, model.getValue(), Editor.language(path)); } catch (e) { /* 工具栏非关键 */ }
     }
@@ -217,11 +249,13 @@ const IDE = {
   /* ---------------- 保存 ---------------- */
   async save() {
     const path = store.activeFile;
-    if (!path || !this.ready) return;
-    const content = this.editor.getValue();
+    if (!path || !this.ready) { toast('请先打开可编辑的文本文件', 'err'); return; }
+    const model = this.models.get(path);
+    if (!model || this.editor.getModel() !== model) return;
+    const content = model.getValue();
     const root = store.fsRoot;
-    store.files.set(path, content);
     if (!root) {
+      store.files.set(path, content);
       this.dirty.delete(path);
       Editor.renderTabs();
       toast('已保存到当前会话（未绑定本地目录）', 'ok');
@@ -229,21 +263,24 @@ const IDE = {
     }
     const abs = this.absOf(path);
     const meta = this.meta.get(path) || {};
-    try {
-      const r = await API.post('/api/fs/write', { root: root, path: abs, content: content, mtime: meta.mtime });
-      this.meta.set(path, { mtime: r.mtime });
-      this.dirty.delete(path);
+    if (!meta.revision) { toast('请关闭并重新打开文件，再保存到磁盘', 'err'); return; }
+    const version = this.workspaceVersion;
+    const output = (meta.bom ? '\uFEFF' : '') + (meta.crlf ? content.replace(/\r?\n/g, '\r\n') : content);
+    const saved = r => {
+      if (this.workspaceVersion !== version || this.models.get(path) !== model) return;
+      this.meta.set(path, { ...meta, mtime: r.mtime, revision: r.revision });
+      store.files.set(path, content);
+      if (model.getValue() === content) this.dirty.delete(path);
       Editor.renderTabs();
       toast('已保存 ' + path, 'ok');
+    };
+    try {
+      saved(await API.post('/api/fs/write', { root, path: abs, content: output, revision: meta.revision }));
     } catch (e) {
       if (e.status === 409) {
         if (!confirm('文件已被其它程序修改：\n' + path + '\n\n用编辑器里的内容覆盖磁盘吗？')) return;
         try {
-          const r2 = await API.post('/api/fs/write', { root: root, path: abs, content: content });
-          this.meta.set(path, { mtime: r2.mtime });
-          this.dirty.delete(path);
-          Editor.renderTabs();
-          toast('已强制保存 ' + path, 'ok');
+          saved(await API.post('/api/fs/write', { root, path: abs, content: output }));
         } catch (e2) { toast('保存失败：' + e2.message, 'err'); }
       } else {
         toast('保存失败：' + e.message, 'err');
@@ -255,12 +292,14 @@ const IDE = {
     const hit = this.fileMap.get(rel);
     if (hit) return hit;
     const root = store.fsRoot || '';
-    return root.replace(/[\\/]+$/, '') + '\\' + String(rel).replace(/\//g, '\\');
+    return root.replace(/[\\/]+$/, '') + '/' + String(rel).replace(/\\/g, '/');
   },
 
   // 解除「任务产物绑定磁盘」：切到导入工程 / 改工程任务时必须调用，
   // 否则读文件会继续走上一个任务的工作区根目录，导致「文件不存在」
   unbindDisk() {
+    ++this.workspaceVersion;
+    this.resetModels();
     store.fsRoot = null;
     store.boundTaskId = null;
     this.fileMap.clear();
@@ -269,20 +308,38 @@ const IDE = {
   },
 
   /* ---------------- 打开本地文件夹 ---------------- */
-  async openFolder(abs) {
-    abs = String(abs || '').replace(/[\\/]+$/, '');
-    if (!abs) return;
-    store.fsRoot = abs;
-    this.fileMap.clear();
-    this.meta.clear();
-    this.dirty.clear();
+  async openFolder(abs, options = {}) {
+    if (!abs || (!options.checked && !this.mayLeave())) return false;
+    const version = ++this.workspaceVersion;
+    const map = new Map();
     const list = [];
     try {
-      await this.walk(abs, '', list, 0);
+      const root = await API.get('/api/fs/list?path=' + encodeURIComponent(abs));
+      abs = root.path;
+      await this.walk(root, '', list, map, 0);
     } catch (e) {
       toast('读取目录失败：' + e.message, 'err');
-      store.fsRoot = null;
-      return;
+      return false;
+    }
+    if (version !== this.workspaceVersion) return false;
+    this.resetModels();
+    store.fsRoot = abs;
+    this.fileMap = map;
+    this.meta.clear();
+    if (!options.task) {
+      clearPoll();
+      store.task = null;
+      store.taskId = null;
+      store.boundTaskId = null;
+      const project = options.project || this.remember(abs, list.filter(f => !f.dir).length);
+      store.projectId = project.project_id;
+      history.replaceState(null, '', '#project=' + encodeURIComponent(project.project_id));
+      Agent.setMode('modify');
+      $$('#agent-mode button').forEach(b => b.classList.toggle('active', b.dataset.mode === 'modify'));
+      refreshWorkspace();
+      setTaskBadge(project.name || abs, '');
+      $('#btn-cancel-task').style.display = 'none';
+      $('#btn-open-zip').style.display = 'none';
     }
     Editor.diags = [];
     Editor.loader = p => this.loadFromDisk(p);
@@ -292,43 +349,57 @@ const IDE = {
     Editor.setTreeFiles(list);
     Editor.renderTabs();
     switchTab && switchTab('code');
-    toast('已打开文件夹：' + abs + '（' + list.length + ' 个文件）', 'ok');
+    const files = list.filter(f => !f.dir);
+    const first = options.entry || (files.find(f => /(^|\/)main\.(c|cpp)$/i.test(f.path) || /\.ino$/i.test(f.path)) || files.find(f => /readme\.md$/i.test(f.path)) || {}).path;
+    if (first) await Editor.open(first);
+    else Editor.showEmpty(files.length ? '从左侧选择文件' : '空工程已打开。点击文件树上的「新建文件」开始编写代码。');
+    toast('已打开 ' + abs, 'ok');
+    return true;
   },
 
-  async walk(abs, rel, out, depth) {
-    if (depth > 6 || out.length > 3000) return;
-    const data = await API.get('/api/fs/list?path=' + encodeURIComponent(abs));
+  async walk(data, rel, out, map, depth) {
+    if (depth > 32 || data.truncated) throw new Error('目录层级或文件数量过多，请选择更具体的工程目录');
     for (const e of (data.entries || [])) {
       const name = e.name;
       if (!name) continue;
-      if (name === '.git' || name === '.mwb-trash' || name === 'node_modules') continue;
+      if (e.link || name === '.git' || name === '.mwb-trash' || name === 'node_modules') continue;
       const childRel = rel ? rel + '/' + name : name;
-      if (e.dir) await this.walk(e.path, childRel, out, depth + 1);
-      else {
-        out.push({ path: childRel, size: e.size || 0 });
-        this.fileMap.set(childRel, e.path);
-      }
+      if (out.length >= 10000) throw new Error('工程超过 10000 个条目，请选择更具体的目录');
+      out.push({ path: childRel, size: e.size || 0, dir: !!e.dir });
+      map.set(childRel, e.path);
+      if (e.dir) await this.walk(await API.get('/api/fs/list?path=' + encodeURIComponent(e.path)), childRel, out, map, depth + 1);
     }
+  },
+
+  async refreshTree() {
+    const root = store.fsRoot, version = this.workspaceVersion;
+    if (!root) return;
+    const list = [], map = new Map();
+    const data = await API.get('/api/fs/list?path=' + encodeURIComponent(root));
+    await this.walk(data, '', list, map, 0);
+    if (version !== this.workspaceVersion) return;
+    this.fileMap = map;
+    Editor.setTreeFiles(list, true);
   },
 
   async loadFromDisk(rel) {
     const abs = this.absOf(rel);
-    let data;
-    try {
-      data = await API.get('/api/fs/read?path=' + encodeURIComponent(abs));
-    } catch (e) {
-      // 该文件不在当前绑定的工作区里（例如树已经切到导入工程），退回常规读取通道
-      if (typeof loadFileContent === 'function') return loadFileContent(rel);
-      throw e;
-    }
-    this.meta.set(rel, { mtime: data.mtime });
-    if (data.binary) return '/* 二进制文件，无法以文本方式编辑 */';
-    if (data.truncated) toast('文件超过 4MB，已截断显示', 'err');
-    return data.content == null ? '' : data.content;
+    const version = this.workspaceVersion;
+    const data = await API.get('/api/fs/read?path=' + encodeURIComponent(abs));
+    if (version !== this.workspaceVersion) throw new Error('已切换工程');
+    if (data.binary || data.encoding_error || data.truncated)
+      throw new Error('编辑器支持 4 MB 以内的 UTF-8 文本文件');
+    let content = data.content || '';
+    const bom = content.startsWith('\uFEFF'), crlf = content.includes('\r\n');
+    this.meta.set(rel, { mtime: data.mtime, revision: data.revision, bom, crlf });
+    return content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   },
 
   /* ---------------- 文件夹选择器 ---------------- */
-  async openFolderDialog() {
+  async openFolderDialog(onSelect, title) {
+    this.pickerOpener = document.activeElement;
+    this.pickerSelect = onSelect || (p => this.openFolder(p));
+    this.pickerTitle = title || '打开本地工程文件夹';
     let cur = this.pickerPath || (store.fsRoot || '');
     if (!cur) {
       try {
@@ -352,16 +423,19 @@ const IDE = {
     const mask = document.createElement('div');
     mask.id = 'ide-picker';
     mask.className = 'ide-picker-mask';
+    mask.setAttribute('role', 'dialog');
+    mask.setAttribute('aria-modal', 'true');
+    mask.setAttribute('aria-label', this.pickerTitle);
     const dirs = data ? (data.entries || []).filter(e => e.dir) : [];
     const parent = data ? (data.parent || '') : '';
     mask.innerHTML =
       '<div class="ide-picker">' +
-        '<div class="ip-head">选择本地文件夹</div>' +
+        '<div class="ip-head">' + esc(this.pickerTitle) + '</div>' +
         '<div class="ip-path"><input id="ip-input" spellcheck="false" value="' + esc(path) + '"></div>' +
         '<div class="ip-list">' +
-          (parent ? '<div class="ip-item" data-go="' + esc(parent) + '">⬆ 上一级</div>' : '') +
+          (path ? '<button class="ip-item" data-go="' + esc(parent === path ? '' : parent) + '">⬆ 上一级</button>' : '') +
           (err ? '<div class="ip-err">' + esc(err) + '</div>' : '') +
-          dirs.map(d => '<div class="ip-item" data-go="' + esc(d.path) + '">📁 ' + esc(d.name) + '</div>').join('') +
+          dirs.map(d => '<button class="ip-item" data-go="' + esc(d.path) + '">📁 ' + esc(d.name) + '</button>').join('') +
           (!err && !dirs.length ? '<div class="ip-empty">该目录下没有子文件夹</div>' : '') +
         '</div>' +
         '<div class="ip-foot">' +
@@ -372,16 +446,26 @@ const IDE = {
         '</div>' +
       '</div>';
     document.body.appendChild(mask);
+    const dismiss = () => { mask.remove(); this.pickerOpener?.focus(); };
     const go = p => { this.pickerPath = p; this.renderPicker(); };
     $$('#ide-picker .ip-item').forEach(el => { el.onclick = () => go(el.dataset.go); });
-    $('#ip-cancel').onclick = () => mask.remove();
-    mask.onclick = e => { if (e.target === mask) mask.remove(); };
+    $('#ip-cancel').onclick = dismiss;
+    mask.onclick = e => { if (e.target === mask) dismiss(); };
     $('#ip-ok').onclick = () => {
       const v = $('#ip-input').value.trim();
-      mask.remove();
-      if (v) this.openFolder(v);
+      dismiss();
+      if (v) this.pickerSelect(v);
     };
     const input = $('#ip-input');
+    input.focus();
+    mask.onkeydown = e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismiss(); }
+      if (e.key === 'Tab') {
+        const controls = $$('button,input', mask);
+        if (e.shiftKey && document.activeElement === controls[0]) { e.preventDefault(); controls[controls.length - 1].focus(); }
+        else if (!e.shiftKey && document.activeElement === controls[controls.length - 1]) { e.preventDefault(); controls[0].focus(); }
+      }
+    };
     input.onkeydown = e => {
       if (e.key === 'Enter') { const v = input.value.trim(); if (v) go(v); }
     };
@@ -402,7 +486,7 @@ const IDE = {
       ['重命名', () => this.rename(rel)],
       ['删除', () => this.remove(rel)],
       ['—', null],
-      ['刷新', () => this.openFolder(store.fsRoot)]
+      ['刷新', () => this.refreshTree().catch(e => toast(e.message, 'err'))]
     ];
     menu.innerHTML = items.map(([label], i) =>
       label === '—' ? '<div class="ide-menu-sep"></div>'
@@ -417,6 +501,7 @@ const IDE = {
   },
 
   dirOf(rel) {
+    if (store.treeFiles && store.treeFiles.get(rel)?.dir) return rel;
     const i = String(rel || '').lastIndexOf('/');
     return i < 0 ? '' : String(rel).slice(0, i);
   },
@@ -428,8 +513,8 @@ const IDE = {
     if (!name) return;
     const abs = this.absOf(name.replace(/^\/+/, ''));
     try {
-      await API.post('/api/fs/write', { root: store.fsRoot, path: abs, content: '' });
-      await this.openFolder(store.fsRoot);
+      await API.post('/api/fs/write', { root: store.fsRoot, path: abs, content: '', create_only: true });
+      await this.refreshTree();
       Editor.open(name.replace(/^\/+/, ''));
     } catch (e) { toast('新建失败：' + e.message, 'err'); }
   },
@@ -441,7 +526,7 @@ const IDE = {
     if (!name) return;
     try {
       await API.post('/api/fs/mkdir', { root: store.fsRoot, path: this.absOf(name.replace(/^\/+/, '')) });
-      await this.openFolder(store.fsRoot);
+      await this.refreshTree();
       toast('已创建目录 ' + name, 'ok');
     } catch (e) { toast('创建失败：' + e.message, 'err'); }
   },
@@ -450,27 +535,72 @@ const IDE = {
     if (!store.fsRoot || !rel) return;
     const to = prompt('重命名 / 移动到（相对路径）：', rel);
     if (!to || to === rel) return;
+    if (this.hasDirtyUnder(rel)) { toast('请先保存该文件或目录中的修改，再重命名', 'err'); return; }
     try {
       await API.post('/api/fs/rename', {
         root: store.fsRoot, from: this.absOf(rel), to: this.absOf(to.replace(/^\/+/, ''))
       });
-      if (this.dirty.has(rel)) this.dirty.delete(rel);
-      await this.openFolder(store.fsRoot);
+      this.dropTabsUnder(rel);
+      await this.refreshTree();
+      if (!store.treeFiles.get(to)?.dir) await Editor.open(to);
       toast('已重命名为 ' + to, 'ok');
     } catch (e) { toast('重命名失败：' + e.message, 'err'); }
   },
 
   async remove(rel) {
     if (!store.fsRoot || !rel) return;
+    if (this.hasDirtyUnder(rel)) { toast('请先保存该文件或目录中的修改，再删除', 'err'); return; }
     if (!confirm('删除「' + rel + '」？\n（会移到 .mwb-trash，可手动找回）')) return;
     try {
       await API.post('/api/fs/delete', { root: store.fsRoot, path: this.absOf(rel), recursive: true });
-      this.dirty.delete(rel);
-      store.openTabs = store.openTabs.filter(p => p !== rel);
-      if (store.activeFile === rel) store.activeFile = null;
-      await this.openFolder(store.fsRoot);
+      this.dropTabsUnder(rel);
+      await this.refreshTree();
       toast('已删除 ' + rel, 'ok');
     } catch (e) { toast('删除失败：' + e.message, 'err'); }
+  },
+
+  hasDirtyUnder(rel) {
+    return [...this.dirty].some(p => p === rel || p.startsWith(rel + '/'));
+  },
+
+  dropTabsUnder(rel) {
+    for (const path of [...store.openTabs]) {
+      if (path === rel || path.startsWith(rel + '/')) Editor.closeTab(path);
+    }
+  },
+
+  newProject() {
+    openModal({
+      title: '新建本地工程',
+      body: '<label for="np-name">工程名称</label><input id="np-name" type="text" placeholder="例如 MotorControl">' +
+        '<label for="np-template">起始模板</label><select id="np-template"><option value="stm32">STM32F103C8T6 · Keil 标准库 LED 工程</option><option value="arduino">Arduino · Blink 示例</option><option value="empty">空工程</option></select>' +
+        '<label for="np-parent">保存位置</label><input id="np-parent" type="text" placeholder="选择或输入父目录"><button type="button" class="btn small" id="np-pick">选择目录…</button>' +
+        '<p class="muted" id="np-result" role="status"></p>',
+      onMount() {
+        const parent = $('#np-parent'), name = $('#np-name'), result = $('#np-result');
+        const preview = () => { result.textContent = parent.value && name.value ? '将创建 ' + parent.value.replace(/[\\/]+$/, '') + '/' + name.value : '工程将保存在该位置下的同名新文件夹中。'; };
+        parent.value = IDE.pickerPath || '';
+        parent.oninput = name.oninput = preview;
+        $('#np-pick').onclick = () => IDE.openFolderDialog(p => { parent.value = p; preview(); }, '选择新工程的保存位置');
+        preview();
+        name.focus();
+      },
+      buttons: [{ label: '取消', cls: 'btn ghost' }, {
+        label: '创建并打开', cls: 'btn primary', keepOpen: true, onClick: async () => {
+          const msg = $('#np-result'), name = $('#np-name').value.trim(), root = $('#np-parent').value.trim();
+          if (!name || !root) { msg.textContent = '请填写工程名称并选择保存位置'; return; }
+          if (!IDE.mayLeave()) return;
+          const button = $('#modal-foot .primary');
+          button.disabled = true;
+          try {
+            const r = await API.post('/api/fs/project', { root, name, template: $('#np-template').value });
+            closeModal();
+            await IDE.openFolder(r.path, { checked: true, entry: r.entry });
+          } catch (e) { msg.textContent = e.message; }
+          finally { button.disabled = false; }
+        }
+      }]
+    });
   },
 
   /* ---------------- 主题联动 ---------------- */
@@ -486,6 +616,11 @@ const IDE = {
   function wire() {
     const folder = $('#btn-open-folder');
     if (folder) folder.onclick = () => IDE.openFolderDialog();
+    const newProject = $('#btn-new-project');
+    if (newProject) newProject.onclick = () => IDE.newProject();
+    const createFile = $('#btn-create-file'), createDir = $('#btn-create-dir');
+    if (createFile) createFile.onclick = () => IDE.createFile('');
+    if (createDir) createDir.onclick = () => IDE.createDir('');
     const save = $('#btn-save');
     if (save) save.onclick = () => IDE.save();
     // 主题切换后同步 Monaco 主题
