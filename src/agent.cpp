@@ -26,6 +26,17 @@ std::string to_lower(std::string s) {
     return s;
 }
 
+// 从需求文本里猜设备型号（mpu6050 / tb6612 / ssd1306 …），用于生成驱动骨架的文件名与注释
+std::string guess_device_name(const std::string& s) {
+    static const std::regex re("([A-Za-z]{2,}[0-9]{2,}[A-Za-z0-9]{0,6})");
+    std::smatch m;
+    if (std::regex_search(s, m, re)) {
+        std::string v = to_lower(m[1].str());
+        if (v.rfind("stm32", 0) != 0 && v.size() <= 20) return v;
+    }
+    return "custom_drv";
+}
+
 int env_int(const char* name, int def) {
     if (const char* e = std::getenv(name)) {
         try {
@@ -910,9 +921,15 @@ void Agent::understand(Task& task) {
         task.spec["params"].erase("period_ms");
         if (has_dht || low.find("温度阈值")!=std::string::npos) task.spec["params"]["threshold"]=threshold;
         if (std::regex_search(low,std::regex("[0-9]+\\s*(ms|s\\b)"))) task.spec["params"]["period_ms"]=period_ms;
-        if (!LlmClient::enabled())
-            throw std::runtime_error("此需求需要定制驱动和业务代码，请配置模型后重试。已保留原始需求："+s+
-                "；若是电机请给出驱动型号、板型及接线，系统不会改生成LED示例");
+        // 复杂/未知需求：不再直接判死。
+        // 大模型可用时优先交给 AI 生成完整驱动；不可用或调用失败时，
+        // 由 firmware_codegen 产出「可编译的驱动骨架 + 说明」，而不是让用户空手而归。
+        task.spec["scaffold"] = true;
+        task.spec["device"] = guess_device_name(s);
+        task.spec["requirement"] = s;   // 原始需求原文交给大模型，避免信息在解析阶段丢失
+        task.spec["need_reason"] = LlmClient::enabled()
+            ? "大模型可用时优先由 AI 生成完整驱动；若调用失败会退回驱动骨架"
+            : "未配置可用的大模型 Key，本次交付驱动骨架（需按 TODO 补全实现）";
         return;
     }
     static const std::set<std::string> kAllowedFeatures = {

@@ -557,10 +557,31 @@ const char* kGenProjectPrompt = R"(你是嵌入式工程脚手架生成器。根
 
 std::optional<json> LlmClient::generate_project(const json& spec, const std::string& platform,
                                                 const std::string& mcu) {
+    // 提示词里约定了 original_request / required_devices 两个字段，必须真的传进去，
+    // 否则模型只能从 spec 猜需求，复杂器件（如 mpu6050）容易漏掉驱动拆分。
+    json devices = json::array();
+    std::set<std::string> seen_dev;
+    auto add_dev = [&](const std::string& n) {
+        if (n.empty() || n.size() > 40) return;
+        if (!seen_dev.insert(n).second) return;
+        devices.push_back(n);
+    };
+    if (spec.contains("device") && spec["device"].is_string())
+        add_dev(spec["device"].get<std::string>());
+    if (spec.contains("assigns") && spec["assigns"].is_array())
+        for (const auto& a : spec["assigns"])
+            if (a.is_object() && a.contains("name") && a["name"].is_string())
+                add_dev(a["name"].get<std::string>());
+    if (spec.contains("features") && spec["features"].is_array())
+        for (const auto& f : spec["features"])
+            if (f.is_string()) add_dev(f.get<std::string>());
+
     json ctx{
         {"platform", platform},
         {"mcu", mcu},
-        {"spec", spec}
+        {"spec", spec},
+        {"original_request", spec.value("requirement", spec.value("input", std::string()))},
+        {"required_devices", devices}
     };
     if (spec.value("mode","")!="custom")
         return chat(kGenProjectPrompt, "需求与已分配引脚：\n" + ctx.dump(2));
