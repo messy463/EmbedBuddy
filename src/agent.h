@@ -1,5 +1,6 @@
 #pragma once
 #include "common.h"
+#include "memory.h"
 #include <mutex>
 #include <map>
 #include <atomic>
@@ -16,10 +17,12 @@ public:
     Agent();
     ~Agent();
 
-    std::string submit(const std::string& input);    // ---- 现有工程导入与修改 ----
+    std::string submit(const std::string& input, const json& conversation = json::array(),
+                       const std::string& llm_key = std::string());    // ---- 现有工程导入与修改 ----
     std::string import_project(const std::string& source, bool is_zip, json& info);
     json project_info(const std::string& project_id);
-    std::string submit_project(const std::string& project_id, const std::string& instruction);
+    std::string submit_project(const std::string& project_id, const std::string& instruction,
+                               const std::string& llm_key = std::string());
     bool revert_project(const std::string& task_id);   // 撤销修改（恢复导入快照）
     json workspace();                                  // 工作区：任务列表 + 已导入工程
     json project_files(const std::string& project_id); // 工程文件列表（优先 work 副本）
@@ -73,7 +76,7 @@ private:
     std::map<std::string, Task> tasks_;
     std::map<std::string, json> projects_;   // project_id -> 工程元信息
     std::atomic<int> proj_seq_{0};
-    std::vector<json> memory_;     // 会话记忆（任务摘要）
+    SessionMemory memory_;
     std::atomic<int> seq_{0};
     std::mutex id_mtx_;          // 任务/工程 ID 分配串行化，避免多实例 ID 冲突
     std::mutex queue_mtx_;

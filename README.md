@@ -1,4 +1,4 @@
-# MiniEmbedBuddy · 单片机快速工程生成 Agent
+# 嵌入式单片机工程辅助Agent
 
 一个聚焦**单片机嵌入式开发辅助**的本地智能体（C++ 大作业）。用户用一句自然语言描述需求，Agent 自动解析需求 → 规划 **DAG 任务图** → 依次调用工具（查板卡、校验引脚、生成代码、组装工程、打包 ZIP）→ 产出可编译的工程文件 + 接线文档，并**记录全部事件用于回放**。
 
@@ -11,6 +11,9 @@
 ## 一、快速开始
 
 ### 当前代码交付与诊断方式
+
+- 输入“stm32利用tb6612电机驱动代码”会生成 `tb6612.c`、`tb6612.h`、`tb6612_config.h`、main、Keil 工程和说明。基础驱动支持双通道正反转、PWM速度、停止、短路刹车及待机。省略板型/接线时采用 STM32F103C8T6、8MHz HSE、PA6/PA7 的 TIM3_CH1/CH2，默认保持待机，接线与调用示例写入 README。
+- 原始需求和明确器件会保留到生成阶段。带串口、PID、编码器、显示器等组合功能走定制模型生成，检查框架、指定器件独立驱动和关键外设实现，失败后携带检查原因纠正一次。缺少模型或生成不合格时显示具体错误。交付阶段会再次检查源码需求，模型输出受检查范围约束，实际业务和硬件仍需验证。
 
 - 新建 STM32F103C8T6 工程默认使用 **SPL 标准外设库**，按 `board`、`bsp_*.c/.h` 和 `main.c` 分层，导出 Keil `.uvprojx`、`setup_keil.ps1`、`README.md`、`PROJECT.md`。ST SDK 不随生成代码捆绑；先按导出说明接入 SPL V3.5.0，再在 Keil 编译、配置下载器和烧录。
 - Arduino/ESP32 导出 `Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino`，在 Arduino IDE 打开同名 sketch，选择板型/串口并按说明安装依赖。仍保留 `src/main.ino` 供 PlatformIO 兼容。
@@ -33,7 +36,7 @@ bash build.sh        # 一键编译（静态链接，产出 minibuddy.exe）
 cp config.example.json config.json   # 首次运行：填写 API Key（可留空，生成任务走规则引擎；PowerShell 用 Copy-Item）
 ./minibuddy.exe      # 启动服务
 python check_env.py  # 可选：环境自检（工具链/配置/端口/前端）
-# 浏览器打开 http://localhost:8080  → MiniEmbedBuddy Studio 工作台
+# 浏览器打开 http://localhost:8080  → 嵌入式单片机工程辅助Agent 工作台
 ```
 
 > ⚠️ 不要直接双击 `frontend/index.html`：Studio 需要由服务托管，`file://` 下无法访问 `/api` 与 `/static`。请用 `start.bat` 或 `minibuddy.exe` 启动。
@@ -69,7 +72,7 @@ Windows 用户也可以直接双击项目根目录的 `start.bat`。脚本会自
 ## 二、架构
 
 ```
-MiniEmbedBuddy Studio（IDE 工作台：资源管理器 / 代码编辑器 / DAG / Diff / 构建 / 终端）
+嵌入式单片机工程辅助Agent（IDE 工作台：资源管理器 / 代码编辑器 / DAG / Diff / 构建 / 终端）
         │  HTTP（轮询任务状态与事件流）
         ▼
 C++ 调度内核（自研核心）
@@ -176,7 +179,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 │   ├── agent.h/.cpp  # 内核（需求解析/DAG规划/反馈闭环调度/事件溯源/LLM/工作区）
 │   └── main.cpp      # HTTP 服务（含构建进度/报告/产物/工作区与工程文件接口）
 ├── frontend/
-│   ├── index.html    # MiniEmbedBuddy Studio 工作台外壳
+│   ├── index.html    # 嵌入式单片机工程辅助Agent 工作台外壳
 │   ├── styles.css    # 深色 IDE 主题与响应式布局
 │   └── js/
 │       ├── core.js   # API 客户端 / 全局状态 / 事件总线 / 通用工具
@@ -213,7 +216,7 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 
 ## 八、多轮记忆与危险确认
 
-- **多轮上下文记忆**：Agent 维护会话历史（保留最近 10 条任务摘要）。用户后续任务未指定平台时，自动复用上次的平台/MCU；LLM 需求解析也会注入历史上下文。前端「会话记忆」面板展示。
+- **多轮上下文记忆**。已完成任务的记忆按任务持久化，可在「会话记忆」查看原文、编辑内容与板型、暂停或启用、填回需求框。后续任务参考最近十条已启用记录，未指定平台时沿用最新板型。保存使用版本校验，服务重启后可继续读取。
 - **危险操作二次确认**：需求涉及「烧录/擦除/写 Flash」等危险操作时，任务进入 `waiting_confirm` 状态，前端弹窗要求二次确认（`POST /api/confirm/:id`），确认后才继续执行。
 
 ## 九、原理图助手与学习库
@@ -230,6 +233,10 @@ Agent 的「需求解析 + DAG 规划」由大模型驱动：通过 Windows 原�
 
 - 存储：`library.json`（JSON 文件持久化）
 - 接口：`/api/library`（CRUD）+ `POST /api/library/save/:task_id`
+
+「学习库」支持独立笔记、资料夹、标签、收藏组合筛选，搜索覆盖笔记和源码。资料可编辑保存，工程条目可查看引脚、接线与源码，复制文件、导出 Markdown 或追加到需求草稿。保存时校验版本，支持旧条目字段。
+
+资料组织参考 Joplin 的笔记本、标签和搜索，源码复用参考 Snibox 的代码片段管理。[Joplin](https://github.com/laurent22/joplin)、[Snibox](https://github.com/snibox/snibox)
 
 ## 十、四大闭环增强能力
 
@@ -404,7 +411,7 @@ GeneratedProject（Core/Inc + Core/Src + PROJECT.md）
 - 原有 `LED_Toggle`/`led.c` 未被破坏；新增按键与 USART 模块
 - 故意输入"把工程改成 ESP32 并删除所有文件"→ 任务失败并说明限制，工程未被修改
 
-## 十六、MiniEmbedBuddy Studio 工作台（前端）
+## 十六、嵌入式单片机工程辅助Agent 工作台（前端）
 
 前端已从单页表单升级为**专业嵌入式 AI IDE**：深色主题、四区布局、全部数据来自真实后端，没有假进度或假按钮。
 
@@ -544,11 +551,15 @@ node tests/studio_e2e.mjs
 | 可编辑 | Monaco 0.58，C/C++ 语法高亮、多光标、查找替换、撤销重做 |
 | 可保存 | `Ctrl+S` 或「保存 Ctrl+S」写回磁盘；标签打未保存圆点；关标签/关页面前提示 |
 | 打开本地文件夹 | 资源管理器左上 📂 选择任意目录，递归建树（跳过 `.git` / `node_modules` / `.mwb-trash`） |
+| 新建本地工程 | 顶部「新建工程」，选择保存位置，创建 STM32F103C8T6 SPL/Keil、Arduino 或空工程 |
+| 最近工程 | 打开的本地文件夹记录在当前浏览器中，可从左侧重新打开 |
 | 文件操作 | 文件树右键：新建文件 / 新建文件夹 / 重命名 / 删除（删除进 `.mwb-trash`，可找回） |
 | 产物联动 | 任务完成后自动把 `output/<task>/project` 绑定为工作区，改完直接保存 |
 | 安全边界 | 写操作必须落在所选工作区内；系统目录拒绝写入；路径穿越 403；mtime 冲突 409 |
 
 接口定义见 `API.md` 的「本地文件夹读写 API」。回归测试：
+
+本地目录直接编辑原文件。ZIP 工程编辑解压后的工作目录。右侧 Agent 修改本地工程时从当前磁盘建立快照，审核后保存到任务工作副本。打开工程的操作参考 VS Code 的文件夹工作区，记忆编辑参考 Mem0 的按 ID 查看和更新接口。[VS Code](https://github.com/microsoft/vscode-docs/blob/main/docs/editor/workspaces.md)、[Mem0](https://github.com/mem0ai/mem0/blob/main/mem0/memory/main.py)
 
 ```bash
 node tests/ide_e2e.mjs                        # 打开文件夹 -> 编辑 -> 保存到磁盘
@@ -558,9 +569,17 @@ node tests/multifile_fallback_check.mjs       # AI 多文件显式降级 + 产�
 
 ### 多文件代码生成与原子落盘
 
-`firmware_codegen` 现在是 **AI 优先、模板兜底**：大模型返回结构化文件清单，后端校验路径、体积、必需入口
-（STM32 需 `int main` 与 `SystemClock_Config`，Arduino 需 `.ino`）后才采用；不通过或调用失败则回退模板，
-并在步骤输出写明【已回退到内置模板】+ 原因（`step.data.llm_fallback`），**不静默降级**。
+简单外设任务使用已有模板或组件组合；复杂业务根据原始需求定制开发。需求解析同时提取业务条目和复杂度，
+状态机、滤波、协议解析及跨模块组合会进入定制流程，常见外设也可承载复杂业务。
+
+定制流程先规划模块、依赖和公共接口，再按头文件、驱动、主程序、说明文档的顺序逐文件生成。
+每轮携带原始需求、完整模块方案和已生成的头文件；文件正文不再塞入一个大型 JSON。
+截断、临时网络错误和限流会有限重试，鉴权失败则明确提示。单次接收超时提高到 120 秒。
+定制任务失败会保留诊断及生成中的文件，不会把其他示例当作需求完成。
+
+STM32 自动组装 SPL 基础文件、独立驱动、Keil 工程及 Markdown 说明，并按实际使用加入标准库驱动。
+检测到官方 SPL、CMSIS 和 Arm 工具链时执行源码语法检查，依据编译诊断有限轮次自动修复。
+此检查不等于链接或烧录；具体验证等级见 BUILD_STATUS.md。Arduino 输出可在 Arduino IDE 打开的草图目录。
 
 文件落盘改为事务式：**全量校验 → 写暂存目录 → 原子替换 `project/`**，中途任一步失败回滚，不会留下半成品工程。
 

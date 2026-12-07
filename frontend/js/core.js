@@ -132,11 +132,14 @@ function logConsole(text, cls) {
 /* ---------------- 模态框 ---------------- */
 function openModal(opt) {
   const mask = $('#modal');
+  if (mask.classList.contains('show') && mask.beforeClose && mask.beforeClose() === false) return null;
+  if (!mask.classList.contains('show')) mask.opener = document.activeElement;
+  mask.beforeClose = opt.beforeClose;
   mask.innerHTML = `
-    <div class="modal" role="dialog">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-head">
-        <h3>${esc(opt.title || '')}</h3>
-        <span class="close" id="modal-close">✕</span>
+        <h3 id="modal-title">${esc(opt.title || '')}</h3>
+        <button type="button" class="close" id="modal-close" aria-label="关闭对话框">✕</button>
       </div>
       <div class="modal-body">${opt.body || ''}</div>
       <div class="modal-foot" id="modal-foot"></div>
@@ -153,15 +156,39 @@ function openModal(opt) {
   mask.classList.add('show');
   mask.onclick = e => { if (e.target === mask) closeModal(); };
   if (opt.onMount) opt.onMount(mask);
+  if (!mask.contains(document.activeElement)) $('#modal-close').focus();
   return mask;
 }
 
 function closeModal() {
   const mask = $('#modal');
+  if (!mask.classList.contains('show')) return true;
+  if (mask.beforeClose && mask.beforeClose() === false) return false;
   mask.classList.remove('show');
   mask.innerHTML = '';
+  mask.beforeClose = null;
+  if (mask.opener && mask.opener.isConnected) mask.opener.focus();
+  mask.opener = null;
+  return true;
 }
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') closeModal();
+  const mask = $('#modal');
+  if ($('#ide-picker')) return;
+  if (!mask || !mask.classList.contains('show')) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    closeModal();
+  } else if (e.key === 'Tab') {
+    const controls = $$('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]', mask)
+      .filter(el => el.tabIndex >= 0 && el.getClientRects().length);
+    const first = controls[0], last = controls[controls.length - 1];
+    if (first && e.shiftKey && (document.activeElement === first || !mask.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (first && !e.shiftKey && (document.activeElement === last || !mask.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
 });

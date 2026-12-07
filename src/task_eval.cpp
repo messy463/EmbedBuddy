@@ -1,4 +1,5 @@
 #include "task_eval.h"
+#include "requirements.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -42,6 +43,15 @@ TaskVerdict evaluate_task_success(const Task& task, const std::string& output_di
     std::vector<std::string> reasons;
     const bool source_delivery = !task.project_mode && task.spec.is_object() &&
                                  task.spec.value("delivery", "") == "source_export";
+    if (source_delivery && (task.spec.value("mode","")=="tb6612" || task.spec.value("mode","")=="custom")) {
+        const auto* assembly = find_step(task,"project_assemble");
+        if (assembly) {
+            std::map<std::string,std::string> delivered;
+            for (const auto& file : assembly->files) delivered[file.first]=file.second;
+            const auto problem = check_requested_code(task.spec,delivered,task.platform=="stm32");
+            if (!problem.empty()) add(reasons,"交付内容未满足原始需求："+problem);
+        }
+    }
 
     // 1) 所有步骤必须有明确的成功状态；skipped 视为未完成
     for (const auto& s : task.steps) {

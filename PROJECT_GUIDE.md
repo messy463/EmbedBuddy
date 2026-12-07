@@ -1,4 +1,4 @@
-# MiniEmbedBuddy 项目介绍与使用指南
+# 嵌入式单片机工程辅助Agent 项目介绍与使用指南
 
 > 一个面向单片机（STM32 / Arduino）开发的本地 AI Agent 工作台：  
 > **一句话描述需求 → 自动规划任务 → 调用工具生成/修改工程 → 真实编译 → 交付可下载的工程与报告。**
@@ -31,13 +31,13 @@
 
 ## 1. 这是什么
 
-MiniEmbedBuddy 是一个 **Windows 本地运行的嵌入式 AI 助手**，由三部分组成：
+嵌入式单片机工程辅助Agent 是一个 **Windows 本地运行的嵌入式 AI 助手**，由三部分组成：
 
 | 组成 | 说明 |
 |------|------|
 | **C++ Agent 内核** | 自研 DAG 任务调度、工具插件、反馈重试、事件溯源（未使用 LangChain/CrewAI） |
 | **真实构建引擎** | 调用本机 `arm-none-eabi-gcc` + STM32CubeF1，真实编译出 ELF/HEX/BIN/MAP |
-| **MiniEmbedBuddy Studio** | 类 IDE 的 Web 工作台：资源管理器、代码编辑器、DAG、Diff、构建、终端、AI 对话 |
+| **嵌入式单片机工程辅助Agent** | 类 IDE 的 Web 工作台：资源管理器、代码编辑器、DAG、Diff、构建、终端、AI 对话 |
 
 它解决两类问题：
 

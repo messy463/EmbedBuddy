@@ -1080,13 +1080,19 @@ bool llm_repair(SourceFiles& files, const std::vector<Diagnostic>& diags,
 
     // 1. 构造文件快照（控制体积，避免超长请求）
     json fj = json::object();
-    size_t budget = 24000;
-    for (const auto& [name, content] : files) {
+    size_t budget = 64000;
+    std::vector<std::string> ordered;
+    for (const auto& d : diags) if (files.count(d.file) &&
+        std::find(ordered.begin(),ordered.end(),d.file)==ordered.end()) ordered.push_back(d.file);
+    for (const auto& f : files) if (ends_with(f.first,".h") &&
+        std::find(ordered.begin(),ordered.end(),f.first)==ordered.end()) ordered.push_back(f.first);
+    for (const auto& f : files) if (std::find(ordered.begin(),ordered.end(),f.first)==ordered.end()) ordered.push_back(f.first);
+    for (const auto& name : ordered) {
+        const auto& content=files.at(name);
         if (!source_like(name)) continue;
-        if (budget == 0) break;
-        size_t take = std::min(budget, content.size());
-        fj[name] = content.substr(0, take);
-        budget -= take;
+        if (content.size()>budget) continue;
+        fj[name] = content;
+        budget -= content.size();
     }
     json dj = json::array();
     for (const auto& d : diags) dj.push_back(d.to_json());
@@ -1436,7 +1442,7 @@ static bool uses_spl(const SourceFiles& sources) {
 }
 
 static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOptions& opt,
-                                    const Toolchain& tc, const fs::path& wd, BuildResult br) {
+                                    const Toolchain& tc, const fs::path& wd, BuildResult br, const RepairFn& repair) {
     const auto start = now_ms();
     br.files = sources;
     br.strategy = "keil-spl";
@@ -1453,6 +1459,26 @@ static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOpti
     std::vector<fs::path> roots = {wd / "Libraries", fs::path("data/STM32F10x_StdPeriph_Lib/Libraries")};
     if (const char* env = std::getenv("MINIBUDDY_SPL_F1")) {
         if (*env) { roots.insert(roots.begin(), fs::path(env)); roots.insert(roots.begin(), fs::path(env) / "Libraries"); }
+    }
+    std::vector<fs::path> pack_locations;
+    if (const char* local=std::getenv("LOCALAPPDATA"))
+        pack_locations.push_back(fs::path(local)/"Arm/Packs/Keil/STM32F1xx_DFP");
+#ifdef _WIN32
+    char drives[512]={};
+    DWORD drive_count=GetLogicalDriveStringsA(sizeof(drives)-1,drives);
+    for (DWORD offset=0; offset<drive_count;) {
+        const std::string drive(drives+offset);
+        offset+=static_cast<DWORD>(drive.size())+1;
+        if (GetDriveTypeA(drive.c_str())!=DRIVE_FIXED) continue;
+        for (const auto* installation : {"Keil_v5/ARM/PACK","Keil5/ARM/PACK","Keil5s/pack","Keil5/pack"})
+            pack_locations.push_back(fs::path(drive)/installation/"Keil/STM32F1xx_DFP");
+    }
+#endif
+    for (const auto& location : pack_locations) {
+        std::error_code ec;
+        if (!fs::is_directory(location,ec)) continue;
+        for (fs::directory_iterator it(location,ec),end; !ec && it!=end; it.increment(ec))
+            if (it->is_directory(ec)) roots.push_back(it->path());
     }
     fs::path root, device, core, driver_inc;
     for (const auto& candidate : roots) {
@@ -1495,6 +1521,7 @@ static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOpti
     br.log = "[keil-spl] 标准库源码交付；禁止使用 Cube HAL 驱动或主机桩头文件冒充验证。\n";
     if (br.missing.empty()) {
         std::vector<std::string> args = {"-mcpu=cortex-m3", "-mthumb", "-std=c99", "-fsyntax-only", "-Wall",
+            "-Werror=implicit-function-declaration", "-Werror=incompatible-pointer-types", "-Werror=return-type",
             "-DSTM32F10X_MD", "-DUSE_STDPERIPH_DRIVER", "-DHSE_VALUE=8000000", "-I.",
             "-I" + fs::absolute(device).generic_string(), "-I" + fs::absolute(core).generic_string(),
             "-I" + fs::absolute(driver_inc).generic_string()};
@@ -1503,15 +1530,47 @@ static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOpti
         for (const auto& d : dirs) args.push_back("-I" + d);
         for (const auto& kv : sources) if (ends_with(kv.first, ".c")) args.push_back(kv.first);
         br.log += "[cmd] " + format_cmd(tc.arm_gcc, args) + "\n";
-        ProcResult pr = run_process(tc.arm_gcc, args, wd.generic_string(), opt.per_cmd_timeout_ms, opt.max_output_bytes);
-        br.log += pr.joined();
-        br.attempts = 1;
-        br.diagnostics = parse_diagnostics(pr.joined(), wd.generic_string());
-        for (const auto& d : br.diagnostics) {
-            if (d.severity == "warning") ++br.warnings;
-            else if (d.severity == "error" || d.severity == "fatal") ++br.errors;
+        bool checked=false;
+        for (int round=0; round<=opt.max_fix_rounds; ++round) {
+            write_progress(wd, "running", "检查 SPL 源码", br.attempts+1, br.fix_rounds,
+                           br.errors, br.warnings, "使用官方标准库和 Arm 编译器检查接口", br.strategy);
+            ProcResult pr = run_process(tc.arm_gcc, args, wd.generic_string(), opt.per_cmd_timeout_ms, opt.max_output_bytes);
+            br.log += pr.joined();
+            ++br.attempts;
+            br.errors=0; br.warnings=0;
+            br.diagnostics = parse_diagnostics(pr.joined(), wd.generic_string());
+            for (const auto& d : br.diagnostics) {
+                if (d.severity == "warning") ++br.warnings;
+                else if (d.severity == "error" || d.severity == "fatal") ++br.errors;
+            }
+            checked = pr.started && pr.exit_code == 0;
+            if (checked || !repair || round==opt.max_fix_rounds || br.diagnostics.empty() ||
+                now_ms()-start>opt.total_timeout_ms) break;
+            auto candidate=br.files;
+            std::string summary;
+            write_progress(wd, "running", "修复 SPL 编译错误", br.attempts, round+1,
+                           br.errors, br.warnings, "按实际编译诊断修复源码", br.strategy);
+            if (!repair(candidate,br.diagnostics,round+1,summary)) {
+                br.log+="\n[SPL repair] "+summary+"\n"; break;
+            }
+            bool saved=true;
+            for (const auto& f : candidate) {
+                if (!safe_rel_name(f.first) || !write_file((wd/f.first).generic_string(),f.second)) { saved=false; break; }
+            }
+            if (!saved) {
+                for (const auto& f : br.files) write_file((wd/f.first).generic_string(),f.second);
+                br.log+="\n[SPL repair] 修复写入失败，已尝试恢复本轮源码。\n";
+                break;
+            }
+            br.files=std::move(candidate);
+            ++br.fix_rounds;
+            br.log+="\n[SPL repair] "+summary+"\n";
         }
-        const bool checked = pr.started && pr.exit_code == 0;
+        if (!checked && br.fix_rounds) {
+            br.files=sources;
+            for (const auto& f : sources) write_file((wd/f.first).generic_string(),f.second);
+            br.log+="\n[SPL repair] 修复未通过，已恢复生成时源码。\n";
+        }
         if (checked) br.level = VerifyLevel::syntax;
         else if (br.errors == 0) br.errors = 1;
         br.error = checked ? "SPL 已通过 Arm 语法检查；尚未链接、生成 HEX 或烧录，请使用导出的 Keil 工程完成验证"
@@ -1524,7 +1583,8 @@ static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOpti
     br.log += "\n" + br.error + "\n";
     br.duration_ms = now_ms() - start;
     finish_report(wd, br);
-    write_progress(wd, "failed", "待 IDE 编译验证", br.attempts, 0, br.errors, br.warnings, br.error, br.strategy);
+    write_progress(wd, br.level == VerifyLevel::syntax ? "done" : "failed", "待 IDE 编译验证",
+                   br.attempts, br.fix_rounds, br.errors, br.warnings, br.error, br.strategy);
     return br;
 }
 
@@ -1986,7 +2046,7 @@ BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt
     // 1) 工具链与固件包
     Toolchain tc = detect_toolchain(opt.toolchain_dir);
     if (opt.platform == "stm32" && uses_spl(sources))
-        return check_spl_sources(sources, opt, tc, wd, br);
+        return check_spl_sources(sources, opt, tc, wd, br, repair_);
     FirmwarePackage fw = find_cubef1(opt.mcu, opt.cubefw_dir);
     br.compiler = tc.arm_ok() ? ("arm-none-eabi-gcc " + tc.arm_version)
                               : (tc.host_ok() ? ("host " + fs::path(tc.host_cc).filename().string())

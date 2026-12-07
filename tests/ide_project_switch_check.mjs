@@ -1,6 +1,7 @@
 /* 回归测试：任务产物绑定磁盘后，切换到导入工程再打开文件不能报「文件不存在」
    复现路径：任务完成 -> store.fsRoot=output/<task>/project -> loadProject(proj_x)
              -> Editor.open('Core/Src/main.c')  应当走 /api/project 读到内容
+   当前导入工程绑定自己的解压工作目录，Ctrl+S 会持续写回该目录。
    用法：node tests/ide_project_switch_check.mjs */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -81,10 +82,10 @@ async function main() {
       }
       if (!target) return JSON.stringify({ skip: true, reason: '没有可用的导入工程' });
 
-      // 2) 模拟「任务产物已绑定磁盘」的状态：先随便绑一个真实目录（工作区根）
+      // 2) 模拟「任务产物已绑定磁盘」的状态，选一个小目录以避免扫描全部历史工程。
       const health = await API.get('/api/health');
       const wsRoot = String(health.cwd || '');
-      await IDE.openFolder(wsRoot).catch(() => {});
+      await IDE.openFolder(wsRoot + '/data/sample_project', { task: true }).catch(() => {});
       const boundBefore = store.fsRoot;
 
       // 3) 切到导入工程（按真实 UI 流程：先置 projectId 再 loadProject）
@@ -116,7 +117,7 @@ async function main() {
     console.log('页面异常:', errs.length ? errs.join(' | ').slice(0, 300) : '(无)');
 
     if (res.skip) { pass = true; }
-    else pass = !res.openErr && res.fsRootAfter === null && res.openedLen > 0 &&
+    else pass = !res.openErr && String(res.fsRootAfter).replace(/\\/g, '/').includes('/output/' + res.project + '/') && res.openedLen > 0 &&
                 res.visibleLines > 0 && res.overlayHidden && res.hostAlive;
     ws.close();
   } finally {

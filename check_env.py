@@ -47,7 +47,7 @@ def get_url(port, path, timeout=3):
 
 
 def main():
-    print('=== MiniEmbedBuddy 环境自检 ===\n')
+    print('=== 嵌入式单片机工程辅助Agent 环境自检 ===\n')
 
     # 1. 平台与目录
     if os.name == 'nt':
@@ -103,7 +103,7 @@ def main():
         try:
             status, body = get_url(port, '/')
             html = body.decode('utf-8', 'replace')
-            report('ok' if (status == 200 and 'MiniEmbedBuddy' in html) else 'fail',
+            report('ok' if (status == 200 and '嵌入式单片机工程辅助Agent' in html) else 'fail',
                    'Studio 首页', 'HTTP %d，%d 字节' % (status, len(body)),
                    '确认 frontend 目录完整，并通过 http://localhost:%d 访问' % port)
         except Exception as e:

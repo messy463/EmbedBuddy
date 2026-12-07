@@ -8,10 +8,16 @@
 #include <vector>
 #include <cstdlib>
 #include <sstream>
+#include <filesystem>
+#include <regex>
+#include <algorithm>
+#include <set>
 
 namespace mwb {
 
 namespace {
+thread_local json request_error = json::object();
+thread_local std::weak_ptr<std::atomic<bool>> cancellation;
 
 // ---------- URL 解析 ----------
 struct UrlParts { std::string host; std::string path; int port; bool https; };
@@ -47,25 +53,26 @@ static std::wstring to_wide(const std::string& s) {
 
 // ---------- WinHTTP POST（支持 HTTPS） ----------
 static std::string http_post(const std::string& url, const std::string& body,
-                             const std::string& api_key) {
+                             const std::string& api_key, int timeout_ms = 60000) {
+    request_error = json::object();
     UrlParts u = parse_url(url);
     std::string result;
 
     HINTERNET hSession = WinHttpOpen(L"MiniEmbedBuddy/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return result;
+    if (!hSession) { request_error={{"kind","network"},{"code",GetLastError()},{"message","无法初始化模型网络连接"}}; return result; }
 
     HINTERNET hConnect = WinHttpConnect(hSession, to_wide(u.host).c_str(), (INTERNET_PORT)u.port, 0);
-    if (!hConnect) { WinHttpCloseHandle(hSession); return result; }
+    if (!hConnect) { request_error={{"kind","network"},{"code",GetLastError()},{"message","无法连接模型服务"}}; WinHttpCloseHandle(hSession); return result; }
 
     DWORD flags = u.https ? WINHTTP_FLAG_SECURE : 0;
     HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"POST", to_wide(u.path).c_str(),
                                             NULL, WINHTTP_NO_REFERER,
                                             WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-    if (!hRequest) { WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return result; }
+    if (!hRequest) { request_error={{"kind","network"},{"code",GetLastError()},{"message","无法创建模型请求"}}; WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return result; }
 
     // Keep an unavailable provider from blocking the whole task pipeline.
-    WinHttpSetTimeouts(hRequest, 3000, 3000, 8000, 8000);
+    WinHttpSetTimeouts(hRequest, 10000, 10000, 30000, timeout_ms);
 
     std::string headers = "Content-Type: application/json\r\n";
     if (!api_key.empty()) headers += "Authorization: Bearer " + api_key + "\r\n";
@@ -76,16 +83,34 @@ static std::string http_post(const std::string& url, const std::string& body,
                                  (LPVOID)body.data(), (DWORD)body.size(),
                                  (DWORD)body.size(), 0);
     if (ok) ok = WinHttpReceiveResponse(hRequest, NULL);
+    if (!ok) {
+        DWORD code=GetLastError();
+        request_error={{"kind",code==ERROR_WINHTTP_TIMEOUT ? "timeout" : "network"},{"code",code},
+            {"message",code==ERROR_WINHTTP_TIMEOUT ? "等待模型响应超时" : "模型网络请求失败"}};
+    }
     if (ok) {
+        DWORD status=0, length=sizeof(status);
+        WinHttpQueryHeaders(hRequest,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,&status,&length,WINHTTP_NO_HEADER_INDEX);
+        if (status<200 || status>=300) {
+            std::string detail = status==401 || status==403 ? "模型鉴权失败，请检查API Key与权限" :
+                status==402 ? "模型账户余额不足" : status==429 ? "模型请求受限，请稍后重试" :
+                status>=500 ? "模型服务暂时不可用" : "模型请求参数或服务地址错误";
+            request_error={{"kind","http"},{"http_status",status},{"message",detail+"（HTTP "+std::to_string(status)+"）"}};
+        }
         DWORD avail = 0;
         do {
             avail = 0;
-            if (!WinHttpQueryDataAvailable(hRequest, &avail)) break;
+            if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+                request_error={{"kind","network"},{"code",GetLastError()},{"message","接收模型响应失败"}}; break;
+            }
             if (avail <= 0) break;
             std::vector<char> buf(avail);
             DWORD read = 0;
             if (WinHttpReadData(hRequest, buf.data(), avail, &read) && read > 0)
                 result.append(buf.data(), read);
+            else { request_error={{"kind","network"},{"code",GetLastError()},{"message","读取模型响应失败"}}; break; }
+            if (result.size()>16*1024*1024) { request_error={{"kind","response_size"},{"message","模型响应超过16MB"}}; break; }
         } while (avail > 0);
     }
     WinHttpCloseHandle(hRequest);
@@ -98,9 +123,12 @@ const char* kParsePrompt = R"(你是单片机工程需求解析器。从用户�
 字段：
 - platform: 平台，arduino / stm32 / esp32，默认 stm32
 - mcu: 具体型号，如 STM32F103C8T6 / ATmega328P，默认 STM32F103C8T6
-- features: 数组，外设/传感器，可选 led / key / usart / timer / pwm / dht11 / buzzer；motor 暂不支持
+- features: 数组，外设/传感器，含 led / key / usart / timer / pwm / dht11 / buzzer / motor，其他器件用真实型号。TB6612属于motor，必须保留用户明确的器件和全部功能，不得改成LED或删掉复杂功能。
   * led=LED 输出，key=按键，usart=串口，timer=基础定时器，pwm=PWM 输出
-  * dht11/buzzer 为旧模板外设，与 usart/timer/pwm 不要混在同一需求里
+  * 完整保留组合外设，dht11/buzzer 可以与 usart/timer/pwm 组合，不得删减功能
+- requires_custom: 布尔值。涉及自定义器件、跨模块业务、状态机、协议/命令解析、缓冲/滤波/算法、多周期协作、非阻塞调度或复杂组合时为true。
+  简单LED闪烁、按键翻转并串口输出、单路PWM、DHT11固定阈值报警可为false。即使外设常见，业务逻辑复杂也必须为true。
+- requirements: 字符串数组，逐条列出原始需求中的功能、时序、数据处理及约束；不得用泛化的外设名代替业务要求
 - params: 对象，threshold(温度阈值,数字)、period_ms(周期,数字)、baudrate(波特率,数字)、
   pwm_freq_hz(PWM 频率)、pwm_duty_pct(占空比 0-100)
 示例: {"platform":"stm32","mcu":"STM32F103C8T6","features":["led","key","usart"],"params":{"period_ms":500,"baudrate":115200}}
@@ -127,6 +155,19 @@ static std::string configured_api_key(const json& llm) {
     return llm.value("api_key", "");
 }
 
+// 线上多用户模式：本次请求/任务携带的 Key。
+// 只在内存里透传，绝不写盘、也绝不在任何接口返回给其它用户。
+static thread_local std::string g_request_key;
+
+void LlmClient::set_request_key(const std::string& key) { g_request_key = key; }
+void LlmClient::clear_request_key() { g_request_key.clear(); }
+
+// 有效 Key：请求携带的优先，其次才是服务端配置（本地单机用）
+static std::string effective_api_key(const json& llm) {
+    if (!g_request_key.empty()) return g_request_key;
+    return configured_api_key(llm);
+}
+
 // 允许通过环境变量强制关闭大模型（用于验证「无 API Key 时的规则引擎降级」）
 static bool llm_forced_off() {
     if (const char* env = std::getenv("MINIBUDDY_NO_LLM")) {
@@ -144,6 +185,7 @@ json LlmClient::load_config() {
 
 bool LlmClient::enabled() {
     if (llm_forced_off()) return false;
+    if (!g_request_key.empty()) return true;      // 用户自带 Key（线上模式）
     json cfg = load_config();
     return cfg["llm"].value("enabled", false) &&
            !configured_api_key(cfg["llm"]).empty();
@@ -219,20 +261,51 @@ json LlmClient::test_connection() {
 }
 
 std::optional<json> LlmClient::extract_json(const std::string& text) {
-    auto a = text.find_first_of("{[");
-    if (a == std::string::npos) return std::nullopt;
-    char close = (text[a] == '{') ? '}' : ']';
-    auto b = text.rfind(close);
-    if (b == std::string::npos || b < a) return std::nullopt;
-    try { return json::parse(text.substr(a, b - a + 1)); } catch (...) { return std::nullopt; }
+    for (size_t begin=0; begin<text.size(); ++begin) {
+        if (text[begin]!='{' && text[begin]!='[') continue;
+        std::string stack;
+        bool quoted=false, escaped=false;
+        for (size_t i=begin; i<text.size(); ++i) {
+            const char c=text[i];
+            if (quoted) {
+                if (escaped) escaped=false;
+                else if (c=='\\') escaped=true;
+                else if (c=='"') quoted=false;
+                continue;
+            }
+            if (c=='"') quoted=true;
+            else if (c=='{' || c=='[') stack+=c;
+            else if (c=='}' || c==']') {
+                if (stack.empty() || (c=='}' ? stack.back()!='{' : stack.back()!='[')) break;
+                stack.pop_back();
+                if (stack.empty()) {
+                    try { return json::parse(text.substr(begin,i-begin+1)); } catch (...) { break; }
+                }
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 std::optional<std::string> LlmClient::chat_raw(const std::string& system, const std::string& user) {
+    return request_text(system,user,8192,false,120000);
+}
+
+json LlmClient::last_error() { return request_error; }
+void LlmClient::set_cancellation(const std::shared_ptr<std::atomic<bool>>& flag) { cancellation=flag; }
+
+std::optional<std::string> LlmClient::request_text(const std::string& system, const std::string& user,
+                                                int max_tokens, bool json_object, int timeout_ms) {
+    request_error=json::object();
     json cfg = load_config();
     const json& llm = cfg["llm"];
-    if (!llm.value("enabled", false)) return std::nullopt;
-    std::string key = configured_api_key(llm);
-    if (key.empty()) return std::nullopt;
+    // 用户自带 Key 时，即使服务端没配 config 也允许调用
+    if (llm_forced_off() || (!llm.value("enabled", false) && g_request_key.empty())) {
+        request_error={{"kind","disabled"},{"message","模型未启用"}};
+        return std::nullopt;
+    }
+    std::string key = effective_api_key(llm);
+    if (key.empty()) { request_error={{"kind","configuration"},{"message","未配置模型API Key"}}; return std::nullopt; }
 
     std::string base = llm.value("host", "https://api.deepseek.com");
     std::string path = llm.value("path", "/chat/completions");
@@ -242,26 +315,43 @@ std::optional<std::string> LlmClient::chat_raw(const std::string& system, const 
     json body = {
         {"model", model},
         {"temperature", 0},
+        {"max_tokens", max_tokens},
         {"messages", json::array({
             {{"role", "system"}, {"content", system}},
             {{"role", "user"}, {"content", user}}
         })}
     };
+    if (json_object && base.find("deepseek.com")!=std::string::npos)
+        body["response_format"]={{"type","json_object"}};
 
-    std::string resp = http_post(url, body.dump(), key);
-    if (resp.empty()) return std::nullopt;
+    std::string resp = http_post(url, body.dump(), key, timeout_ms);
+    if (!request_error.empty()) return std::nullopt;
+    if (resp.empty()) { request_error={{"kind","empty"},{"message","模型服务返回空响应"}}; return std::nullopt; }
     json j;
-    try { j = json::parse(resp); } catch (...) { return std::nullopt; }
-    if (!j.contains("choices") || j["choices"].empty()) return std::nullopt;
+    try { j = json::parse(resp); } catch (...) { request_error={{"kind","response_json"},{"message","模型服务响应不是有效JSON"}}; return std::nullopt; }
+    if (j.contains("error")) { request_error={{"kind","provider"},{"message","模型服务报告错误，请检查模型、鉴权或账户状态"}}; return std::nullopt; }
+    if (!j.contains("choices") || !j["choices"].is_array() || j["choices"].empty() || !j["choices"][0].is_object()) {
+        request_error={{"kind","protocol"},{"message","模型响应缺少有效choices"}}; return std::nullopt;
+    }
+    const auto reason=j["choices"][0].value("finish_reason","");
+    if (reason=="length") { request_error={{"kind","truncated"},{"message","模型输出达到长度上限，内容已截断"}}; return std::nullopt; }
     if (!j["choices"][0].contains("message") ||
-        !j["choices"][0]["message"].contains("content")) return std::nullopt;
-    return j["choices"][0]["message"]["content"].get<std::string>();
+        !j["choices"][0]["message"].contains("content") || !j["choices"][0]["message"]["content"].is_string()) {
+        request_error={{"kind","protocol"},{"message","模型没有返回文本content"}}; return std::nullopt;
+    }
+    auto content=j["choices"][0]["message"]["content"].get<std::string>();
+    if (content.find_first_not_of(" \t\r\n")==std::string::npos) {
+        request_error={{"kind","empty"},{"message","模型返回空内容"}}; return std::nullopt;
+    }
+    return content;
 }
 
 std::optional<json> LlmClient::chat(const std::string& system, const std::string& user) {
     auto raw = chat_raw(system, user);
     if (!raw) return std::nullopt;
-    return extract_json(*raw);
+    auto parsed=extract_json(*raw);
+    if (!parsed) request_error={{"kind","content_json"},{"message","模型文本未形成完整JSON，可能存在截断或格式错误"}};
+    return parsed;
 }
 
 std::optional<json> LlmClient::understand(const std::string& input, const json& history) {
@@ -358,6 +448,7 @@ const char* kRepairPrompt = R"(你是 STM32 嵌入式 C 工程编译修复专家
 1. find 必须从给定文件中逐字复制（包含缩进与换行），并且在文件中只出现一次；
 2. 只修改导致编译/链接失败的最小范围，不要改动无关代码，不要重写整个文件；
 3. 最多 3 个补丁；
+   保持原工程SPL或HAL框架，SPL工程使用stm32f10x系列API，修复时保留所有业务功能和已有接口。
 4. 若无法确定修复方案，输出 {"analysis":"原因","patches":[]}。)";
 
 std::optional<json> LlmClient::repair_build(const json& files, const json& diagnostics,
@@ -450,14 +541,17 @@ const char* kGenProjectPrompt = R"(你是嵌入式工程脚手架生成器。根
 {"summary":"一句话说明这个工程做了什么","files":[{"path":"src/main.c","content":"完整文件内容"}]}
 硬性规则：
 1. path 必须是工程内相对路径，只能包含字母数字下划线点横线斜杠，禁止绝对路径、禁止 ".."；
-2. 允许的扩展名：.c .h .cpp .hpp .ino .md .json；最多 12 个文件，单个文件不超过 64KB；
-3. STM32 平台：必须有一个文件包含 int main(void)，入口调用 HAL_Init() 与 SystemClock_Config()，
-   并在同一文件或单独文件里提供 void SystemClock_Config(void) 与 void Error_Handler(void) 的实现；
-   只能 #include "stm32f1xx_hal.h" 与工程内的头文件，禁止使用标准库之外的三方库；
-   代码要能被 arm-none-eabi-gcc -mcpu=cortex-m3 -mthumb -Os -DSTM32F103xB -DUSE_HAL_DRIVER 编译通过；
-4. 不要输出启动文件（startup_*.s）、链接脚本（*.ld）、system_stm32f1xx.c、stm32f1xx_hal_conf.h，构建引擎会自动补；
-5. 只能使用给定的已分配引脚（assigns），不得自行发明引脚；引脚冲突时在 summary 里说明；
-6. 必须校验输入（例如 DHT11 校验和）、避免无限阻塞；中断里不要调用 HAL_Delay；
+2. 允许的扩展名：.c .h .cpp .hpp .ino .md .json；最多 16 个文件，单个文件不超过 64KB；
+3. STM32平台使用ST SPL标准外设库，禁止HAL和stm32f1xx_hal.h。输出Core/Src/main.c、
+   Core/Src/board.c、Core/Inc/board.h、Core/Inc/stm32f10x_conf.h，以及每个器件独立.c/.h文件。
+   main调用Board_Init或SystemClock_Config，提供完整时钟配置和Error_Handler。使用stm32f10x.h、
+   GPIO_Init、RCC_APB2PeriphClockCmd、TIM_TimeBaseInit等SPL API。默认F103C8T6、HSE8MHz。
+4. 不输出ST厂商库和启动文件。README.md必须给出ST SPL、CMSIS、Keil的接入步骤及包含路径。
+5. original_request是原始需求，required_devices中的每个器件必须有以器件名命名的独立.c/.h驱动。
+   保留用户指定引脚、协议和所有业务功能。无分配引脚时可选择合法引脚并在README列出假设、
+   资源分配与冲突检查。有已分配引脚时必须使用，不得用其他外设模板代替。
+6. 校验输入并限制等待超时，中断仅收集事件。main必须实际调用所需驱动，提供完整业务实现，禁止空函数或TODO代替需求。
+   Error_Handler、SysTick_Handler、Board_Init和时钟函数分别只能有一个定义，避免多文件链接冲突。
 7. Arduino 平台：输出 src/main.ino，用 pinMode/digitalWrite 等 Arduino API，不要写 main()；
 8. 注释用中文，代码风格保持简洁可读。)";
 
@@ -468,7 +562,155 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
         {"mcu", mcu},
         {"spec", spec}
     };
-    return chat(kGenProjectPrompt, "需求与已分配引脚：\n" + ctx.dump(2));
+    if (spec.value("mode","")!="custom")
+        return chat(kGenProjectPrompt, "需求与已分配引脚：\n" + ctx.dump(2));
+
+    namespace fs=std::filesystem;
+    const std::string task_id=spec.value("_task_id","");
+    const bool progress_enabled=std::regex_match(task_id,std::regex("task_[0-9]+"));
+    auto progress=[&](const std::string& stage,const std::string& path,int completed,int total) {
+        if (!progress_enabled) return;
+        try {
+            const auto dir=fs::path("output")/task_id;
+            fs::create_directories(dir);
+            auto tmp=dir/"generation_progress.tmp";
+            std::ofstream f(tmp,std::ios::binary);
+            f << json{{"stage",stage},{"file",path},{"completed",completed},{"total",total},
+                {"error",request_error}}.dump(2);
+            f.close();
+            if (f) fs::rename(tmp,dir/"generation_progress.json");
+        } catch (...) { /* Progress reporting does not replace the code-generation result. */ }
+    };
+    auto ask=[&](const std::string& system,json input,int budget) -> std::optional<json> {
+        for (int attempt=0; attempt<2; ++attempt) {
+            const auto flag=cancellation.lock();
+            if (flag && flag->load()) {
+                request_error={{"kind","cancelled"},{"message","用户已取消生成"}}; return std::nullopt;
+            }
+            auto raw=request_text(system,input.dump(2),budget,true,120000);
+            if (raw) {
+                auto result=extract_json(*raw);
+                if (result) return result;
+                request_error={{"kind","content_json"},{"message","当前文件响应未形成完整JSON"}};
+            }
+            const std::string kind=request_error.value("kind","");
+            const int status=request_error.value("http_status",0);
+            if (kind=="http" && status!=429 && status<500) return std::nullopt;
+            input["retry_feedback"]=request_error.value("message","请返回完整JSON");
+            if (kind=="truncated") budget=8192;
+            if (kind=="network" || kind=="timeout" || status==429 || status>=500) Sleep(500);
+        }
+        return std::nullopt;
+    };
+    progress("planning","",0,0);
+    const std::string manifest_prompt=std::string(kGenProjectPrompt)+
+        "\n本轮只设计模块和接口，禁止输出文件正文。返回JSON对象"
+        "{\"summary\":\"整体方案和假设\",\"files\":[{\"path\":\"Core/Inc/device.h\",\"purpose\":\"职责\","
+        "\"interface\":\"完整的公共函数声明、数据类型及使用约束\"}]}。"
+        "最多16个文件，明确模块依赖、公共接口和main调用流程。"
+        "STM32平台系统已提供board.c/board.h/mwb_config.h/stm32f10x_conf.h及Keil/CMSIS/SPL接入脚本，"
+        "Board_Init、Board_GetMs、Board_DelayUs、Board_DelayMs、Error_Handler已实现，"
+        "不要重复生成系统时钟或错误处理；使用Core/Src/main.c和各独立驱动.c/.h，并包含README.md。";
+    auto plan=ask(manifest_prompt,ctx,4096);
+    if (!plan) { progress("failed","",0,0); return std::nullopt; }
+    if (!plan->is_object() || !plan->contains("files") || !(*plan)["files"].is_array()) {
+        request_error={{"kind","manifest"},{"message","模块规划缺少files列表"}};
+        progress("failed","",0,0); return std::nullopt;
+    }
+    // A provider may still return the complete object despite being asked for a manifest.
+    bool complete=!(*plan)["files"].empty();
+    for (const auto& f : (*plan)["files"])
+        complete=complete && f.is_object() && f.contains("content") && f["content"].is_string();
+    if (complete) return plan;
+    auto entries=(*plan)["files"];
+    if (entries.empty() || entries.size()>16) {
+        request_error={{"kind","manifest"},{"message","模块规划的文件数量需为1至16"}};
+        progress("failed","",0,0); return std::nullopt;
+    }
+    std::set<std::string> names;
+    for (const auto& file : entries) {
+        if (!file.is_object() || !file.contains("path") || !file["path"].is_string()) {
+            request_error={{"kind","manifest"},{"message","模块规划缺少文件路径"}}; progress("failed","",0,0); return std::nullopt;
+        }
+        const auto path=file["path"].get<std::string>();
+        std::string key=path;
+        std::transform(key.begin(),key.end(),key.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+        if (!std::regex_match(path,std::regex("[A-Za-z0-9_/-]+\\.(c|h|cpp|hpp|ino|md|json)")) ||
+            path.front()=='/' || !names.insert(key).second) {
+            request_error={{"kind","manifest"},{"message","模块规划包含非法或重复文件路径"}};
+            progress("failed",path,0,static_cast<int>(entries.size())); return std::nullopt;
+        }
+    }
+    auto priority=[](const json& f) {
+        const auto path=f.at("path").get<std::string>();
+        if (path.size()>=2 && path.substr(path.size()-2)==".h") return 0;
+        if (path.find("main.")!=std::string::npos) return 2;
+        if (path.size()>=3 && path.substr(path.size()-3)==".md") return 3;
+        return 1;
+    };
+    std::stable_sort(entries.begin(),entries.end(),[&](const json& a,const json& b){return priority(a)<priority(b);});
+    json files=json::array(), headers=json::object();
+    const auto total=static_cast<int>(entries.size());
+    for (const auto& file : entries) {
+        const auto path=file.at("path").get<std::string>();
+        progress("generating",path,static_cast<int>(files.size()),total);
+        json input=ctx;
+        input["module_plan"]=*plan;
+        input["current_file"]=file;
+        input["generated_headers"]=headers;
+        std::optional<std::string> body;
+        for (int attempt=0; attempt<2; ++attempt) {
+            const auto flag=cancellation.lock();
+            if (flag && flag->load()) { request_error={{"kind","cancelled"},{"message","用户已取消生成"}}; break; }
+            auto raw=request_text(
+                "你是嵌入式多文件工程开发助手。本轮只生成current_file指定的文件。直接输出完整文件正文，"
+                "不要JSON包装，不要文件列表，不要解释。严格遵守module_plan的公共接口和generated_headers，"
+                "原始需求original_request中的各项功能均需实现。STM32必须用SPL标准库，禁止HAL。"
+                "board.h中的Board_Init/Board_GetMs/Board_DelayMs/Board_DelayUs/Error_Handler由系统提供，"
+                "无需重复定义。驱动需要有超时和错误处理，应用必须调用驱动。Markdown文件输出纯Markdown正文。",
+                input.dump(2),attempt==0 ? 4096 : 8192,false,120000);
+            if (raw) {
+                auto content=*raw;
+                const std::string fence(3,static_cast<char>(96));
+                auto begin=content.find_first_not_of(" \r\n\t");
+                if (begin!=std::string::npos && content.compare(begin,3,fence)==0) {
+                    auto first=content.find('\n',begin), last=content.rfind(fence);
+                    if (first!=std::string::npos && last>first) content=content.substr(first+1,last-first-1);
+                }
+                auto wrapped=extract_json(content);
+                if (wrapped && wrapped->is_object() && wrapped->contains("path") &&
+                    (*wrapped)["path"]==path && wrapped->contains("content") && (*wrapped)["content"].is_string())
+                    content=(*wrapped)["content"].get<std::string>();
+                if (!content.empty() && !(platform=="stm32" && path.find(".md")==std::string::npos &&
+                    (content.find("HAL_")!=std::string::npos || content.find("stm32f1xx_hal")!=std::string::npos))) {
+                    body=content; break;
+                }
+                request_error={{"kind","file_content"},{"message","当前文件为空或使用了错误的HAL框架"}};
+            }
+            const int status=request_error.value("http_status",0);
+            if (status && status!=429 && status<500) break;
+            input["retry_feedback"]=request_error.value("message","请返回当前文件的完整正文");
+        }
+        if (!body) {
+            if (request_error.empty()) request_error={{"kind","file_protocol"},{"message","当前文件缺少完整正文"}};
+            request_error["file"]=path;
+            progress("failed",path,static_cast<int>(files.size()),total); return std::nullopt;
+        }
+        const auto content=*body;
+        if (content.size()>64*1024) {
+            request_error={{"kind","file_size"},{"file",path},{"message","当前文件超过64KB"}};
+            progress("failed",path,static_cast<int>(files.size()),total); return std::nullopt;
+        }
+        files.push_back({{"path",path},{"content",content}});
+        if (priority(file)==0) headers[path]=content;
+        if (progress_enabled) {
+            const auto target=fs::path("output")/task_id/"generation"/fs::path(path);
+            fs::create_directories(target.parent_path());
+            std::ofstream saved(target,std::ios::binary); saved<<content;
+        }
+    }
+    progress("validating","",total,total);
+    return json{{"summary",plan->value("summary","按模块与接口逐文件生成")},{"files",files},{"staged_generation",true}};
 }
 
 } // namespace mwb

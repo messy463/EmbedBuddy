@@ -1,4 +1,4 @@
-# MiniEmbedBuddy API 对接文档
+# 嵌入式单片机工程辅助Agent API 对接文档
 
 > 协议 HTTP/1.1 · 数据格式 JSON（UTF-8）· 基础地址 `http://localhost:8080`（端口可用环境变量 `PORT` 覆盖）
 
@@ -171,17 +171,40 @@
 
 ## 5. 会话记忆
 
+完整消息历史使用独立的版本化接口。
+
+| 接口 | 行为 |
+| --- | --- |
+| GET /api/sessions | 会话列表 |
+| POST /api/sessions | 创建会话，可传 title |
+| GET /api/sessions/session_ID | 当前完整会话，包括 messages、summary、revision |
+| GET /api/sessions/session_ID?revision=N | 指定历史版本 |
+| PUT /api/sessions/session_ID | 提交当前 revision，以及 title、messages、summary 中的待修改字段。过期版本返回409，每次保存创建新版本 |
+| POST /api/studio/summary | 提交 content，返回 Markdown summary。未配置模型返回503，模型调用失败返回502 |
+
+会话修改请求最大8MB，总结输入最大120000字节。长期记忆保存时增加 history 历史快照，并支持 summary 字段。学习库更新支持 summary 和 files，附件可携带 encoding=base64。
+
 **GET** `/api/memory`
 
-返回历史任务摘要（最近 10 条），供多轮上下文展示。
+返回可查看的记忆列表，保留旧版数组响应。每项增加任务 `id`、`revision`、`enabled`、创建与修改时间。后续任务参考最近十条已启用记忆。
 
 ```json
 [
-  { "input": "使用 STM32F103C8T6…", "platform": "stm32", "mcu": "STM32F103C8T6", "features": ["dht11", "buzzer"] }
+  { "id": "task_12", "input": "使用 STM32F103C8T6…", "platform": "stm32", "mcu": "STM32F103C8T6", "features": ["dht11", "buzzer"], "revision": 1, "enabled": true }
 ]
 ```
 
 ---
+
+**GET** `/api/memory/task_N` 返回详情，`source` 包含原始任务需求、板型、外设与交付摘要。
+
+**POST** `/api/memory/task_N` 保存可编辑记忆，需提交完整编辑字段。
+
+```json
+{ "revision": 1, "input": "下次仍用此接线方式", "mcu": "STM32F103C8T6", "features": ["led"], "enabled": true }
+```
+
+成功返回完整记忆和递增版本。过期版本返回 409，字段错误返回 400，记录不存在返回 404。原始任务保存在 `source`，编辑内容用于后续上下文。每条记忆保存在 `output/task_N/memory.json`。可从旧导出日志恢复的记录显示为历史导出，首次恢复默认暂停，可编辑后启用。
 
 ## 5. 下载工程 ZIP
 
@@ -236,7 +259,13 @@ multipart/form-data 上传，字段 `file`（PDF 文件）。
 
 **GET** `/api/library/:id` → 完整条目（含 pin_config、wiring、files、code_explanation）
 
-**DELETE** `/api/library/:id` → `{ok: bool}`
+**GET** `/api/library?q=关键词` 搜索标题、笔记、接线、源码等文本字段。
+
+**PUT** `/api/library/:id` 更新资料，提交当前 `revision` 和待更新字段。可编辑 `title`、`notes`、`collection`、`tags`、`favorite`、`platform`、`mcu`。返回新版本，过期版本返回 409。工程源码和原始讲解继续保存在条目中。
+
+新建资料也支持上述字段。旧条目兼容缺少分类、笔记、标签和版本的情况。前端按资料夹、标签、收藏组合筛选，支持 Markdown 导出、源码复制和需求草稿复用。
+
+**DELETE** `/api/library/:id?revision=N` → `{ok: bool}`，可带版本防止删除其他窗口已更新的内容。
 
 **POST** `/api/library/save/:task_id` → 将已完成任务保存为学习库条目，返回完整条目
 
@@ -575,9 +604,10 @@ Studio 的代码区现在是可编辑的 Monaco 编辑器，底层通过下列�
 | 接口 | 方法 | 说明 |
 |------|------|------|
 | `/api/fs/roots` | GET | 返回候选根目录（当前项目、用户目录、各盘符） |
+| `/api/fs/project` | POST | 在父目录 root 下新建 name，template 可选 stm32、arduino、empty。成功 201，名称已存在 409，返回 path、入口 entry 和文件数 |
 | `/api/fs/list?path=` | GET | 列目录；`path` 为空时列盘符。返回 `entries[]`（name/path/dir/size/mtime）与 `parent` |
-| `/api/fs/read?path=` | GET | 读文件（≤4MB），返回 `content`、`mtime`、`binary`、`truncated`；二进制文件不给 `content` |
-| `/api/fs/write` | POST | 原子写文件，支持 `mtime` 并发冲突检测 |
+| `/api/fs/read?path=` | GET | 读文件（≤4MB），返回 content、mtime、revision、binary、truncated。非 UTF-8 文本返回 encoding_error |
+| `/api/fs/write` | POST | 原子写文件，带 revision 防止覆盖外部修改，create_only:true 防止覆盖已有同名文件。仍支持旧 mtime 参数 |
 | `/api/fs/mkdir` | POST | 新建目录（含中间层） |
 | `/api/fs/rename` | POST | 重命名 / 移动，目标存在返回 409 |
 | `/api/fs/delete` | POST | 删除，移入 `<root>/.mwb-trash/` 可找回；非空目录需 `recursive:true` |
@@ -586,7 +616,7 @@ Studio 的代码区现在是可编辑的 Monaco 编辑器，底层通过下列�
 
 ```json
 POST /api/fs/write
-{ "root": "D:/work/proj", "path": "D:/work/proj/src/main.c", "content": "...", "mtime": 1796566142.0 }
+{ "root": "D:/work/proj", "path": "D:/work/proj/src/main.c", "content": "...", "revision": "从读取响应取得的版本" }
 ```
 
 | 状态码 | 含义 |
@@ -598,3 +628,13 @@ POST /api/fs/write
 | 413 | 内容超过 8MB |
 
 路径全程按 UTF-8 处理（`fs::u8path`），中文目录可用。删除默认进回收目录，不会立即丢数据。
+
+API 接受本端口的 localhost、127.0.0.1 主机名。浏览器请求需与工作台同源，本机脚本可按原接口调用。
+
+### 定制工程生成进度
+
+定制任务的 GET /api/task/:id 响应附带 generation_progress：stage 为 planning、generating、validating 或 failed，
+file 为当前相对路径，completed/total 为已完成文件数及总数，error 为脱敏后的错误类别和消息。
+模型 HTTP 错误提供 http_status，文件阶段错误提供 file；鉴权错误不自动重试。
+已生成中间文件保存在 output/<task>/generation，完整交付仍从 project 或 ZIP 获取。
+需求 spec 包含原始 original_request、required_devices 以及模型提取的 requirements 条目。

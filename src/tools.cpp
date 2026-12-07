@@ -1,6 +1,7 @@
 #include "common.h"
 #include "build.h"
 #include "periph.h"
+#include "requirements.h"
 #include "project.h"
 #include "llm.h"
 #include "diagram.h"
@@ -61,6 +62,15 @@ static std::string dedupe_clk_enable_lines(const std::string& code) {
     }
     if (!code.empty() && code.back() == '\n') out << "\n";
     return out.str();
+}
+
+// 线上/公网演示模式：不执行真实交叉编译（镜像轻、启动快、不占服务器资源）
+static bool online_compile_disabled() {
+    for (const char* k : {"MINIBUDDY_NO_COMPILE", "MINIBUDDY_ONLINE"}) {
+        if (const char* v = std::getenv(k))
+            if (*v && std::string(v) != "0") return true;
+    }
+    return false;
 }
 
 static std::string html_escape(std::string s) {
@@ -482,10 +492,22 @@ public:
         std::string mcu = args.value("mcu", "");
         json spec = args.value("spec", json::object());
 
+        if (spec.value("mode","") == "tb6612") {
+            auto project = generate_tb6612_project(spec);
+            for (const auto& file : project.files) r.files.emplace_back(file.first,file.second);
+            r.output = project.summary;
+            r.data = project.meta;
+            return r;
+        }
         // ① 优先走「大模型直接产出多文件工程」：不再局限内置的三套模板
         std::string why;
         if (try_llm_multifile(r, platform, mcu, spec, why)) {
             inject_fault(r);
+            return r;
+        }
+        if (spec.value("mode","") == "custom") {
+            r.ok = false;
+            r.error = "定制工程生成未通过需求检查："+why+"。请补充板型、引脚或功能细节后重试";
             return r;
         }
 
@@ -544,12 +566,28 @@ private:
     // 返回 true 表示已用大模型结果填充 r.files；false 时 why 里写明降级原因
     static bool try_llm_multifile(ToolResult& r, const std::string& platform, const std::string& mcu,
                                   const json& spec, std::string& why) {
+        auto reject = [&](const std::string& reason) {
+            why = reason;
+            if (spec.value("mode","")=="custom" && spec.value("_validation_retry",0)==0) {
+                json corrected=spec;
+                corrected["_validation_retry"]=1;
+                corrected["validation_feedback"]=reason+"。请修正后重新生成完整文件，保留original_request的全部需求。";
+                return try_llm_multifile(r,platform,mcu,corrected,why);
+            }
+            return false;
+        };
         if (const char* off = std::getenv("MINIBUDDY_NO_MULTIFILE")) {
             if (off[0] == '1') { why = "已通过 MINIBUDDY_NO_MULTIFILE=1 关闭 AI 生成"; return false; }
         }
         if (!LlmClient::enabled()) { why = "未配置大模型 API Key，使用内置模板"; return false; }
         const auto out = LlmClient::generate_project(spec, platform, mcu);
-        if (!out) { why = "大模型调用失败（网络 / 额度 / 返回非 JSON），使用内置模板"; return false; }
+        if (!out) {
+            const auto error=LlmClient::last_error();
+            why=error.value("message","模型未返回生成结果");
+            if (error.contains("file")) why+="，文件："+error["file"].get<std::string>();
+            r.data["model_error"]=error;
+            return false;
+        }
         if (!out->is_object() || !out->contains("files") || !(*out)["files"].is_array()) {
             why = "大模型返回不符合多文件协议，使用内置模板";
             return false;
@@ -576,20 +614,31 @@ private:
             return false;
         };
         if (platform == "stm32") {
-            if (!has("int main(")) { why = "大模型输出缺少 int main(void)"; return false; }
-            if (!has("SystemClock_Config")) { why = "大模型输出缺少 SystemClock_Config"; return false; }
+            if (!has("int main(")) return reject("大模型输出缺少 int main(void)");
+            if (!has("Board_Init(") && !has("SystemClock_Config")) return reject("大模型输出缺少时钟初始化");
         } else if (platform == "arduino" || platform == "esp32") {
             bool has_ino = false;
             for (const auto& f : files)
                 if (f["path"].get<std::string>().find(".ino") != std::string::npos) has_ino = true;
             if (!has_ino) { why = "Arduino 工程缺少 .ino 主文件"; return false; }
         }
+        std::map<std::string,std::string> generated;
+        for (const auto& f : files) generated[f["path"].get<std::string>()]=f["content"].get<std::string>();
+        if (platform=="stm32" && spec.value("mode","")=="custom" && !generated.count("README.md"))
+            return reject("定制工程缺少README接线、依赖和使用说明");
+        if (platform=="stm32") generated=package_stm32_spl_sources(generated).files;
+        why = check_requested_code(spec,generated,platform=="stm32");
+        if (!why.empty()) return reject(why);
+        if (platform=="stm32" && spec.value("mode","")=="custom" &&
+            (!generated.count("Core/Inc/stm32f10x_conf.h") || !generated.count("README.md"))) {
+            return reject("定制SPL工程缺少标准库配置头或README说明");
+        }
         r.files.clear();
         std::ostringstream os;
         os << "大模型生成多文件工程（" << files.size() << " 个文件）：\n";
-        for (const auto& f : files) {
-            r.files.emplace_back(f["path"].get<std::string>(), f["content"].get<std::string>());
-            os << "├─ " << f["path"].get<std::string>() << "\n";
+        for (const auto& f : generated) {
+            r.files.emplace_back(f.first,f.second);
+            os << "├─ " << f.first << "\n";
         }
         if (out->contains("summary") && (*out)["summary"].is_string())
             os << "说明：" << (*out)["summary"].get<std::string>() << "\n";
@@ -1120,7 +1169,7 @@ public:
                 {"ide", "Arduino IDE"}, {"ide_entry", "Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino"},
                 {"libraries", has_dht ? json::array({"DHT sensor library", "Adafruit Unified Sensor"}) : json::array()}}.dump(2);
         }
-        if (!arduino) {
+        if (!arduino && !out.count("README.md")) {
             // STM32 源码交付同样需要一份使用说明；task_eval 会检查 README.md 是否真实落盘
             std::ostringstream rm;
             rm << "# " << mcu << " 工程使用说明\n\n";
@@ -1253,6 +1302,9 @@ public:
         }
 
         os << "\n## 注意事项\n\n";
+        if (spec.value("motor_driver","")=="TB6612FNG")
+            os << "- TB6612FNG VCC接3.3V，VM按电机和模块额定值供电，并与STM32共地。"
+                  "上电保持STBY低，核对接线后显式使能；两个PWM通道共享TIM3。\n";
         for (auto& n : board.value("notes", json::array()))
             os << "- " << n.get<std::string>() << "\n";
         if (has_buzzer || has_motor)
@@ -1347,7 +1399,7 @@ public:
                 r.error = "文件内容为空: " + path;
                 return r;
             }
-            if (content.find("{{") != std::string::npos || content.find("}}") != std::string::npos) {
+            if (std::regex_search(content,std::regex("\\{\\{\\s*[A-Za-z_][A-Za-z0-9_]*\\s*\\}\\}"))) {
                 r.ok = false;
                 r.error = "文件仍包含未替换模板变量: " + path;
                 return r;
@@ -1547,6 +1599,20 @@ public:
         const std::string platform = args.value("platform", "stm32");
         const std::string mcu = args.value("mcu", "STM32F103C8T6");
         const std::string task_id = args.value("task_id", "demo");
+
+        // 线上/公网演示模式不做真实编译（镜像轻、启动快）；只交付源码并如实标注未验证
+        if (online_compile_disabled()) {
+            r.data["success"] = false;
+            r.data["verified"] = false;
+            r.data["level"] = "none";
+            r.data["level_label"] = "未验证（线上演示版不执行编译）";
+            r.data["error"] = "线上演示版只生成源码，不执行真实交叉编译";
+            r.data["attempts"] = 0;
+            r.output = "线上演示模式：已跳过真实编译，只交付源码与说明。\n"
+                       "要得到 ELF/HEX/BIN 与真实 Flash/RAM 占用，请在本地运行本程序。\n";
+            return r;
+        }
+
         json codefiles = args.contains("codefiles") && args["codefiles"].is_array()
                              ? args["codefiles"] : json::array();
         if (codefiles.empty()) {
@@ -1966,6 +2032,15 @@ public:
             add("STM32F103C8T6 核心板", "Blue Pill", "模块", 1, "15.00", "主控板",
                 "https://www.st.com/zh/microcontrollers-microprocessors/stm32f103c8.html");
 
+        bool tb6612 = false;
+        for (const auto& a : assigns)
+            if (a.value("name","").rfind("TB6612_",0)==0) tb6612 = true;
+        const auto requested = args.value("spec",json::object()).value("required_devices",json::array());
+        for (const auto& d : requested) if (d=="tb6612") tb6612 = true;
+        if (tb6612)
+            add("TB6612FNG双路电机驱动模块","VCC=3.3V，VM按负载选型","模块",1,"待选型",
+                "电机独立供电并与主控共地，A/B通道按实际负载连接",
+                "https://toshiba.semicon-storage.com/info/TB6612FNG_datasheet_en_20141001.pdf?did=10660&prodName=TB6612FNG");
         // 根据外设分配元件
         for (auto& a : assigns) {
             std::string n = a.value("name", "");
@@ -2012,6 +2087,7 @@ public:
         std::ostringstream md;
         md << "# 物料清单（BOM）\n\n";
         md << "> 参考价来自电商平台大致区间，实际以采购为准。\n\n";
+        if (tb6612) md << "> TB6612驱动模块待选型，其费用未计入下方合计。\n\n";
         md << "| 序号 | 名称 | 参数 | 封装 | 数量 | 参考单价(¥) | 小计(¥) | 备注 |\n";
         md << "|------|------|------|------|------|------------|---------|------|\n";
         int idx = 1;

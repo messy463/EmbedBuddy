@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MiniEmbedBuddy Studio · 嵌入式 AI 工作台</title>
+<title>嵌入式单片机工程辅助Agent</title>
 <script>
 /* 直接双击 index.html（file://）时给出明确指引，避免“页面能开但功能全坏” */
 if (location.protocol === 'file:') {
@@ -24,8 +24,10 @@ if (location.protocol === 'file:') {
   });
 }
 </script>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2338bdf8'/%3E%3Ctext x='16' y='22' font-size='17' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%2304101d'%3EM%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2338bdf8'/%3E%3Ctext x='16' y='22' font-size='17' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%2304101d'%3E%E5%B5%8C%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/styles.css">
+<link rel="stylesheet" href="/static/library.css">
+<link rel="stylesheet" href="/static/memory.css">
 </head>
 <body>
 <div class="app" id="app">
@@ -33,14 +35,15 @@ if (location.protocol === 'file:') {
   <!-- ================= 顶部栏 ================= -->
   <header class="topbar">
     <div class="brand">
-      <span class="logo">M</span>
+      <span class="logo">嵌</span>
       <div class="brand-text">
-        <b>MiniEmbedBuddy</b><em>Studio</em>
+        <b title="嵌入式单片机工程辅助Agent">嵌入式单片机工程辅助Agent</b>
       </div>
     </div>
     <div class="top-actions">
-      <button class="btn ghost" id="btn-import">⇩ 导入工程</button>
-      <button class="btn ghost" id="btn-new-task">＋ 新建任务</button>
+      <button class="btn ghost" id="btn-new-project" title="在本机新建工程">新建工程</button>
+      <button class="btn ghost" id="btn-import" title="打开本地工程或导入 ZIP">打开工程</button>
+      <button class="btn ghost" id="btn-new-task" title="编写新的 AI 任务">新建任务</button>
       <span class="spacer"></span>
       <span class="pill" id="llm-status"><i class="dot off"></i>检测中…</span>
       <span class="pill" id="build-status"><i class="dot"></i>就绪</span>
@@ -58,10 +61,14 @@ if (location.protocol === 'file:') {
     </div>
     <div class="side-body">
       <section class="side-pane active" id="side-explorer">
-        <div class="pane-head"><span>工程文件</span><span class="spacer"></span><button class="mini" id="btn-open-folder" title="打开本地文件夹">📂</button><button class="mini" id="btn-refresh-ws" title="刷新">↻</button></div>
+        <div class="pane-head"><span>工程文件</span><span class="spacer"></span>
+          <button class="mini" id="btn-create-file" title="新建文件" aria-label="新建文件">＋文件</button>
+          <button class="mini" id="btn-create-dir" title="新建文件夹" aria-label="新建文件夹">＋目录</button>
+          <button class="mini" id="btn-open-folder" title="打开本地文件夹" aria-label="打开本地文件夹">📂</button>
+          <button class="mini" id="btn-refresh-ws" title="刷新工作区" aria-label="刷新工作区">↻</button></div>
         <div class="tree" id="file-tree"><div class="empty">尚未加载工程或任务产物</div></div>
-        <div class="pane-head"><span>已导入工程</span></div>
-        <div class="list" id="project-list"><div class="empty">暂无导入工程</div></div>
+        <div class="pane-head"><span>最近工程</span></div>
+        <div class="list" id="project-list"><div class="empty">打开或新建工程后会显示在这里</div></div>
         <div class="pane-head"><span>外设模块</span></div>
         <div class="chips" id="component-list"></div>
       </section>
@@ -108,8 +115,8 @@ if (location.protocol === 'file:') {
         <div class="editor" id="editor">
           <div class="editor-empty">
             <div class="empty-icon">⌘</div>
-            <p>从左侧打开文件，或在右侧 Agent 中提交一个任务</p>
-            <p class="muted">生成任务完成后会自动展示工程代码；导入工程可浏览并修改现有文件</p>
+            <p>打开本地工程，或新建一个嵌入式工程</p>
+            <p class="muted">从左侧选择文件，编辑后按 Ctrl+S 保存。</p>
           </div>
         </div>
       </section>
@@ -120,6 +127,7 @@ if (location.protocol === 'file:') {
           <span class="spacer"></span>
           <span class="muted" id="dag-legend">按开发阶段展示，进度来自实际执行结果</span>
         </div>
+        <div id="generation-status" role="status" hidden></div>
         <div class="dag-wrap" id="dag-view"><div class="empty">提交需求后展示引脚规划、驱动拆分、业务代码、编译验证与文件交付</div></div>
       </section>
 
@@ -155,10 +163,10 @@ if (location.protocol === 'file:') {
     <div class="chat" id="chat">
       <div class="msg agent">
         <div class="bubble">
-          <b>MiniEmbedBuddy Studio</b>
+          <b>嵌入式单片机工程辅助Agent</b>
           <p>我可以从一句话生成嵌入式工程，也可以导入现有 STM32 工程后进行跨文件修改。</p>
           <p class="muted">生成模式示例：使用 STM32F103C8T6 实现按键控制 LED，每次按下翻转状态，并通过 USART1 输出当前状态。</p>
-          <p class="muted">改工程模式：先导入工程（左侧「导入工程」），再描述修改需求。</p>
+          <p class="muted">修改已有工程时，先在顶部打开工程，再选择「改工程」并描述需求。</p>
         </div>
       </div>
     </div>
@@ -168,7 +176,7 @@ if (location.protocol === 'file:') {
       <textarea id="prompt" rows="3" placeholder="描述你的需求（Ctrl+Enter 发送）"></textarea>
       <div class="composer-row">
         <select id="project-select" class="select" title="选择要修改的工程">
-          <option value="">选择已导入工程…</option>
+          <option value="">选择本地或已导入工程…</option>
         </select>
         <span class="spacer"></span>
         <button class="btn small" id="btn-cancel-task" style="display:none">取消</button>
@@ -203,6 +211,9 @@ if (location.protocol === 'file:') {
 <script src="/static/js/dag.js"></script>
 <script src="/static/js/diagram.js"></script>
 <script src="/static/js/agent.js"></script>
+<script src="/static/js/library.js"></script>
+<script src="/static/js/studio.js"></script>
+<script src="/static/js/memory.js"></script>
 <script src="/static/js/app.js"></script>
 </body>
 </html>

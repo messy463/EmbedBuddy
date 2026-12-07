@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1220">
+  <meta name="description" content="在浏览器中开发 STM32 与 Arduino 工程。模块化生成、代码编辑、工程导出和学习整理，使用自己的模型 API Key。">
+  <title>嵌入式单片机工程辅助Agent · 在线工作台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="嵌入式单片机工程辅助Agent 首页"><span class="brand-mark">嵌</span><span>嵌入式单片机工程辅助Agent<small>在线工作台</small></span></a>
+    <nav class="top-actions" aria-label="工程操作">
+      <button id="new-project">新建工程</button>
+      <button id="open-project">打开工程</button>
+      <button id="export-project" class="primary">导出 ZIP</button>
+      <button id="settings" class="settings-btn"><span id="model-dot" class="status-dot"></span><span id="model-label">设置 API</span></button>
+    </nav>
+  </header>
+  <div class="notice" id="storage-notice" hidden role="alert"></div>
+  <main class="workbench">
+    <aside class="explorer panel" aria-label="工程资源管理器">
+      <div class="panel-label">工作区 <span class="badge">浏览器保存</span></div>
+      <label class="sr-only" for="project-select">当前工程</label><select id="project-select"></select>
+      <div class="project-meta" id="project-meta"></div>
+      <div class="tree-head"><span>工程文件 <span id="file-count"></span></span><button id="add-file" class="icon-btn" aria-label="新建文件" title="新建文件">+</button></div>
+      <div id="file-tree" class="file-tree" role="list" aria-label="工程文件"></div>
+      <div class="explorer-bottom">
+        <button id="save-folder" class="full">保存到本地文件夹</button>
+        <div id="folder-status" class="muted small">需要时选择目录，浏览器会请求写入权限。</div>
+        <div class="utility-grid"><button id="learning">学习库</button><button id="memory">会话记忆</button></div>
+        <p class="storage-help">工程、学习资料和会话保存在当前浏览器，不会同步到其他设备。建议定期导出。</p>
+      </div>
+    </aside>
+    <section class="editor-panel panel" aria-label="代码编辑器">
+      <div class="editor-tabs"><div class="file-tab"><span id="file-icon">C</span><span id="file-name">未选择文件</span><span id="dirty" aria-label="未保存" hidden>●</span></div><div class="editor-actions"><button id="copy-code">复制</button><button id="download-file">下载文件</button><button id="save-file" class="primary">保存</button><button id="delete-file" title="删除当前文件" aria-label="删除当前文件">删除</button></div></div>
+      <div class="editor-info"><span id="editor-language">C / C++</span><span id="editor-position">第 1 行，第 1 列</span></div>
+      <div id="editor-empty" class="empty-state"><div class="chip-art" aria-hidden="true">{ }</div><h1>从一个想法，到一份工程</h1><p>在右侧描述需求，或打开已有工程。<br>代码、驱动接口与说明都在这里整理。</p><button id="use-example" class="primary">试用一个开发需求</button></div>
+      <div id="editor-wrap" class="editor-wrap" hidden><div id="line-numbers" aria-hidden="true">1</div><textarea id="code-editor" wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="源代码编辑器"></textarea></div>
+      <footer class="editor-footer"><span id="save-state">就绪</span><span>UTF-8 <span class="footer-separator">|</span> <span id="verify-state">尚未验证</span></span></footer>
+    </section>
+    <aside class="assistant-panel panel" aria-label="AI 开发助手">
+      <div class="assistant-head"><span class="assistant-symbol">✦</span><div><strong>开发助手</strong><small>拆分模块 · 编写代码 · 整理交付</small></div><button id="new-session" class="icon-btn" title="开始新会话" aria-label="开始新会话">+</button></div>
+      <div class="mode-tabs" role="group" aria-label="工作模式"><button data-mode="generate" class="active">开发工程</button><button data-mode="chat">代码问答</button><button data-mode="diagnose">调试诊断</button></div>
+      <div id="conversation" class="conversation" aria-live="polite"></div>
+      <div id="generation-panel" class="generation-panel" hidden><div class="generation-label"><strong id="generation-title">准备开发</strong><button id="cancel-task" class="text-btn danger">取消</button></div><progress id="generation-progress" max="1" value="0"></progress><div id="generation-detail" class="small muted"></div><div id="staged-files"></div></div>
+      <form id="prompt-form" class="composer">
+        <div class="target-controls"><label>平台<select id="platform"><option value="stm32">STM32 标准库</option><option value="arduino">Arduino</option></select></label><label>芯片<select id="mcu"><option value="STM32F103C8T6">STM32F103C8T6</option></select></label></div>
+        <label for="prompt" class="sr-only">需求或问题</label><textarea id="prompt" rows="5" placeholder="描述芯片、器件、引脚和业务逻辑，例如：ADC 每 10ms 采样，16 点平均，每秒串口输出，LED 显示状态。"></textarea>
+        <div class="composer-bottom"><span id="prompt-hint">Ctrl / ⌘ + Enter 发送</span><button id="send" type="submit" class="primary">开始开发</button></div>
+      </form>
+    </aside>
+  </main>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <input type="file" id="folder-input" webkitdirectory multiple hidden>
+  <input type="file" id="zip-input" accept=".zip,application/zip" hidden>
+  <dialog id="settings-dialog" class="modal settings-modal">
+    <div class="modal-head"><div><h2>模型连接</h2><p>使用你自己的 API Key，费用由对应模型平台计费。</p></div><button data-close="settings-dialog" class="icon-btn" aria-label="关闭">×</button></div>
+    <form id="settings-form"><label>服务商<select id="provider"><option value="deepseek">DeepSeek</option><option value="openai">OpenAI</option></select></label><label>模型<input id="model" value="deepseek-chat" maxlength="80" autocomplete="off" required></label><label>API Key<input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="输入服务商提供的 API Key" required></label><p class="privacy-note">密钥仅保留在当前页面内存中，刷新后需要重新输入。请求经本站服务转发至你选择的模型平台，本站不保存密钥，也不会把它写入工程或导出文件。</p><div id="connection-status" role="status" class="muted small"></div><div class="modal-actions"><button type="button" id="test-model">测试连接</button><button type="button" id="clear-key">清除密钥</button><button type="submit" class="primary">使用此连接</button></div></form>
+  </dialog>
+  <dialog id="new-dialog" class="modal compact-modal"><div class="modal-head"><h2>新建工程</h2><button data-close="new-dialog" class="icon-btn" aria-label="关闭">×</button></div><form id="new-form"><label>工程名称<input id="new-name" maxlength="64" value="my_embedded_project" required></label><label>开发平台<select id="new-platform"><option value="stm32">STM32F103C8T6 · SPL 标准库 / Keil</option><option value="arduino">Arduino Uno · Arduino IDE</option></select></label><p class="muted small">新工程先保存在浏览器中。可随时导出 ZIP，或手动选择本地文件夹保存。</p><div class="modal-actions"><button class="primary" type="submit">创建工程</button></div></form></dialog>
+  <dialog id="open-dialog" class="modal compact-modal"><div class="modal-head"><h2>打开工程</h2><button data-close="open-dialog" class="icon-btn" aria-label="关闭">×</button></div><p class="muted">导入的文本源码会作为独立工程保存到当前浏览器，不会自动覆盖原文件。</p><div class="open-options"><button id="choose-folder"><strong>选择工程文件夹</strong><span>读取 .c / .h / .ino / .md 等工程文本</span></button><button id="choose-zip"><strong>导入 ZIP 工程</strong><span>上传并解压文本源码，直接编辑</span></button></div></dialog>
+  <dialog id="records-dialog" class="modal records-modal"><div class="modal-head"><div><h2 id="records-title">学习库</h2><p id="records-subtitle">整理代码与开发经验，保存在当前浏览器。</p></div><button data-close="records-dialog" class="icon-btn" aria-label="关闭">×</button></div><div class="records-toolbar"><input id="record-search" type="search" placeholder="搜索标题、标签或正文" aria-label="搜索资料"><button id="new-record">新建笔记</button><button id="collect-file">收录当前文件</button></div><div class="records-layout"><div id="record-list" class="record-list" role="list"></div><div id="record-detail" class="record-detail"></div></div></dialog>
+  <noscript>请启用 JavaScript 使用在线工程工作台。</noscript>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

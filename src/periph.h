@@ -126,6 +126,8 @@ GeneratedProject generate_from_spec(const ComponentSpec& spec);
 
 // SPL fallback for LED/key/DHT11+buzzer specifications outside the component path.
 GeneratedProject generate_stm32_spl_template(const json& spec);
+GeneratedProject generate_tb6612_project(const json& spec);
+GeneratedProject package_stm32_spl_sources(const std::map<std::string,std::string>& files);
 
 // 从 spec JSON（spec.components/spec.logic/spec.params）还原组件组合
 ComponentSpec component_spec_from_json(const json& spec);

@@ -59,7 +59,7 @@ bool ends_with(const std::string& s, const std::string& suffix) {
 }
 
 std::string read_text(const std::string& path, size_t max_bytes = 512 * 1024) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(fs::u8path(path), std::ios::binary);
     if (!f) return "";
     std::ostringstream ss;
     ss << f.rdbuf();
@@ -70,9 +70,9 @@ std::string read_text(const std::string& path, size_t max_bytes = 512 * 1024) {
 
 bool write_text(const std::string& path, const std::string& content) {
     std::error_code ec;
-    fs::path p(path);
+    auto p = fs::u8path(path);
     if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-    std::ofstream f(path, std::ios::binary);
+    std::ofstream f(fs::u8path(path), std::ios::binary);
     if (!f) return false;
     f.write(content.data(), (std::streamsize)content.size());
     return f.good();
@@ -296,7 +296,7 @@ bool extract_stored(const std::string& zip_path, const std::vector<ZipEntry>& en
     for (const auto& e : entries) {
         if (e.is_dir) {
             std::error_code ec;
-            fs::create_directories(fs::path(dest) / e.name, ec);
+            fs::create_directories(fs::u8path(dest) / fs::u8path(e.name), ec);
             continue;
         }
         if (e.method != 0) { error = "包含压缩条目，需要外部解压工具"; return false; }
@@ -311,9 +311,9 @@ bool extract_stored(const std::string& zip_path, const std::vector<ZipEntry>& en
         if (start + e.comp_size > data.size()) { error = "ZIP 数据越界: " + e.name; return false; }
         std::string content = data.substr(start, e.comp_size);
         std::error_code ec;
-        fs::path out = fs::path(dest) / e.name;
+        fs::path out = fs::u8path(dest) / fs::u8path(e.name);
         fs::create_directories(out.parent_path(), ec);
-        if (!write_text(out.string(), content)) {
+        if (!write_text(out.u8string(), content)) {
             error = "写入解压文件失败: " + e.name;
             return false;
         }
@@ -325,19 +325,25 @@ bool copy_tree(const std::string& src, const std::string& dst, std::string& erro
                json& info) {
     static const std::set<std::string> skip_dirs = {
         ".git", ".svn", ".vs", ".idea", "build", "Build", "Debug", "Release",
-        "node_modules", "__pycache__", ".vscode", "out", "Objects", "Listings"};
+        "node_modules", "__pycache__", ".vscode", ".mwb-trash", "out", "Objects", "Listings"};
     std::error_code ec;
-    fs::path s(src);
+    auto s = fs::u8path(src);
     if (!fs::is_directory(s, ec)) { error = "目录不存在: " + src; return false; }
     if (fs::is_symlink(s, ec)) { error = "工程根目录是符号链接，出于安全拒绝导入"; return false; }
+    const auto inside = fs::relative(fs::u8path(dst), s, ec);
+    if (!ec && !inside.empty() && *inside.begin() != "..") {
+        error = "请选择独立工程文件夹，不能将包含工作区 output 的上级目录作为修改任务输入";
+        return false;
+    }
+    ec.clear();
     int files = 0;
     long long total = 0;
     for (fs::recursive_directory_iterator it(s, ec), end; it != end; it.increment(ec)) {
         if (ec) { error = "遍历目录失败: " + ec.message(); return false; }
-        std::string name = it->path().filename().string();
+        std::string name = it->path().filename().u8string();
         if (it->is_symlink()) {
             error = "工程包含符号链接，出于安全拒绝导入: " +
-                    fs::relative(it->path(), s, ec).generic_string();
+                    fs::relative(it->path(), s, ec).generic_u8string();
             return false;
         }
         if (it->is_directory()) {
@@ -348,14 +354,14 @@ bool copy_tree(const std::string& src, const std::string& dst, std::string& erro
         std::error_code e2;
         auto sz = fs::file_size(it->path(), e2);
         if (e2 || sz > 10u * 1024 * 1024) continue;
-        std::string rel = fs::relative(it->path(), s, e2).generic_string();
+        std::string rel = fs::relative(it->path(), s, e2).generic_u8string();
         if (e2) continue;
         std::string norm;
         if (!safe_rel_path(rel, norm)) continue;
         if (++files > 3000) { error = "工程文件数超过 3000 上限"; return false; }
         total += (long long)sz;
         if (total > 100LL * 1024 * 1024) { error = "工程总大小超过 100MB 上限"; return false; }
-        fs::path out = fs::path(dst) / norm;
+        fs::path out = fs::u8path(dst) / fs::u8path(norm);
         fs::create_directories(out.parent_path(), e2);
         fs::copy_file(it->path(), out, fs::copy_options::overwrite_existing, e2);
         if (e2) { error = "复制文件失败: " + rel + " (" + e2.message() + ")"; return false; }
@@ -378,11 +384,11 @@ void flatten_single_root(const std::string& dir) {
     for (fs::directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec))
         children.push_back(it->path());
     for (const auto& c : children) {
-        std::string name = c.filename().string();
+        std::string name = c.filename().u8string();
         std::error_code e2;
-        fs::rename(c, fs::path(dir) / name, e2);
+        fs::rename(c, fs::u8path(dir) / fs::u8path(name), e2);
         if (e2) {
-            fs::copy(c, fs::path(dir) / name,
+            fs::copy(c, fs::u8path(dir) / fs::u8path(name),
                      fs::copy_options::recursive | fs::copy_options::overwrite_existing, e2);
             if (!e2) fs::remove_all(c, e2);
         }
@@ -454,13 +460,13 @@ bool import_project_files(const std::string& source, bool is_zip,
                           const std::string& dest_root,
                           std::string& error, json& info) {
     std::error_code ec;
-    fs::path dst = fs::path(dest_root) / "input";
+    fs::path dst = fs::u8path(dest_root) / "input";
     fs::remove_all(dst, ec);
     fs::create_directories(dst, ec);
     if (ec) { error = "无法创建导入目录: " + ec.message(); return false; }
 
     if (!is_zip) {
-        if (!copy_tree(source, dst.string(), error, info)) return false;
+        if (!copy_tree(source, dst.u8string(), error, info)) return false;
         info["source"] = source;
         info["type"] = "directory";
         return true;
@@ -476,11 +482,11 @@ bool import_project_files(const std::string& source, bool is_zip,
         if (!e.is_dir && e.method != 0) all_stored = false;
 
     if (all_stored) {
-        if (!extract_stored(source, entries, dst.string(), error)) return false;
+        if (!extract_stored(source, entries, dst.u8string(), error)) return false;
     } else {
         // 使用系统 bsdtar（先校验过条目名，且解压目录受限于临时目录）
         std::string tar = resolve_exe("tar");
-        ProcResult pr = run_process(tar, {"-xf", source, "-C", dst.string()},
+        ProcResult pr = run_process(tar, {"-xf", source, "-C", dst.u8string()},
                                     "", 120000, 1024 * 1024);
         if (!pr.started || pr.exit_code != 0) {
             error = "ZIP 解压失败（需要 tar/bsdtar 支持）: " + utf8_prefix(pr.error + " " + pr.stderr_text, 200);
@@ -498,7 +504,7 @@ bool import_project_files(const std::string& source, bool is_zip,
             if (!it->is_regular_file()) continue;
             fs::path rel = fs::relative(it->path(), dst, ec);
             if (ec) continue;
-            std::string name = rel.generic_string();
+            std::string name = rel.generic_u8string();
             auto dit = declared.find(name);
             if (dit == declared.end()) {
                 error = "ZIP 解压出现未声明文件，拒绝导入: " + name;
@@ -521,14 +527,14 @@ bool import_project_files(const std::string& source, bool is_zip,
         }
     }
 
-    flatten_single_root(dst.string());
+    flatten_single_root(dst.u8string());
 
     // 解压后再校验：拒绝符号链接（tar 兜底解压时尤其重要）
     for (fs::recursive_directory_iterator it(dst, ec), end; it != end; it.increment(ec)) {
         if (ec) break;
         if (it->is_symlink()) {
             error = "ZIP 解压产生符号链接，出于安全拒绝导入: " +
-                    fs::relative(it->path(), dst, ec).generic_string();
+                    fs::relative(it->path(), dst, ec).generic_u8string();
             fs::remove_all(dst, ec);
             return false;
         }
@@ -543,8 +549,8 @@ bool import_project_files(const std::string& source, bool is_zip,
         fs::path rel = fs::relative(it->path(), dst_abs, ec);
         if (ec || rel.empty()) continue;
         std::string norm;
-        if (!safe_rel_path(rel.generic_string(), norm)) {
-            error = "ZIP 解压越界: " + rel.generic_string();
+        if (!safe_rel_path(rel.generic_u8string(), norm)) {
+            error = "ZIP 解压越界: " + rel.generic_u8string();
             return false;
         }
         ++files;
@@ -569,19 +575,19 @@ bool import_project_files(const std::string& source, bool is_zip,
 std::vector<std::string> list_project_files(const std::string& project_dir) {
     static const std::set<std::string> skip_dirs = {
         ".git", ".svn", ".vs", ".idea", "build", "Build", "Debug", "Release",
-        "node_modules", "__pycache__", "obj", "out"};
+        "node_modules", "__pycache__", ".mwb-trash", "obj", "out"};
     std::vector<std::string> out;
     std::error_code ec;
-    fs::path root(project_dir);
+    auto root = fs::u8path(project_dir);
     for (fs::recursive_directory_iterator it(root, ec), end; it != end; it.increment(ec)) {
         if (ec) break;
-        std::string name = it->path().filename().string();
+        std::string name = it->path().filename().u8string();
         if (it->is_directory()) {
             if (skip_dirs.count(name)) it.disable_recursion_pending();
             continue;
         }
         if (!it->is_regular_file()) continue;
-        std::string rel = fs::relative(it->path(), root, ec).generic_string();
+        std::string rel = fs::relative(it->path(), root, ec).generic_u8string();
         if (ec) continue;
         std::string norm;
         if (!safe_rel_path(rel, norm)) continue;
@@ -602,7 +608,7 @@ struct ParsedFile {
 
 std::string classify(const std::string& path) {
     std::string low = lower(path);
-    std::string name = lower(fs::path(path).filename().string());
+    std::string name = lower(fs::u8path(path).filename().u8string());
     if (name == "cmakelists.txt" || name == "makefile" || ends_with(low, ".mk") ||
         ends_with(low, ".uvprojx") || ends_with(low, ".uvproj") ||
         ends_with(low, ".cproject") || name == "platformio.ini")
@@ -649,18 +655,18 @@ ProjectIndex scan_project(const std::string& project_dir) {
     ProjectIndex idx;
     idx.root = project_dir;
     std::error_code ec;
-    fs::path root(project_dir);
-    idx.name = fs::absolute(root, ec).filename().string();
+    auto root = fs::u8path(project_dir);
+    idx.name = fs::absolute(root, ec).filename().u8string();
     if (idx.name.empty()) idx.name = "project";
 
     std::vector<ParsedFile> texts;
     for (const auto& rel : list_project_files(project_dir)) {
-        std::string full = (root / rel).string();
+        std::string full = (root / fs::u8path(rel)).u8string();
         ProjectFileInfo fi;
         fi.path = rel;
         fi.kind = classify(rel);
         std::error_code e2;
-        fi.size = (long long)fs::file_size(full, e2);
+        fi.size = (long long)fs::file_size(fs::u8path(full), e2);
         if (e2) fi.size = 0;
         idx.files.push_back(fi);
 
@@ -671,7 +677,7 @@ ProjectIndex scan_project(const std::string& project_dir) {
         texts.push_back({rel, content, fi.kind});
 
         std::string low = lower(rel);
-        std::string base = lower(fs::path(rel).filename().string());
+        std::string base = lower(fs::u8path(rel).filename().u8string());
         if (fi.kind == "build") idx.build_files.push_back(rel);
         if (base.rfind("startup_", 0) == 0) idx.has_startup = true;
         if (ends_with(low, ".ld")) idx.has_linker = true;
@@ -682,7 +688,7 @@ ProjectIndex scan_project(const std::string& project_dir) {
     // 构建体系
     for (const auto& f : idx.files) {
         std::string low = lower(f.path);
-        std::string base = lower(fs::path(f.path).filename().string());
+        std::string base = lower(fs::u8path(f.path).filename().u8string());
         if (base == "platformio.ini") idx.build_system = "platformio";
         else if (ends_with(low, ".cproject") && idx.build_system.empty()) idx.build_system = "stm32cubeide";
         else if (ends_with(low, ".uvprojx") && idx.build_system.empty()) idx.build_system = "keil";
@@ -698,7 +704,7 @@ ProjectIndex scan_project(const std::string& project_dir) {
     for (const auto& f : idx.files) {
         if (f.kind != "header") continue;
         all_headers.insert(f.path);
-        std::string base = lower(fs::path(f.path).filename().string());
+        std::string base = lower(fs::u8path(f.path).filename().u8string());
         header_by_base[base] = f.path;
         base_count[base]++;
     }
@@ -722,7 +728,7 @@ ProjectIndex scan_project(const std::string& project_dir) {
         for (std::sregex_iterator it(pf.content.begin(), pf.content.end(), inc_re), end;
              it != end; ++it) {
             std::string header = (*it)[1].str();
-            std::string dir = fs::path(pf.path).parent_path().generic_string();
+            std::string dir = fs::u8path(pf.path).parent_path().generic_u8string();
             std::vector<std::string> cands = {header};
             if (!dir.empty()) cands.push_back(dir + "/" + header);
             std::string resolved;
@@ -732,7 +738,7 @@ ProjectIndex scan_project(const std::string& project_dir) {
             }
             if (resolved.empty()) {
                 // 头文件目录（如 Core/Inc）中的同名文件
-                std::string base = lower(fs::path(header).filename().string());
+                std::string base = lower(fs::u8path(header).filename().u8string());
                 auto hit = header_by_base.find(base);
                 if (hit != header_by_base.end()) resolved = hit->second;
             }
@@ -798,12 +804,12 @@ ProjectIndex scan_project(const std::string& project_dir) {
 std::map<std::string, std::string> read_project_text(
     const std::string& project_dir, const std::vector<std::string>& only) {
     std::map<std::string, std::string> out;
-    fs::path root(project_dir);
+    auto root = fs::u8path(project_dir);
     std::vector<std::string> list = only;
     if (list.empty()) list = list_project_files(project_dir);
     for (const auto& rel : list) {
         if (!text_like(rel)) continue;
-        std::string content = read_text((root / rel).string());
+        std::string content = read_text((root / fs::u8path(rel)).u8string());
         if (content.empty()) continue;
         out[rel] = content;
     }
@@ -814,7 +820,7 @@ bool write_project_file(const std::string& project_dir, const std::string& rel,
                         const std::string& content, std::string& error) {
     std::string norm;
     if (!safe_rel_path(rel, norm)) { error = "非法文件路径: " + rel; return false; }
-    if (!write_text((fs::path(project_dir) / norm).string(), content)) {
+    if (!write_text((fs::u8path(project_dir) / fs::u8path(norm)).u8string(), content)) {
         error = "写入文件失败: " + rel;
         return false;
     }
@@ -829,26 +835,26 @@ bool project_path_ok(const std::string& rel) {
 bool copy_project_dir(const std::string& src, const std::string& dst, std::string& error) {
     static const std::set<std::string> skip_dirs = {
         ".git", ".svn", ".vs", ".idea", "build", "Build", "Debug", "Release",
-        "node_modules", "__pycache__", "obj", "out"};
+        "node_modules", "__pycache__", ".mwb-trash", "obj", "out"};
     std::error_code ec;
-    fs::path s(src), d(dst);
+    auto s = fs::u8path(src), d = fs::u8path(dst);
     if (!fs::is_directory(s, ec)) { error = "工程目录不存在: " + src; return false; }
     fs::remove_all(d, ec);
     fs::create_directories(d, ec);
     if (ec) { error = "无法创建目录: " + ec.message(); return false; }
     for (fs::recursive_directory_iterator it(s, ec), end; it != end; it.increment(ec)) {
         if (ec) { error = "遍历工程失败: " + ec.message(); return false; }
-        std::string name = it->path().filename().string();
+        std::string name = it->path().filename().u8string();
         if (it->is_directory()) {
             if (skip_dirs.count(name)) it.disable_recursion_pending();
             continue;
         }
         if (!it->is_regular_file()) continue;
-        std::string rel = fs::relative(it->path(), s, ec).generic_string();
+        std::string rel = fs::relative(it->path(), s, ec).generic_u8string();
         if (ec) continue;
         std::string norm;
         if (!safe_rel_path(rel, norm)) continue;
-        fs::path out = d / norm;
+        fs::path out = d / fs::u8path(norm);
         fs::create_directories(out.parent_path(), ec);
         fs::copy_file(it->path(), out, fs::copy_options::overwrite_existing, ec);
         if (ec) { error = "复制文件失败: " + rel + " (" + ec.message() + ")"; return false; }
@@ -1207,7 +1213,7 @@ std::string project_context_for_llm(const ProjectIndex& index,
     };
     for (const auto& kv : files) {
         std::string low = lower(kv.first);
-        std::string base = lower(fs::path(kv.first).filename().string());
+        std::string base = lower(fs::u8path(kv.first).filename().u8string());
         if (base == "main.c" || base == "main.cpp" || base == "main.h") push_if(kv.first);
         (void)low;
     }

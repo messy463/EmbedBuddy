@@ -488,6 +488,23 @@ static std::string spl_main(const Cfg& c) {
     return o.str();
 }
 
+static std::set<std::string> spl_driver_dependencies(const std::map<std::string,std::string>& files) {
+    std::set<std::string> drivers={"gpio","rcc","flash","exti","usart","tim"};
+    for (const auto& module : std::vector<std::pair<std::string,std::string>>{
+        {"adc","ADC_"},{"dma","DMA_"},{"i2c","I2C_"},{"spi","SPI_"},{"can","CAN_"},
+        {"pwr","PWR_"},{"bkp","BKP_"},{"rtc","RTC_"},{"crc","CRC_"},
+        {"iwdg","IWDG_"},{"wwdg","WWDG_"},{"dac","DAC_"}}) {
+        for (const auto& file : files) {
+            if (file.first.size()<2 || (file.first.substr(file.first.size()-2)!=".c" &&
+                file.first.substr(file.first.size()-2)!=".h")) continue;
+            if (file.second.find(module.second)!=std::string::npos ||
+                file.second.find("stm32f10x_"+module.first+".h")!=std::string::npos)
+                drivers.insert(module.first);
+        }
+    }
+    return drivers;
+}
+
 static std::string spl_keil(const std::map<std::string, std::string>& files) {
     std::ostringstream o;
     o << R"XML(<?xml version="1.0" encoding="UTF-8"?>
@@ -536,7 +553,7 @@ static std::string spl_keil(const std::map<std::string, std::string>& files) {
     };
     for (const auto& f : files) if (f.first.size() > 2 && f.first.substr(f.first.size() - 2) == ".c") file(f.first, 1);
     o << "</Files></Group><Group><GroupName>ST SPL and CMSIS (run setup_keil.ps1 first)</GroupName><Files>\n";
-    for (const char* driver : {"gpio", "rcc", "flash", "exti", "usart", "tim"})
+    for (const auto& driver : spl_driver_dependencies(files))
         file(std::string("Libraries/STM32F10x_StdPeriph_Driver/src/stm32f10x_") + driver + ".c", 1);
     file("Libraries/STM32F10x_StdPeriph_Driver/src/misc.c", 1);
     file("Libraries/CMSIS/CM3/DeviceSupport/ST/STM32F10x/system_stm32f10x.c", 1);

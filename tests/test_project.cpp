@@ -145,6 +145,16 @@ int main() {
     check(ok, "目录导入成功", err);
     check(fs::exists("output/test_proj/input/Core/Src/main.c"), "工程已复制到 input/");
     check(fs::exists("data/sample_project/Core/Src/main.c"), "原始工程仍在（只读导入）");
+    {
+        const std::string source = "output/test_proj_local/本地工程";
+        const std::string snapshot = "output/test_proj_local/snapshot";
+        const std::string file = "Src/驱动.c";
+        const std::string body = "int board_ready(void) { return 1; }\n";
+        check(write_project_file(source, file, body, err), "写入中文文件名");
+        check(import_project_files(source, false, snapshot, err, info), "从中文工程目录创建任务快照", err);
+        const auto copied = read_project_text(snapshot + "/input");
+        check(copied.count(file) && copied.at(file) == body, "中文源码在快照中的文件名与内容一致");
+    }
 
     // ---------------- T3 ZIP 安全 ----------------
     std::cout << "\n[T3] ZIP 导入与路径穿越防护\n";

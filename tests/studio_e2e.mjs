@@ -188,7 +188,7 @@ async function main() {
       "!!document.querySelector('#btn-send') && !!document.querySelector('#file-tree')"), 20000);
     check(!!ready, 'Studio 页面与组件加载');
     const title = await cdp.eval('document.title');
-    check(/MiniEmbedBuddy Studio/.test(title), '标题正确', title);
+    check(title === '嵌入式单片机工程辅助Agent', '标题正确', title);
     check(await cdp.eval("document.querySelectorAll('.tab-pane').length") >= 5, '五个工作区面板存在');
     check(await cdp.eval("document.querySelectorAll('#task-list .item').length") > 0, '任务历史来自后端');
     await cdp.shot(path.join(OUT, '_studio_cdp_1_home.png'));

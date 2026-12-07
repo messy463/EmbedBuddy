@@ -1,0 +1,29 @@
+.modal:has(.mem-desk) { width: min(900px, 94vw); }
+.mem-desk { display: grid; grid-template-columns: minmax(170px, .8fr) minmax(240px, 1.6fr); gap: 20px; }
+.mem-desk aside { min-width: 0; border-right: 1px solid var(--border); padding-right: 14px; }
+.mem-desk input[type=search] { width: 100%; padding: 8px; background: var(--bg-2); color: var(--text); border: 1px solid var(--border-2); border-radius: 6px; }
+.mem-count, .mem-meta { margin: 8px 0; color: var(--text-3); font-size: 11px; }
+.mem-desk nav { display: grid; gap: 4px; max-height: 48vh; overflow: auto; }
+.mem-item { width: 100%; padding: 8px; text-align: left; color: var(--text-2); background: transparent; border: 1px solid transparent; border-radius: 7px; cursor: pointer; }
+.mem-item:hover, .mem-item[aria-current=true] { background: var(--panel-2); border-color: var(--border-2); }
+.mem-item[aria-current=true] { border-left: 3px solid var(--accent); }
+.mem-item strong, .mem-item small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.mem-item small { color: var(--text-3); margin-top: 3px; }
+.mem-desk article { min-width: 0; }
+.mem-desk h4 { margin: 8px 0; }
+.mem-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.mem-fields { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; }
+.mem-fields dt { color: var(--text-3); }
+.mem-fields dd { margin: 0; overflow-wrap: anywhere; }
+.mem-actions { display: flex; flex-wrap: wrap; gap: 7px; margin: 12px 0; }
+.mem-source { margin-top: 14px; padding-top: 8px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.mem-source summary { color: var(--text-2); cursor: pointer; }
+.mem-source .mem-text { margin-top: 8px; }
+.mem-form textarea { resize: vertical; }
+.mem-error { color: var(--red); }
+.mem-error button { margin-left: 6px; }
+@media (max-width: 620px) {
+  .mem-desk { grid-template-columns: minmax(0,1fr); gap: 8px; }
+  .mem-desk aside { padding-right: 0; border-right: 0; border-bottom: 1px solid var(--border); }
+  .mem-desk nav { max-height: 20vh; }
+}

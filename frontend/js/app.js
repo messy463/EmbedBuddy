@@ -34,7 +34,7 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('error', e => {
     logConsole('前端错误: ' + (e.message || e.error), 'err');
   });
-  logConsole('MiniEmbedBuddy Studio 已加载', 'ok');
+  logConsole('嵌入式单片机工程辅助Agent 已加载', 'ok');
 });
 
 /* ================= 主题 ================= */
@@ -107,7 +107,12 @@ function bindTopbar() {
   };
   $('#btn-api').onclick = openLlmConfig;
   $('#btn-explain').onclick = explainCurrentLine;
-  $('#btn-refresh-ws').onclick = refreshWorkspace;
+  $('#btn-refresh-ws').onclick = async () => {
+    if (store.fsRoot) {
+      try { await IDE.refreshTree(); } catch (e) { toast(e.message, 'err'); }
+    }
+    await refreshWorkspace();
+  };
   $('#btn-refresh-tasks').onclick = refreshWorkspace;
 }
 
@@ -179,6 +184,7 @@ async function refreshConfig() {
 async function refreshWorkspace() {
   try {
     const ws = await API.get('/api/workspace');
+    if (typeof IDE !== 'undefined') ws.projects = [...IDE.recent(), ...(ws.projects || [])];
     store.workspace = ws;
     renderTaskList(ws.tasks || []);
     renderProjectList(ws.projects || []);
@@ -210,17 +216,14 @@ function renderTaskList(tasks) {
 function renderProjectList(projects) {
   const host = $('#project-list');
   if (!host) return;
-  if (!projects.length) { host.innerHTML = '<div class="empty">暂无导入工程</div>'; return; }
+  if (!projects.length) { host.innerHTML = '<div class="empty">打开或新建工程后会显示在这里</div>'; return; }
   host.innerHTML = projects.map(p => `<div class="item" data-project="${esc(p.project_id)}">
       <b>${esc(p.name && p.name !== 'input' ? p.name : p.project_id)}</b>
-      <div class="meta"><span>${esc(p.project_id)}</span><span>${esc(p.mcu || '')}</span><span>${esc(p.build_system || '')}</span><span>${p.files} 文件</span></div>
+      <div class="meta"><span>${esc(p.path || p.project_id)}</span><span>${esc(p.mcu || '')}</span><span>${esc(p.build_system || '')}</span><span>${p.files} 文件</span></div>
     </div>`).join('');
   $$('#project-list .item').forEach(el => {
     el.onclick = () => {
-      store.projectId = el.dataset.project;
-      const sel = $('#project-select');
-      if (sel) sel.value = store.projectId;
-      loadProject(store.projectId);
+      loadProject(el.dataset.project);
     };
   });
 }
@@ -255,6 +258,7 @@ function renderComponentChips() {
 
 /* ================= 任务加载 / 轮询 ================= */
 function startTask(taskId) {
+  if (typeof IDE !== 'undefined') IDE.unbindDisk();
   store.taskId = taskId;
   history.replaceState(null, '', '#task=' + encodeURIComponent(taskId));
   store.task = null;
@@ -286,8 +290,10 @@ async function pollTask() {
   pollBusy = true;
   try {
     const task = await API.get('/api/task/' + store.taskId);
+    if (task.id !== store.taskId) return;
     store.task = task;
     await applyTask(task);
+    if (task.id !== store.taskId) return;
     const terminal = ['done', 'failed', 'cancelled'].includes(task.status);
     const waiting = task.status === 'waiting_confirm';
     if (!terminal && !waiting) {
@@ -337,9 +343,22 @@ async function applyTask(task) {
   setTaskBadge(stMap[task.status] || task.status, task.status === 'done' ? 'done' : (task.status === 'failed' ? 'fail' : 'run'));
   $('#agent-dot').className = 'live-dot ' + (task.status === 'failed' ? 'err' : (['done', 'cancelled', 'archived'].includes(task.status) ? '' : 'on'));
   $('#btn-cancel-task').style.display = ['done', 'failed', 'cancelled', 'archived'].includes(task.status) ? 'none' : '';
+  const generationStatus = $('#generation-status');
+  if (generationStatus) {
+    const progress=task.generation_progress;
+    generationStatus.hidden=!progress;
+    if (progress) {
+      const stage={planning:'正在设计模块与公共接口',generating:'正在逐文件生成',validating:'正在检查代码和接口',failed:'生成阶段出现错误'}[progress.stage] || progress.stage;
+      generationStatus.textContent=(task.status==='done' ? '文件已生成并交付' : stage) +
+        (progress.total ? ' '+progress.completed+'/'+progress.total : '') +
+        (progress.file ? ' · '+progress.file : '') +
+        (progress.error?.message ? ' · '+progress.error.message : '');
+    }
+  }
 
   // 文件树（工程修改任务需要等待工程文件列表）
   await loadTaskFiles(task);
+  if (task.id !== store.taskId) return;
   // 流程 / 构建 / 成品
   DAG.render(task.steps || []);
   renderBuildPanel(task);
@@ -373,8 +392,9 @@ async function loadTaskFiles(task) {
   if (task.project_mode) {
     // 工程修改任务：文件来自该任务的 work 工作副本
     try {
-      if (typeof IDE !== 'undefined' && IDE.unbindDisk) IDE.unbindDisk();
+      if (store.fsRoot && typeof IDE !== 'undefined') IDE.unbindDisk();
       const info = await API.get('/api/task/' + task.id + '/files');
+      if (task.id !== store.taskId) return;
       store.projectBase = info.base || 'work';
       const list = (info.files || []).map(f => ({ path: f.path, size: f.size }));
       store.treeFiles = new Map(list.map(f => [f.path, { size: f.size }]));
@@ -393,10 +413,11 @@ async function loadTaskFiles(task) {
     store.boundTaskId = task.id;
     try {
       const h = await API.get('/api/health');
+      if (task.id !== store.taskId) return;
       const base = String(h.cwd || '').replace(/\\/g, '/').replace(/\/+$/, '');
       if (base) {
-        await IDE.openFolder(base + '/output/' + task.id + '/project');
-        return;
+        if (await IDE.openFolder(base + '/output/' + task.id + '/project', { task: true })) return;
+        store.boundTaskId = null;
       }
     } catch (e) {
       store.boundTaskId = null;   // 绑定失败，下次再试
@@ -638,6 +659,12 @@ function renderResultPanel(task) {
     } catch (e) { toast('撤销失败：' + e.message, 'err'); }
   };
   const saveLib = $('#btn-save-lib');
+  if (task.status === 'done') {
+    const deliver = document.createElement('button');
+    deliver.className = 'btn small primary'; deliver.textContent = '预览并写入本地工程';
+    deliver.onclick = () => ProjectDelivery.preview(task,ProjectDelivery.roots.get(task.id));
+    host.querySelector('.card-head').appendChild(deliver);
+  }
   if (saveLib) saveLib.onclick = async () => {
     saveLib.disabled = true;
     try {
@@ -738,10 +765,12 @@ function showDangerConfirm(task) {
 
 async function loadTask(taskId) {
   if (!taskId) return;
-  history.replaceState(null, '', '#task=' + encodeURIComponent(taskId));
+  if (typeof IDE !== 'undefined' && !IDE.mayLeave()) return;
   try {
     clearPoll();
     const task = await API.get('/api/task/' + taskId);
+    if (typeof IDE !== 'undefined') IDE.unbindDisk();
+    history.replaceState(null, '', '#task=' + encodeURIComponent(taskId));
     store.taskId = task.id;
     store.task = task;
     store.files = new Map();
@@ -782,14 +811,19 @@ async function loadTask(taskId) {
 function bindImport() {
   $('#btn-import').onclick = () => {
     openModal({
-      title: '导入现有 STM32 工程',
+      title: '打开或导入工程',
       body: `
-        <label>本地工程目录（推荐）</label>
+        <label for="import-path">本地工程文件夹</label>
         <input type="text" id="import-path" placeholder="例如 data/sample_project 或 D:\\work\\my_stm32_project">
-        <p class="muted" style="font-size:11.5px">目录会被复制到工作区 input/，原工程只读，不会被直接修改。</p>
-        <label>或上传 ZIP</label>
+        <button class="btn small" id="import-browse">浏览目录…</button>
+        <p class="muted">打开后，Ctrl+S 直接写回这个文件夹。</p>
+        <label for="import-zip">或导入 ZIP 压缩包</label>
         <input type="file" id="import-zip" accept=".zip">
-        <div id="import-msg" class="muted" style="margin-top:8px"></div>`,
+        <p class="muted">ZIP 将解压到本机工作区，编辑保存到解压后的工程。</p>
+        <div id="import-msg" class="muted" role="status"></div>`,
+      onMount() {
+        $('#import-browse').onclick = () => IDE.openFolderDialog(path => { $('#import-path').value = path; $('#import-zip').value = ''; });
+      },
       buttons: [
         { label: '取消', cls: 'btn ghost' },
         {
@@ -797,11 +831,18 @@ function bindImport() {
             const msg = $('#import-msg');
             const path = ($('#import-path').value || '').trim();
             const file = ($('#import-zip').files || [])[0];
+            if (!path && !file) { msg.textContent = '请选择文件夹或 ZIP'; return; }
+            if (path && file) { msg.textContent = '请只选择一个来源：本地文件夹或 ZIP'; return; }
+            if (!IDE.mayLeave()) return;
+            if (path) {
+              if (await IDE.openFolder(path, { checked: true })) closeModal();
+              else msg.textContent = '无法打开此目录，请核对位置与访问权限。';
+              return;
+            }
             msg.textContent = '正在导入并分析工程…';
             try {
               let res;
               if (file) res = await API.upload('/api/project/import', file);
-              else if (path) res = await API.post('/api/project/import', { path });
               else { msg.textContent = '请输入目录路径或选择 ZIP'; return; }
               if (!res.ok) { msg.textContent = '导入失败：' + (res.error || ''); return; }
               closeModal();
@@ -813,7 +854,7 @@ function bindImport() {
               store.projectId = res.project_id;
               Agent.setMode('modify');
               $$('#agent-mode button').forEach(b => b.classList.toggle('active', b.dataset.mode === 'modify'));
-              await loadProject(res.project_id);
+              await loadProject(res.project_id, true);
             } catch (e) {
               msg.textContent = '导入失败：' + e.message;
             }
@@ -824,27 +865,20 @@ function bindImport() {
   };
 }
 
-async function loadProject(projectId) {
-  history.replaceState(null, '', '#project=' + encodeURIComponent(projectId));
-  // 切到「导入工程」时必须解除「任务产物绑定磁盘」的状态，
-  // 否则读文件仍指向上一个任务的 output/<task>/project，工程里的 Core/Src/main.c 会找不到
-  if (typeof IDE !== 'undefined' && IDE.unbindDisk) IDE.unbindDisk();
+async function loadProject(projectId, checked = false) {
+  if (!checked && !IDE.mayLeave()) return false;
+  if (projectId.startsWith('local:')) {
+    const item = IDE.recent().find(p => p.project_id === projectId);
+    if (!item) { toast('请使用「打开文件夹」重新选择此本地工程', 'err'); return false; }
+    return IDE.openFolder(item.path, { checked: true });
+  }
   try {
     const info = await API.get('/api/project/' + projectId + '/files');
     store.projectBase = info.base || 'work';
-    const list = (info.files || []).map(f => ({ path: f.path, size: f.size }));
-    store.files = new Map();
-    store.openTabs = [];
-    store.activeFile = null;
-    Editor.setTreeFiles(list);
-    const preferred = list.find(f => /(^|\/)main\.c$/.test(f.path)) ||
-      list.find(f => /README\.md$/i.test(f.path)) || list[0];
-    if (preferred) { await Editor.open(preferred.path); switchTab('code'); }
-    $('#center-hint').textContent = projectId + ' · ' + (info.name || '');
-    Agent.add('system', '已载入工程 ' + esc(info.name || projectId) + '（' +
-      (info.files || []).length + ' 个文件，' + esc(info.mcu || '') + '）');
+    return await IDE.openFolder('output/' + projectId + '/' + store.projectBase, { checked: true, project: info });
   } catch (e) {
     toast('加载工程失败：' + e.message, 'err');
+    return false;
   }
 }
 
@@ -1035,35 +1069,8 @@ function openDebug() {
   DebugDesk.open();
 }
 
-async function openLibrary() {
-  let items = [];
-  try { items = await API.get('/api/library'); } catch (e) {}
-  openModal({
-    title: '个人项目学习库',
-    body: items.length ? `<div class="result-list">${items.map((it, i) => `
-        <div class="row" data-lib="${esc(it.id)}"><b>${esc(it.title)}</b>
-        <div class="muted">${esc(it.platform || '')} · ${esc(it.mcu || '')} · ${(it.features || []).map(esc).join(', ')}</div></div>`).join('')}</div>`
-      : '<div class="empty">学习库为空。完成工程后可保存到学习库。</div>',
-    buttons: [{ label: '关闭', cls: 'btn ghost' }],
-    onMount: () => {
-      $$('[data-lib]').forEach(row => {
-        row.onclick = async () => {
-          try {
-            const item = await API.get('/api/library/' + row.dataset.lib);
-            openModal({
-              title: item.title || '学习库条目',
-              body: `<div class="result-list">
-                <div class="row"><b>平台</b><div>${esc(item.platform || '')} / ${esc(item.mcu || '')}</div></div>
-                <div class="row"><b>引脚配置</b><div>${(item.pin_config || []).map(a => esc(a.name + ' → ' + a.pin)).join('<br>') || '-'}</div></div>
-                <div class="row"><b>接线说明</b><pre style="white-space:pre-wrap;font-size:11.5px">${esc(item.wiring || '')}</pre></div>
-              </div>`,
-              buttons: [{ label: '关闭', cls: 'btn ghost' }]
-            });
-          } catch (e) { toast(e.message, 'err'); }
-        };
-      });
-    }
-  });
+function openLibrary() {
+  return LearningLibrary.open();
 }
 
 function openResources() {
@@ -1121,16 +1128,7 @@ async function explainCurrentLine() {
 
 /* ================= 会话记忆 / 工具清单 ================= */
 async function openMemory() {
-  let items = [];
-  try { items = await API.get('/api/memory'); } catch (e) {}
-  openModal({
-    title: '会话记忆（最近需求）',
-    body: items.length ? `<div class="result-list">${items.map(m => `
-      <div class="row"><b>${esc(m.input || '')}</b>
-      <div class="muted">${esc(m.platform || '')} · ${esc(m.mcu || '')} · ${(m.features || []).map(esc).join(', ')}</div></div>`).join('')}</div>`
-      : '<div class="empty">暂无记忆记录</div>',
-    buttons: [{ label: '关闭', cls: 'btn ghost' }]
-  });
+  return MemoryDesk.open();
 }
 
 async function openTools() {

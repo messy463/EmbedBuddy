@@ -1514,6 +1514,30 @@ GeneratedProject generate_from_spec(const ComponentSpec& spec) {    PlatformBack
     return b->generate(copy);
 }
 
+#include "tb6612_codegen.inc"
+
+GeneratedProject package_stm32_spl_sources(const std::map<std::string,std::string>& files) {
+    Cfg cfg;
+    ComponentSpec spec;
+    auto project = spl_project(cfg,spec);
+    for (const auto& f : files) {
+        auto content=f.second;
+        if (!content.empty() && content.back()!='\n') content+='\n';
+        project.files[f.first]=std::move(content);
+    }
+    auto& config=project.files["Core/Inc/stm32f10x_conf.h"];
+    for (const auto& driver : spl_driver_dependencies(project.files)) {
+        const std::string include="#include \"stm32f10x_"+driver+".h\"\n";
+        if (config.find(include)==std::string::npos) {
+            const auto end=config.rfind("#endif");
+            if (end==std::string::npos) config+=include;
+            else config.insert(end,include);
+        }
+    }
+    project.files["Keil/MiniEmbedBuddy.uvprojx"]=spl_keil(project.files);
+    return project;
+}
+
 GeneratedProject generate_stm32_spl_template(const json& spec) {
     Cfg cfg;
     cfg.logic = "blink";

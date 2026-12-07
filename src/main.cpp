@@ -1,6 +1,7 @@
 #include "agent.h"
 #include "diagnostic.h"
 #include "fsapi.h"
+#include "studio_records.h"
 #include "llm.h"
 #include "library.h"
 #include "build.h"
@@ -29,6 +30,30 @@ static std::string read_file(const std::string& path) {
     ss << f.rdbuf();
     return ss.str();
 }
+
+// ---------- 线上多用户模式 ----------
+// MINIBUDDY_ONLINE=1 时：监听 0.0.0.0、关闭本地文件 API、禁止改写服务端模型配置、
+// 模型 Key 由每个用户自己的浏览器携带（X-LLM-Key 头），服务端只在内存里透传。
+static bool online_mode() {
+    static const bool on = [] {
+        const char* v = std::getenv("MINIBUDDY_ONLINE");
+        return v && *v && std::string(v) != "0";
+    }();
+    return on;
+}
+
+static std::string request_llm_key(const httplib::Request& req) {
+    std::string k = req.get_header_value("X-LLM-Key");
+    if (k.empty() && req.has_param("llm_key")) k = req.get_param_value("llm_key");
+    if (k.size() > 512) k = k.substr(0, 512);   // 异常输入保护
+    return k;
+}
+
+// 同步接口（调试诊断/代码讲解/手册解析）用：进入时设置，离开时清除
+struct ScopedLlmKey {
+    explicit ScopedLlmKey(const std::string& k) { LlmClient::set_request_key(k); }
+    ~ScopedLlmKey() { LlmClient::clear_request_key(); }
+};
 
 static json read_json_file(const std::string& path) {
     std::ifstream f(path);
@@ -207,7 +232,7 @@ int main() {
         if (r) {
             bool ours = r->status == 200 && r->body.find("MiniEmbedBuddy") != std::string::npos;
             std::cerr << (ours
-                ? "MiniEmbedBuddy is already running on port "
+                ? "嵌入式单片机工程辅助Agent is already running on port "
                 : "Port is already in use by another HTTP service: ") << port << std::endl;
             std::cerr << "Close the old process (or change port in config.json) and retry." << std::endl;
             return 1;
@@ -218,9 +243,29 @@ int main() {
     Library library;
     httplib::Server svr;
 
+    // 本机 IDE 的 API 可以操作磁盘，只接受本端口的回环域名和同源网页。
+    const std::string port_suffix = ":" + std::to_string(port);
+    svr.set_pre_routing_handler([port, port_suffix](const httplib::Request& req, httplib::Response& res) {
+        using Result = httplib::Server::HandlerResponse;
+        if (req.path.rfind("/api/", 0) != 0) return Result::Unhandled;
+        std::string host = req.get_header_value("Host");
+        for (char& c : host) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        const bool local_host = host == "127.0.0.1" + port_suffix || host == "localhost" + port_suffix ||
+                                (port == 80 && (host == "127.0.0.1" || host == "localhost"));
+        // 浏览器的 Origin 省略默认的 80 端口。
+        std::string authority = host;
+        if (port == 80 && (host == "127.0.0.1:80" || host == "localhost:80"))
+            authority.resize(host.size() - 3);
+        if (local_host && (!req.has_header("Origin") || req.get_header_value("Origin") == "http://" + authority) &&
+            req.get_header_value("Sec-Fetch-Site") != "cross-site") return Result::Unhandled;
+        res.status = 403;
+        res.set_content(json{{"error", "请从本机工作台页面访问此接口"}}.dump(), "application/json; charset=utf-8");
+        return Result::Handled;
+    });
+
     svr.Get("/api/health", [&](const httplib::Request&, httplib::Response& res) {
-        res.set_content(json{{"ok", true}, {"service", "MiniEmbedBuddy"},
-                             {"port", port}, {"cwd", fs::current_path().string()}}.dump(),
+        res.set_content(json{{"ok", true}, {"service", "MiniEmbedBuddy"}, {"display_name", "嵌入式单片机工程辅助Agent"},
+                             {"port", port}, {"cwd", fs::current_path().u8string()}}.dump(),
                         "application/json; charset=utf-8");
     });
 
@@ -281,7 +326,9 @@ int main() {
     });
 
     svr.Get("/api/config", [&](const httplib::Request&, httplib::Response& res) {
-        res.set_content(agent.llm_config().dump(), "application/json; charset=utf-8");
+        json cfg = agent.llm_config();
+        cfg["online"] = online_mode();   // 前端据此切换「用户自带 Key」与本地 IDE 能力
+        res.set_content(cfg.dump(), "application/json; charset=utf-8");
     });
 
     // ---------- 大模型 API 配置管理 ----------
@@ -289,6 +336,14 @@ int main() {
         res.set_content(LlmClient::get_config().dump(), "application/json; charset=utf-8");
     });
     svr.Post("/api/llm", [](const httplib::Request& req, httplib::Response& res) {
+        if (online_mode()) {
+            res.status = 403;
+            res.set_content(json{{"ok", false},
+                                 {"error", "线上模式不把 Key 存到服务器：请在页面右上角「API」里填写，只保存在你自己的浏览器"}}
+                                .dump(),
+                            "application/json; charset=utf-8");
+            return;
+        }
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -298,7 +353,8 @@ int main() {
         bool ok = LlmClient::update_config(body);
         res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
     });
-    svr.Post("/api/llm/test", [](const httplib::Request&, httplib::Response& res) {
+    svr.Post("/api/llm/test", [](const httplib::Request& req, httplib::Response& res) {
+        ScopedLlmKey k(request_llm_key(req));
         res.set_content(LlmClient::test_connection().dump(), "application/json; charset=utf-8");
     });
 
@@ -325,7 +381,15 @@ int main() {
             res.set_content("{\"error\":\"input too long (max 8000 bytes)\"}", "application/json");
             return;
         }
-        std::string id = agent.submit(input);
+        json conversation = body.value("conversation",json::array());
+        if (!conversation.is_array() || conversation.dump().size() > 60000) {
+            res.status = 400; res.set_content("{\"error\":\"会话上下文格式或大小无效\"}","application/json"); return;
+        }
+        for (const auto& m : conversation) if (!m.is_object() || !m.contains("text") || !m["text"].is_string() ||
+            !m.contains("role") || !m["role"].is_string()) {
+            res.status = 400; res.set_content("{\"error\":\"会话消息格式无效\"}","application/json"); return;
+        }
+        std::string id = agent.submit(input, conversation, request_llm_key(req));
         res.set_content(json{{"task_id", id}}.dump(), "application/json; charset=utf-8");
     });
 
@@ -333,6 +397,8 @@ int main() {
         std::string id = req.matches[1];
         json result = agent.status(id);
         if (result.contains("error")) res.status = 404;
+        auto generation=read_json_file("output/"+id+"/generation_progress.json");
+        if (generation.is_object()) result["generation_progress"]=generation;
         res.set_content(result.dump(), "application/json; charset=utf-8");
     });
 
@@ -352,6 +418,22 @@ int main() {
     svr.Get("/api/memory", [&](const httplib::Request&, httplib::Response& res) {
         res.set_content(agent.memory().dump(), "application/json; charset=utf-8");
     });
+    SessionMemory session_memory;
+    svr.Get(R"(/api/memory/(task_[0-9]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        auto result = session_memory.detail(req.matches[1], status);
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post(R"(/api/memory/(task_[0-9]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try { result = session_memory.update(req.matches[1], json::parse(req.body), status); }
+        catch (const json::exception&) { status = 400; result = {{"error", "记忆数据格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法保存记忆，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
 
     svr.Get(R"(/api/zip/([a-zA-Z0-9_]+))", [](const httplib::Request& req, httplib::Response& res) {
         std::string id = req.matches[1];
@@ -366,51 +448,45 @@ int main() {
     });
 
     // ---------- 个人项目学习库 ----------
-    svr.Get("/api/library", [&](const httplib::Request&, httplib::Response& res) {
-        res.set_content(library.list().dump(), "application/json; charset=utf-8");
+    auto library_response = [](httplib::Response& res, auto action) {
+        json result;
+        try {
+            result = action();
+            if (result.is_object() && result.contains("error")) res.status = result.value("http_status", 400);
+        } catch (const json::exception&) {
+            res.status = 400;
+            result = {{"error", "资料数据格式不正确"}};
+        } catch (const std::exception& e) {
+            res.status = 500;
+            result = {{"error", e.what()}};
+        }
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    };
+    svr.Get("/api/library", [&](const httplib::Request& req, httplib::Response& res) {
+        library_response(res, [&] { return library.list(req.get_param_value("q")); });
     });
     svr.Post("/api/library", [&](const httplib::Request& req, httplib::Response& res) {
-        json body;
-        try { body = json::parse(req.body); } catch (...) {
-            res.status = 400;
-            res.set_content("{\"error\":\"bad json\"}", "application/json");
-            return;
-        }
-        if (!body.is_object() || (body.contains("title") && !body["title"].is_string())) {
-            res.status = 400;
-            res.set_content("{\"error\":\"title must be a string\"}", "application/json");
-            return;
-        }
-        if (body.value("title", "").empty()) {
-            res.status = 400;
-            res.set_content("{\"error\":\"title required\"}", "application/json");
-            return;
-        }
-        res.set_content(library.create(body).dump(), "application/json; charset=utf-8");
+        library_response(res, [&] { return library.create(json::parse(req.body)); });
     });
     svr.Get(R"(/api/library/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
-        json result = library.get(req.matches[1]);
-        if (result.contains("error")) res.status = 404;
-        res.set_content(result.dump(), "application/json; charset=utf-8");
+        library_response(res, [&] { return library.get(req.matches[1]); });
+    });
+    svr.Put(R"(/api/library/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
+        library_response(res, [&] { return library.update(req.matches[1], json::parse(req.body)); });
     });
     svr.Delete(R"(/api/library/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
-        bool ok = library.remove(req.matches[1]);
-        res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
+        library_response(res, [&] { return library.remove(req.matches[1], req.get_param_value("revision")); });
     });
     svr.Post(R"(/api/library/save/([a-zA-Z0-9_]+))", [&](const httplib::Request& req, httplib::Response& res) {
-        std::string id = req.matches[1];
-        json task = agent.status(id);
-        if (task.contains("error") || task.value("status", "") != "done") {
-            res.status = 400;
-            res.set_content("{\"error\":\"task not done\"}", "application/json");
-            return;
-        }
-        json entry = library.save_from_task(task);
-        res.set_content(entry.dump(), "application/json; charset=utf-8");
+        library_response(res, [&]() -> json {
+            auto task = agent.status(req.matches[1]);
+            if (task.value("status", "") != "done") return {{"error", "请先完成任务"}};
+            return library.save_from_task(task);
+        });
     });
-
     // ---------- 原理图助手（PDF 芯片手册解析） ----------
     svr.Post("/api/datasheet", [&](const httplib::Request& req, httplib::Response& res) {
+        ScopedLlmKey scoped_key(request_llm_key(req));   // 线上模式：用请求方自己的 Key
         if (!req.is_multipart_form_data() || !req.form.has_file("file")) {
             res.status = 400;
             res.set_content("{\"error\":\"no file\"}", "application/json");
@@ -440,8 +516,7 @@ int main() {
         result["text_chars"] = (long long)text.size();
         result["preview"] = text.size() > 1500 ? text.substr(0, 1500) : text;
 
-        auto summary = LlmClient::summarize_datasheet(text);
-        if (summary) {
+        auto summary = LlmClient::summarize_datasheet(text);        if (summary) {
             result["summary"] = *summary;
             result["parsed_by_llm"] = true;
         } else {
@@ -453,6 +528,7 @@ int main() {
 
     // ---------- 硬件故障诊断助手 ----------
     svr.Post("/api/debug", [&](const httplib::Request& req, httplib::Response& res) {
+        ScopedLlmKey scoped_key(request_llm_key(req));   // 线上模式：用请求方自己的 Key
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -466,6 +542,7 @@ int main() {
 
     // ---------- 代码行级讲解 ----------
     svr.Post("/api/explain", [](const httplib::Request& req, httplib::Response& res) {
+        ScopedLlmKey scoped_key(request_llm_key(req));   // 线上模式：用请求方自己的 Key
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -675,7 +752,7 @@ int main() {
                             "application/json; charset=utf-8");
             return;
         }
-        std::string task_id = agent.submit_project(req.matches[1].str(), instruction);
+        std::string task_id = agent.submit_project(req.matches[1].str(), instruction, request_llm_key(req));
         if (task_id.empty()) {
             res.status = 404;
             res.set_content(json{{"ok", false}, {"error", "project not found"}}.dump(),
@@ -748,11 +825,17 @@ int main() {
         res.set_content(json{{"ok", ok}}.dump(), "application/json; charset=utf-8");
     });
 
-    // 本地文件夹读写 API（Studio 真 IDE：编辑器保存、文件树操作）
-    fsapi::register_routes(svr);
+    // 本地文件夹读写 API：只在本地运行时提供。
+    // 线上/公网演示模式必须关闭——否则等于把服务器（或你的电脑）的文件系统交给任何拿到链接的人。
+    if (!online_mode()) fsapi::register_routes(svr);
+    register_studio_records(svr);
 
-    std::cout << "MiniEmbedBuddy listening on http://localhost:" << port << std::endl;
-    if (!svr.listen("127.0.0.1", port)) {
+    // 线上模式监听 0.0.0.0（配合隧道/反向代理），本地保持只绑回环更安全
+    const char* bind_host = online_mode() ? "0.0.0.0" : "127.0.0.1";
+    std::cout << "嵌入式单片机工程辅助Agent listening on http://"
+              << (online_mode() ? std::string("0.0.0.0") : std::string("localhost"))
+              << ":" << port << (online_mode() ? "（线上模式）" : "") << std::endl;
+    if (!svr.listen(bind_host, port)) {
         std::cerr << "Failed to bind port " << port << std::endl;
         return 1;
     }

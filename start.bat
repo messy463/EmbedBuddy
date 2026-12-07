@@ -1,7 +1,8 @@
 @echo off
+chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-title MiniEmbedBuddy
+title 嵌入式单片机工程辅助Agent
 
 set "PORT=8080"
 if exist "config.json" (
@@ -14,7 +15,7 @@ if exist "config.json" (
 rem 如已在运行，只打开浏览器，避免重复启动
 powershell -NoProfile -Command "try { $r = Invoke-RestMethod ('http://127.0.0.1:%PORT%/api/health') -TimeoutSec 2; if ($r.ok) { exit 0 } } catch { }; exit 1"
 if not errorlevel 1 (
-  echo [INFO] MiniEmbedBuddy is already running on port %PORT%.
+  echo [INFO] 嵌入式单片机工程辅助Agent is already running on port %PORT%.
   echo [INFO] Opening browser: http://127.0.0.1:%PORT%
   start "" "http://127.0.0.1:%PORT%"
   exit /b 0
@@ -35,10 +36,10 @@ if not exist "frontend\index.html" (
   exit /b 1
 )
 
-echo Starting MiniEmbedBuddy from %CD% on port %PORT% ...
-echo Keep the MiniEmbedBuddy server window open while using the web interface.
-start "MiniEmbedBuddy Server" /D "%~dp0" cmd /k minibuddy.exe
+echo Starting 嵌入式单片机工程辅助Agent from %CD% on port %PORT% ...
+echo Keep the 嵌入式单片机工程辅助Agent server window open while using the web interface.
+start "嵌入式单片机工程辅助Agent" /D "%~dp0" cmd /k minibuddy.exe
 timeout /t 2 /nobreak >nul
 start "" "http://127.0.0.1:%PORT%"
 echo Browser opened at http://127.0.0.1:%PORT%
-echo Close the MiniEmbedBuddy server window to stop the service.
+echo Close the 嵌入式单片机工程辅助Agent server window to stop the service.

@@ -1,0 +1,1 @@
+npmmirror=200 loca.lt=200

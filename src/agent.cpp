@@ -72,7 +72,9 @@ Agent::Agent() {
                 task = std::move(queue_.front());
                 queue_.pop_front();
             }
+            LlmClient::set_request_key(task.llm_key);   // 线上多用户：本任务使用提交者自己的 Key
             run(std::move(task));
+            LlmClient::clear_request_key();
         }
     });
 }
@@ -113,11 +115,14 @@ void Agent::enqueue(Task task) {
     queue_cv_.notify_one();
 }
 
-std::string Agent::submit(const std::string& input) {
+std::string Agent::submit(const std::string& input, const json& conversation,
+                          const std::string& llm_key) {
     Task task;
     task.id = next_task_id();
     fs::create_directories("output/" + task.id);
     task.input = input;
+    task.llm_key = llm_key;
+    task.spec["conversation"] = conversation;
     task.status = "pending";
     task.cancel_flag = std::make_shared<std::atomic<bool>>(false);
     task.max_steps = env_int("MINIBUDDY_MAX_STEPS", task.max_steps);
@@ -166,7 +171,7 @@ std::string Agent::import_project(const std::string& source, bool is_zip, json& 
     ProjectIndex idx = scan_project(root + "/input");
     json proj = idx.to_json();
     // 工程名取导入源名称（目录名或 ZIP 文件名），而不是工作目录的 input
-    std::string src_name = fs::path(source).filename().string();
+    std::string src_name = fs::u8path(source).filename().u8string();
     if (is_zip) {
         std::string low = to_lower(src_name);
         if (low.size() > 4 && low.substr(low.size() - 4) == ".zip")
@@ -195,13 +200,20 @@ json Agent::project_info(const std::string& project_id) {
 }
 
 std::string Agent::submit_project(const std::string& project_id,
-                                  const std::string& instruction) {
+                                  const std::string& instruction,
+                                  const std::string& llm_key) {
     json meta;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = projects_.find(project_id);
-        if (it == projects_.end()) return "";
-        meta = it->second;
+        if (it != projects_.end()) meta = it->second;
+    }
+    if (meta.is_null()) {
+        if (project_id.rfind("proj_", 0) != 0 || project_id.size() <= 5 ||
+            project_id.find_first_not_of("0123456789", 5) != std::string::npos) return "";
+        std::ifstream index("output/" + project_id + "/index.json");
+        try { index >> meta; } catch (...) { return ""; }
+        if (!meta.is_object()) return "";
     }
     if (instruction.empty() || instruction.size() > 4000) return "";
 
@@ -209,6 +221,7 @@ std::string Agent::submit_project(const std::string& project_id,
     task.id = next_task_id();
     fs::create_directories("output/" + task.id);
     task.input = instruction;
+    task.llm_key = llm_key;
     task.platform = meta.value("platform", "stm32");
     task.mcu = meta.value("mcu", "STM32F103C8T6");
     task.status = "pending";
@@ -363,7 +376,7 @@ json Agent::project_files(const std::string& project_id) {
     json files = json::array();
     for (const auto& rel : list_project_files(dir)) {
         std::error_code e2;
-        long long size = (long long)fs::file_size(fs::path(dir) / rel, e2);
+        long long size = (long long)fs::file_size(fs::u8path(dir) / fs::u8path(rel), e2);
         files.push_back(json{{"path", rel}, {"size", e2 ? 0 : size}});
     }
     return json{{"ok", true}, {"project_id", project_id}, {"base", base},
@@ -388,7 +401,7 @@ std::string Agent::project_file(const std::string& project_id, const std::string
         dirs.push_back("output/" + project_id + "/input");
     }
     for (const auto& d : dirs) {
-        std::string full = d + "/" + rel;
+        auto full = fs::u8path(d) / fs::u8path(rel);
         std::error_code ec;
         if (!fs::is_regular_file(full, ec)) continue;
         auto sz = fs::file_size(full, ec);
@@ -428,7 +441,7 @@ json Agent::task_files(const std::string& task_id) {
     json files = json::array();
     for (const auto& rel : list_project_files(dir)) {
         std::error_code e2;
-        long long size = (long long)fs::file_size(fs::path(dir) / rel, e2);
+        long long size = (long long)fs::file_size(fs::u8path(dir) / fs::u8path(rel), e2);
         files.push_back(json{{"path", rel}, {"size", e2 ? 0 : size}});
     }
     return json{{"ok", true}, {"task_id", task_id}, {"base", base}, {"files", files}};
@@ -448,7 +461,7 @@ std::string Agent::task_file(const std::string& task_id, const std::string& rel,
             dirs.push_back("output/" + it->second.project_id + "/input");
     }
     for (const auto& d : dirs) {
-        std::string full = d + "/" + rel;
+        auto full = fs::u8path(d) / fs::u8path(rel);
         std::error_code ec;
         if (!fs::is_regular_file(full, ec)) continue;
         auto sz = fs::file_size(full, ec);
@@ -525,8 +538,7 @@ bool Agent::is_dangerous(const std::string& input) const {
 }
 
 json Agent::memory() {
-    std::lock_guard<std::mutex> lk(mtx_);
-    return memory_;
+    return memory_.list();
 }
 
 json Agent::status(const std::string& task_id) {
@@ -709,12 +721,10 @@ void Agent::run(Task task) {
 void Agent::understand(Task& task) {
     const std::string& s = task.input;
     std::string low = to_lower(s);
+    low = std::regex_replace(low,std::regex("tb\\s*-?\\s*6612(?:fng)?"),"tb6612");
 
-    json history;
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        history = memory_;  // 会话记忆快照
-    }
+    json history = memory_.context();
+    const auto conversation = task.spec.value("conversation", json::array());
 
     task.platform = "stm32";
     task.mcu = "STM32F103C8T6";
@@ -755,7 +765,7 @@ void Agent::understand(Task& task) {
         s.find("按键") != std::string::npos) {
         has_key = true; features.push_back("key");
     }
-    if (low.find("motor") != std::string::npos || s.find("电机") != std::string::npos)
+    if (low.find("motor") != std::string::npos || low.find("tb6612") != std::string::npos || s.find("电机") != std::string::npos)
         features.push_back("motor");
     if (low.find("usart") != std::string::npos || low.find("uart") != std::string::npos ||
         s.find("串口") != std::string::npos)
@@ -781,6 +791,7 @@ void Agent::understand(Task& task) {
         period_ms = std::stoll(m[1].str()) * 1000;
 
     task.spec = {
+        {"original_request", s},
         {"platform", task.platform},
         {"mcu", task.mcu},
         {"features", features},
@@ -788,7 +799,11 @@ void Agent::understand(Task& task) {
         {"params", {{"threshold", threshold}, {"period_ms", period_ms}}}
     };
 
+    const std::string requested_platform = task.platform;
+    const std::string requested_mcu = task.mcu;
     // LLM 增强（可选，仅覆盖非引脚字段，注入历史上下文；对 LLM 输出做类型防御）
+    for (const auto& message : conversation)
+        history.push_back({{"input",message.at("text")},{"role",message.at("role")}});
     auto llm = (task.llm_calls < task.max_llm_calls) ? LlmClient::understand(s, history) : std::nullopt;
     if (llm) {
         task.llm_calls++;
@@ -805,6 +820,28 @@ void Agent::understand(Task& task) {
                 task.spec["params"]["period_ms"] = (*llm)["params"]["period_ms"];
         }
     }
+    // Explicit hardware in the original request takes precedence over model labels.
+    if (!rule_features.empty()) task.spec["features"] = rule_features;
+    if (explicit_platform) {
+        task.platform = requested_platform;
+        task.mcu = requested_mcu;
+        std::smatch explicit_chip;
+        if (std::regex_search(low,explicit_chip,std::regex("stm32[a-z][0-9]{3}[a-z0-9]*")))
+            task.mcu = explicit_chip.str();
+    }
+    json devices = json::array();
+    std::set<std::string> seen_devices;
+    const std::regex device_pattern("\\b[a-z]{2,}[-_]?[0-9]{2,}[a-z0-9]*\\b");
+    for (std::sregex_iterator it(low.begin(),low.end(),device_pattern), end; it != end; ++it) {
+        std::string device = it->str();
+        if (std::regex_match(device,std::regex("p[a-e][0-9]{1,2}(?:led|gpio)?"))) continue;
+        if (device.rfind("stm32",0)==0 || device.rfind("atmega",0)==0 || device=="esp32" ||
+            device.rfind("usart",0)==0 || device.rfind("gpio",0)==0) continue;
+        if (device.rfind("tb6612",0)==0) device="tb6612";
+        if (seen_devices.insert(device).second) devices.push_back(device);
+    }
+    task.spec["required_devices"] = devices;
+    if (rule_features.empty() && !devices.empty()) task.spec["features"] = devices;
     const auto board = find_board(task.mcu);
     if (board.is_null()) throw std::runtime_error("不支持的 MCU: " + task.mcu);
     task.mcu = board.value("mcu", task.mcu);
@@ -816,7 +853,68 @@ void Agent::understand(Task& task) {
     task.spec["delivery"] = "source_export";
     task.spec["code_framework"] = task.platform == "stm32" ? "spl" : "arduino";
     auto feats = task.spec.value("features", json::array());
-    if (feats.empty()) { feats = json::array({"led"}); task.spec["features"] = feats; }
+    bool custom_logic=false;
+    if (llm && llm->is_object()) {
+        custom_logic=llm->contains("requires_custom") && (*llm)["requires_custom"].is_boolean() &&
+                     (*llm)["requires_custom"].get<bool>();
+        if (llm->contains("requirements") && (*llm)["requirements"].is_array()) {
+            task.spec["requirements"]=json::array();
+            for (const auto& requirement : (*llm)["requirements"])
+                if (requirement.is_string()) task.spec["requirements"].push_back(requirement);
+        }
+    }
+    for (const auto* word : {"状态机","协议解析","命令解析","滑动平均","滤波","环形缓冲",
+                             "队列","校准","回差","非阻塞","多任务","多周期","state machine"})
+        if (low.find(word)!=std::string::npos) custom_logic=true;
+    const auto feature_present=[&](const char* feature) {
+        return std::find(feats.begin(),feats.end(),json(feature))!=feats.end();
+    };
+    if ((feature_present("dht11") || feature_present("buzzer")) &&
+        (feature_present("usart") || feature_present("timer") || feature_present("pwm") || feature_present("key")))
+        custom_logic=true;
+    bool specialized = false, advanced_logic = false;
+    for (const auto& d : devices) if (d != "dht11") specialized = true;
+    for (const auto* word : {"pid","encoder","rtos","freertos","oled","lcd","spi","i2c","can总线",
+                              "编码器","闭环","循迹","小车","dma","adc","步进","舵机"})
+        if (low.find(word) != std::string::npos) { specialized = true; advanced_logic = true; }
+    const bool tb6612 = seen_devices.count("tb6612") != 0;
+    bool basic_motor = tb6612 && devices.size()==1 && !advanced_logic && !custom_logic &&
+        task.platform=="stm32" && task.mcu=="STM32F103C8T6";
+    for (const auto& f : feats) if (f != "motor" && f != "pwm") basic_motor = false;
+    for (const auto* word : {"pid","encoder","编码器","闭环","串口","按键","小车","循迹","正转","反转","调速到"})
+        if (low.find(word) != std::string::npos) basic_motor = false;
+    if (std::regex_search(low,std::regex("\\bp[a-e][0-9]{1,2}\\b")) || low.find('%') != std::string::npos)
+        basic_motor = false;
+    if (basic_motor) {
+        task.spec["mode"] = "tb6612";
+        task.spec["motor_driver"] = "TB6612FNG";
+        std::smatch frequency;
+        int hz=20000;
+        if (std::regex_search(low,frequency,std::regex("([0-9]+)\\s*(khz|hz)")))
+            hz = std::stoi(frequency[1].str()) * (frequency[2]=="khz" ? 1000 : 1);
+        if (hz < 1 || hz > 100000) throw std::runtime_error("TB6612 PWM频率需在1到100000Hz");
+        task.spec["params"] = {{"motor_pwm_hz",hz}};
+        task.spec["assigns"] = json::array();
+        for (const auto& p : std::vector<std::pair<std::string,std::string>>{
+            {"PWMA","PA6"},{"PWMB","PA7"},{"AIN1","PB12"},{"AIN2","PB13"},
+            {"BIN1","PB14"},{"BIN2","PB15"},{"STBY","PB0"}})
+            task.spec["assigns"].push_back({{"name","TB6612_"+p.first},{"pin",p.second},{"device_pin",p.first},
+                {"type","digital"},{"voltage","3.3V"},{"load","low"},{"desc","TB6612FNG控制信号"}});
+        task.spec["assumptions"] = json::array({"默认STM32F103C8T6，8MHz HSE","TIM3 CH1/CH2 使用PA6/PA7",
+            "上电保持待机，main包含双通道API调用示例"});
+        return;
+    }
+    if (custom_logic || specialized || feats.empty() || std::find(feats.begin(),feats.end(),json("motor"))!=feats.end()) {
+        task.spec["mode"] = "custom";
+        task.spec["params"].erase("threshold");
+        task.spec["params"].erase("period_ms");
+        if (has_dht || low.find("温度阈值")!=std::string::npos) task.spec["params"]["threshold"]=threshold;
+        if (std::regex_search(low,std::regex("[0-9]+\\s*(ms|s\\b)"))) task.spec["params"]["period_ms"]=period_ms;
+        if (!LlmClient::enabled())
+            throw std::runtime_error("此需求需要定制驱动和业务代码，请配置模型后重试。已保留原始需求："+s+
+                "；若是电机请给出驱动型号、板型及接线，系统不会改生成LED示例");
+        return;
+    }
     static const std::set<std::string> kAllowedFeatures = {
         "led", "key", "dht11", "buzzer", "motor", "usart", "timer", "pwm"};
     for (const auto& f : feats) {
@@ -1051,8 +1149,9 @@ static std::string render_spec(const Task& task) {
         if (feats[i].is_string()) os << feats[i].get<std::string>();
     }
     json params = task.spec.value("params", json::object());
-    os << "\n参数: 温度阈值 " << params.value("threshold", 35.0)
-       << "℃, 闪烁周期 " << params.value("period_ms", 500) << "ms\n";
+    os << "\n参数: " << params.dump() << "\n";
+    for (const auto& assumption : task.spec.value("assumptions",json::array()))
+        os << "默认假设: " << assumption.get<std::string>() << "\n";
     os << "规划方式: " << (task.spec.value("planner", "rule") == "llm" ? "LLM 动态规划" : "规则引擎") << "\n";
     os << "引脚分配（默认，经校验后确定）:\n";
     for (auto& a : task.spec.value("assigns", json::array()))
@@ -1178,8 +1277,10 @@ void Agent::run_step(Task& task, Step& step, json& ctx) {
         flush(task);
 
         ToolResult r;
+        LlmClient::set_cancellation(task.cancel_flag);
         try { r = t->run(step.args); }
         catch (const std::exception& e) { r.ok = false; r.error = e.what(); }
+        LlmClient::set_cancellation(nullptr);
 
         if (step.tool == "compile_invoker" && !task.project_mode &&
             task.spec.value("delivery", "") == "source_export" && !r.ok && r.data.is_object()) {
@@ -1241,6 +1342,7 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
         step.args["platform"] = task.platform;
         step.args["mcu"] = task.mcu;
         step.args["spec"] = task.spec;
+        step.args["spec"]["_task_id"] = task.id;
     } else if (step.tool == "hardware_doc_generator") {
         step.args["mcu"] = task.mcu;
         step.args["assigns"] = task.spec["assigns"];
@@ -1248,6 +1350,7 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
     } else if (step.tool == "bom_generator") {
         step.args["platform"] = task.platform;
         step.args["assigns"] = task.spec["assigns"];
+        step.args["spec"] = task.spec;
     } else if (step.tool == "compile_invoker") {
         step.args["platform"] = task.platform;
         step.args["mcu"] = task.mcu;
@@ -1354,6 +1457,7 @@ bool Agent::classify_retryable(const std::string& tool, const std::string& err) 
     // 构建工具内部已经完成「编译→诊断→AI 修复→重新编译」的有限重试，
     // 调度器再重试只会重复消耗时间与 Token，且结果必然相同。
     if (tool == "compile_invoker") return false;
+    if (tool == "firmware_codegen" && err.find("定制工程生成未通过需求检查")!=std::string::npos) return false;
     (void)err;
     return is_retryable_error(err);
 }
@@ -1364,7 +1468,8 @@ bool Agent::replan(Task& task) {
     // 构建失败是确定性的：compile_invoker 内部已完成「编译→诊断→AI 修复→重新编译」
     // 的有限重试，重新规划只会用同一份代码重复失败，因此不再触发。
     for (const auto& s : task.steps)
-        if (s.status == "failed" && s.tool == "compile_invoker") return false;
+        if (s.status == "failed" && (s.tool == "compile_invoker" ||
+            (s.tool == "firmware_codegen" && task.spec.value("mode","")=="custom"))) return false;
 
     // 1) 规则兜底：先跳过被失败步骤阻塞的待执行步骤，让不依赖失败的步骤继续
     bool skipped = skip_blocked_steps(task);
@@ -1556,17 +1661,8 @@ void Agent::summarize(Task& task) {
         break;
     }
 
-    // 更新会话记忆（保留最近 10 条）
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        memory_.push_back({
-            {"input", task.input},
-            {"platform", task.platform},
-            {"mcu", task.mcu},
-            {"features", task.spec.value("features", json::array())}
-        });
-        if (memory_.size() > 10) memory_.erase(memory_.begin());
-    }
+    if (!memory_.remember(task))
+        emit(task, "memory_warning", -1, "源码已交付，会话记忆保存失败，请检查任务目录权限");
 }
 
 } // namespace mwb
