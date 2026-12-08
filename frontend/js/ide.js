@@ -348,7 +348,7 @@ const IDE = {
     store.files = new Map();
     Editor.setTreeFiles(list);
     Editor.renderTabs();
-    switchTab && switchTab('code');
+    if (!options.task && typeof switchTab === 'function') switchTab('code');
     const files = list.filter(f => !f.dir);
     const first = options.entry || (files.find(f => /(^|\/)main\.(c|cpp)$/i.test(f.path) || /\.ino$/i.test(f.path)) || files.find(f => /readme\.md$/i.test(f.path)) || {}).path;
     if (first) await Editor.open(first);

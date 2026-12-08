@@ -333,7 +333,9 @@ std::optional<std::string> LlmClient::request_text(const std::string& system, co
     if (!j.contains("choices") || !j["choices"].is_array() || j["choices"].empty() || !j["choices"][0].is_object()) {
         request_error={{"kind","protocol"},{"message","模型响应缺少有效choices"}}; return std::nullopt;
     }
-    const auto reason=j["choices"][0].value("finish_reason","");
+    const auto& choice=j["choices"][0];
+    const auto reason=choice.contains("finish_reason") && choice["finish_reason"].is_string()
+        ? choice["finish_reason"].get<std::string>() : std::string();
     if (reason=="length") { request_error={{"kind","truncated"},{"message","模型输出达到长度上限，内容已截断"}}; return std::nullopt; }
     if (!j["choices"][0].contains("message") ||
         !j["choices"][0]["message"].contains("content") || !j["choices"][0]["message"]["content"].is_string()) {
@@ -413,9 +415,11 @@ const char* kFixCodePrompt = R"(你是嵌入式 C/C++ 代码修复专家。下�
 
 std::optional<std::string> LlmClient::fix_code(const std::string& code, const std::string& errors) {
     if (code.empty()) return std::nullopt;
-    const size_t max_code = 24000;
-    std::string c = code.size() > max_code ? utf8_prefix(code, max_code) : code;
-    std::string user = "报错信息：\n" + errors + "\n\n源代码：\n" + c;
+    if(code.size()>64*1024) {
+        request_error={{"kind","file_size"},{"message","待修复文件超过64KB，请按模块拆分；不会截断源码重写"}};
+        return std::nullopt;
+    }
+    std::string user = "报错信息与工程接口：\n" + errors + "\n\n源代码（必须保留完整功能与所有公共接口）：\n" + code;
     auto raw = chat_raw(kFixCodePrompt, user);
     if (!raw) return std::nullopt;
     std::string out = *raw;
@@ -447,8 +451,12 @@ const char* kRepairPrompt = R"(你是 STM32 嵌入式 C 工程编译修复专家
 规则：
 1. find 必须从给定文件中逐字复制（包含缩进与换行），并且在文件中只出现一次；
 2. 只修改导致编译/链接失败的最小范围，不要改动无关代码，不要重写整个文件；
-3. 最多 3 个补丁；
+3. 最多12个补丁。相同根因的所有位置需一次修正，并同步头文件与实现；不要只改第一个报错。
+   同一原片段需要在一个文件多处替换时，显式提供replace_all:true；否则find必须唯一。
+   所有find均基于给出的原始快照，不依赖前一个补丁产生的新内容，补丁范围不得重叠。
    保持原工程SPL或HAL框架，SPL工程使用stm32f10x系列API，修复时保留所有业务功能和已有接口。
+   #if/#elif只能比较预处理整数，不能直接比较GPIOA/TIM3等外设指针宏、TIM_Channel_1等含类型转换的SPL常量。
+   此类配置请使用纯整数选择宏并全面同步所有条件，或对当前硬件采用普通C条件和SPL调用。
 4. 若无法确定修复方案，输出 {"analysis":"原因","patches":[]}。)";
 
 std::optional<json> LlmClient::repair_build(const json& files, const json& diagnostics,
@@ -555,36 +563,161 @@ const char* kGenProjectPrompt = R"(你是嵌入式工程脚手架生成器。根
 7. Arduino 平台：输出 src/main.ino，用 pinMode/digitalWrite 等 Arduino API，不要写 main()；
 8. 注释用中文，代码风格保持简洁可读。)";
 
+namespace {
+std::string generation_manifest_error(json& plan, bool stm32) {
+    if (!plan.is_object() || !plan.contains("files") || !plan["files"].is_array())
+        return "模块规划必须含files数组";
+    const auto& files=plan["files"];
+    if (files.empty() || files.size()>16) return "文件数量需为1至16，请合并只负责常量的小模块";
+    bool complete=true;
+    for (const auto& f : files)
+        complete=complete && f.is_object() && f.contains("content") && f["content"].is_string();
+    std::set<std::string> names;
+    bool main=false, readme=false;
+    const std::regex path_pattern("(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\\.(c|h|cpp|hpp|ino|md|json)");
+    for (const auto& f : files) {
+        if (!f.is_object() || !f.contains("path") || !f["path"].is_string()) return "每项必须给出字符串path";
+        auto path=f["path"].get<std::string>(), key=path;
+        std::transform(key.begin(),key.end(),key.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+        if (!std::regex_match(path,path_pattern) || !names.insert(key).second) return "规划包含非法或大小写重复路径："+path;
+        const auto base=key.substr(key.find_last_of('/')==std::string::npos ? 0 : key.find_last_of('/')+1);
+        if (stm32 && !complete && (base=="board.c" || base=="board.h" || base=="mwb_config.h" || base=="stm32f10x_conf.h"))
+            return path+"由系统提供，请从规划移除，不要重复生成";
+        main=main || (stm32 ? key=="core/src/main.c" : key.size()>=4 && key.substr(key.size()-4)==".ino");
+        readme=readme || key=="readme.md";
+    }
+    // Providers that ignore the manifest request may return a complete source object.
+    // Preserve that protocol: firmware_codegen validates its content and sends semantic repair feedback.
+    if (!complete && !main) return stm32 ? "缺少Core/Src/main.c主程序，请加入并实际调用驱动" : "缺少.ino草图，请加入setup/loop业务入口";
+    if (!complete && !readme) return "缺少根目录README.md说明，请加入";
+    if (!plan.contains("summary") || !plan["summary"].is_string()) plan["summary"]="按模块与接口逐文件生成";
+    return "";
+}
+
+// Validate lexical completeness while ignoring comments, quoted strings and character constants.
+// This catches a provider that reports finish_reason=stop despite returning half a function.
+bool generation_balanced_source(const std::string& source, std::string& tokens) {
+    int braces=0;
+    tokens.assign(source.size(),' ');
+    enum Mode {code, line_comment, block_comment, quoted, character} mode=code;
+    bool escaped=false;
+    for (size_t i=0;i<source.size();++i) {
+        const char c=source[i], next=i+1<source.size()?source[i+1]:'\0';
+        if (c=='\n') tokens[i]='\n';
+        if (mode==line_comment) { if (c=='\n') mode=code; continue; }
+        if (mode==block_comment) { if (c=='*' && next=='/') {mode=code;++i;} continue; }
+        if (mode==quoted || mode==character) {
+            if (escaped) escaped=false;
+            else if (c=='\\') escaped=true;
+            else if (c==(mode==quoted?'"':'\'')) mode=code;
+            else if (c=='\n') return false;
+            continue;
+        }
+        if (c=='/' && next=='/') {mode=line_comment;++i;}
+        else if (c=='/' && next=='*') {mode=block_comment;++i;}
+        else if (c=='"') mode=quoted;
+        else if (c=='\'') mode=character;
+        else {
+            tokens[i]=c;
+            if (c=='{') ++braces;
+            else if (c=='}' && --braces<0) return false;
+        }
+    }
+    return braces==0 && mode!=block_comment && mode!=quoted && mode!=character;
+}
+
+std::string generation_body_error(const std::string& path,const std::string& content,bool stm32,const json& headers) {
+    if (content.find_first_not_of(" \t\r\n")==std::string::npos) return "当前文件为空，请输出完整正文";
+    if (content.size()>64*1024) return "文件超过64KB，请精简实现并保留全部接口和功能";
+    const bool source=std::regex_search(path,std::regex("\\.(c|h|cpp|hpp|ino)$"));
+    if (!source) return "";
+    std::string code;
+    if (!generation_balanced_source(content,code)) return "源码的括号、注释或字符串未完整闭合，请返回完整文件，不要续写片段";
+    if (stm32 && (std::regex_search(code,std::regex("\\bHAL_[A-Za-z0-9_]+|stm32f[0-9x]+_hal")) ||
+        std::regex_search(content,std::regex("(^|\\n)[ \\t]*#[ \\t]*include[ \\t]*[<\"]stm32f[0-9x]+_hal"))))
+        return "当前平台是STM32 SPL标准库，请将HAL实现改为SPL，保留功能";
+    if (std::regex_search(content,std::regex("\\b(TODO|FIXME|IMPLEMENT_ME)\\b|not implemented",std::regex::icase)))
+        return "当前源码仍包含待实现占位，请实现完整驱动和业务，不要用TODO交付";
+    if (stm32) {
+        const std::regex non_integer("\\b(GPIO[A-G]|TIM[0-9]+|USART[0-9]+|UART[0-9]+|I2C[0-9]+|SPI[0-9]+|ADC[0-9]+|DMA[0-9]+(_Channel[0-9]+)?|TIM_Channel_[1-4]|GPIO_Pin_[0-9]+|RCC_(APB[12]|AHB)Periph_[A-Za-z0-9_]+)\\b");
+        std::string definitions=code;
+        for (const auto& header:headers.items()) if(header.value().is_string()) {
+            std::string header_tokens;
+            generation_balanced_source(header.value().get<std::string>(),header_tokens);
+            definitions+='\n'+header_tokens;
+        }
+        const std::regex define("(^|\\n)[ \\t]*#[ \\t]*define[ \\t]+([A-Za-z_][A-Za-z0-9_]*)[ \\t]+([^\\n]*)");
+        std::set<std::string> unsafe_aliases;
+        auto unsafe=[&](const std::string& expression) {
+            if(std::regex_search(expression,non_integer))return true;
+            for(const auto& alias:unsafe_aliases)
+                if(std::regex_search(expression,std::regex("\\b"+alias+"\\b")))return true;
+            return false;
+        };
+        for(int pass=0;pass<8;++pass) {
+            const auto before=unsafe_aliases.size();
+            for(std::sregex_iterator it(definitions.begin(),definitions.end(),define),end;it!=end;++it)
+                if(unsafe((*it)[3].str()))unsafe_aliases.insert((*it)[2].str());
+            if(unsafe_aliases.size()==before)break;
+        }
+        const std::regex conditional("(^|\\n)[ \\t]*#[ \\t]*(if|elif)[ \\t]+([^\\n]*)");
+        for(std::sregex_iterator it(code.begin(),code.end(),conditional),end;it!=end;++it) {
+            auto condition=std::regex_replace((*it)[3].str(),std::regex("\\bdefined[ \\t]*(\\([ \\t]*[A-Za-z_][A-Za-z0-9_]*[ \\t]*\\)|[A-Za-z_][A-Za-z0-9_]*)"),"1");
+            if(unsafe(condition))return "#if/#elif使用了SPL外设指针或带类型转换的常量（或其别名），预处理器只接受整数。请用纯整数选择宏或普通C条件，并修正当前文件所有同类位置";
+        }
+        for (const auto* fn : {"Board_Init","Board_GetMs","Board_DelayMs","Board_DelayUs","Error_Handler","SysTick_Handler","SystemClock_Config"})
+            if (std::regex_search(code,std::regex(std::string("\\b")+fn+"\\s*\\([^(){};]*\\)\\s*\\{")))
+                return std::string(fn)+"由系统实现，请仅包含board.h并调用，不要重复定义";
+        if (path=="Core/Src/main.c" && !std::regex_search(code,std::regex("\\bint\\s+main\\s*\\([^)]*\\)\\s*\\{")))
+            return "main.c缺少完整int main函数实现";
+    } else if (path.size()>=4 && path.substr(path.size()-4)==".ino") {
+        if (!std::regex_search(code,std::regex("\\bvoid\\s+setup\\s*\\(\\s*(void)?\\s*\\)\\s*\\{")) ||
+            !std::regex_search(code,std::regex("\\bvoid\\s+loop\\s*\\(\\s*(void)?\\s*\\)\\s*\\{")))
+            return "Arduino草图缺少完整setup/loop实现";
+    }
+    return "";
+}
+}
+
 std::optional<json> LlmClient::generate_project(const json& spec, const std::string& platform,
                                                 const std::string& mcu) {
-    // 提示词里约定了 original_request / required_devices 两个字段，必须真的传进去，
-    // 否则模型只能从 spec 猜需求，复杂器件（如 mpu6050）容易漏掉驱动拆分。
     json devices = json::array();
     std::set<std::string> seen_dev;
-    auto add_dev = [&](const std::string& n) {
-        if (n.empty() || n.size() > 40) return;
-        if (!seen_dev.insert(n).second) return;
+    auto add_dev = [&](std::string n) {
+        std::transform(n.begin(),n.end(),n.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+        if (!std::regex_match(n,std::regex("[a-z][a-z0-9_-]{1,39}")) || !seen_dev.insert(n).second) return;
         devices.push_back(n);
     };
-    if (spec.contains("device") && spec["device"].is_string())
-        add_dev(spec["device"].get<std::string>());
-    if (spec.contains("assigns") && spec["assigns"].is_array())
-        for (const auto& a : spec["assigns"])
-            if (a.is_object() && a.contains("name") && a["name"].is_string())
-                add_dev(a["name"].get<std::string>());
-    if (spec.contains("features") && spec["features"].is_array())
-        for (const auto& f : spec["features"])
+    // Pins, feature labels and guessed template names are not physical device models.
+    // Requiring a separate device driver for every pin caused otherwise valid plans to fail.
+    if (spec.contains("required_devices") && spec["required_devices"].is_array())
+        for (const auto& f : spec["required_devices"])
             if (f.is_string()) add_dev(f.get<std::string>());
+
+    std::string original;
+    for (const auto* field : {"original_request","requirement","input"})
+        if (spec.contains(field) && spec[field].is_string() && !spec[field].get<std::string>().empty()) {
+            original=spec[field].get<std::string>(); break;
+        }
 
     json ctx{
         {"platform", platform},
         {"mcu", mcu},
         {"spec", spec},
-        {"original_request", spec.value("requirement", spec.value("input", std::string()))},
+        {"original_request", original},
         {"required_devices", devices}
     };
     if (spec.value("mode","")!="custom")
         return chat(kGenProjectPrompt, "需求与已分配引脚：\n" + ctx.dump(2));
+
+    const bool stm32=platform=="stm32";
+    if (stm32) {
+        ctx["provided_headers"]={{"Core/Inc/board.h",
+            "#include \"mwb_config.h\"\nvoid Board_Init(void);\nuint32_t Board_GetMs(void);\n"
+            "void Board_DelayMs(uint32_t milliseconds);\nvoid Board_DelayUs(uint32_t microseconds);\nvoid Error_Handler(void);\n"}};
+        ctx["provided_runtime"]="HCLK=72MHz，PCLK1=36MHz，PCLK2=72MHz；TIM1及TIM2/3/4计数输入时钟均为72MHz。8MHz HSE，1ms SysTick；board.h间接包含stm32f10x.h。"
+            "Board_Init配置时钟和滴答，并禁用JTAG保留SWD。不要重新实现SysTick或板级函数。";
+    }
 
     namespace fs=std::filesystem;
     const std::string task_id=spec.value("_task_id","");
@@ -611,8 +744,12 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
             auto raw=request_text(system,input.dump(2),budget,true,120000);
             if (raw) {
                 auto result=extract_json(*raw);
-                if (result) return result;
-                request_error={{"kind","content_json"},{"message","当前文件响应未形成完整JSON"}};
+                if (result) {
+                    const auto error=generation_manifest_error(*result,stm32);
+                    if (error.empty()) return result;
+                    request_error={{"kind","manifest"},{"message",error}};
+                    input["previous_manifest"]=*result;
+                } else request_error={{"kind","content_json"},{"message","模块规划未形成完整JSON"}};
             }
             const std::string kind=request_error.value("kind","");
             const int status=request_error.value("http_status",0);
@@ -624,14 +761,26 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
         return std::nullopt;
     };
     progress("planning","",0,0);
-    const std::string manifest_prompt=std::string(kGenProjectPrompt)+
-        "\n本轮只设计模块和接口，禁止输出文件正文。返回JSON对象"
+    const std::string manifest_prompt=
+        "你是嵌入式工程脚手架生成器的架构与接口设计助手。保留original_request中的全部业务要求，"
+        "只设计完成要求所需的接口和硬件分支；未指定的关键硬件类型选择单一合理方案，并在summary/README说明假设。"
+        "不要擅自扩展兼容所有型号或同时实现用户未要求的多种工作模式。"
+        "spec.requirements中的业务条目也需实现，不能因常见外设而改成简单示例。"
+        "required_devices只表示用户指定器件型号，每个型号安排独立.c/.h；引脚和普通feature不是器件型号。"
+        "本轮只设计模块和接口，禁止输出文件正文。返回JSON对象"
         "{\"summary\":\"整体方案和假设\",\"files\":[{\"path\":\"Core/Inc/device.h\",\"purpose\":\"职责\","
-        "\"interface\":\"完整的公共函数声明、数据类型及使用约束\"}]}。"
-        "最多16个文件，明确模块依赖、公共接口和main调用流程。"
-        "STM32平台系统已提供board.c/board.h/mwb_config.h/stm32f10x_conf.h及Keil/CMSIS/SPL接入脚本，"
-        "Board_Init、Board_GetMs、Board_DelayUs、Board_DelayMs、Error_Handler已实现，"
-        "不要重复生成系统时钟或错误处理；使用Core/Src/main.c和各独立驱动.c/.h，并包含README.md。";
+        "\"interface\":\"完整的公共函数声明、数据类型及使用约束\"}],"
+        "\"connections\":[{\"name\":\"器件或模块名\",\"device_pin\":\"器件端子名\",\"pin\":\"PB8\","
+        "\"type\":\"digital/pwm/i2c/uart/analog/power\",\"voltage\":\"3.3V\",\"desc\":\"信号与驱动级说明\"}]}。"
+        "connections列出每根实际外接信号，UART的device_pin是对端RX/TX，必须交叉连接；"
+        "TB6612每个方向/PWM/STBY信号分别列出，VM是独立电机电源。"
+        "代码与README必须遵守同一connections；用清晰的GPIO端口/引脚常量初始化，禁止另选引脚。"
+        "最多16个文件，明确模块依赖、唯一公共接口、资源分配和应用调用流程，包含根目录README.md。"
+        "函数声明、参数类型和错误返回语义需完整。不要输出厂商SDK、启动文件或空的待实现模块。"
+        "有retry_feedback或spec.validation_feedback时必须纠正指出的问题，再返回完整规划。"
+        "STM32平台使用SPL标准库，系统已提供provided_headers及board.c/mwb_config.h/stm32f10x_conf.h、"
+        "Keil/CMSIS/SPL接入脚本；请勿规划这些文件或重复定义板级时钟/滴答。使用Core/Src/main.c调用Board_Init及业务模块。"
+        "Arduino平台使用Arduino API与一个.ino入口(setup/loop)，独立.h/.cpp驱动，不使用STM32板级API。";
     auto plan=ask(manifest_prompt,ctx,4096);
     if (!plan) { progress("failed","",0,0); return std::nullopt; }
     if (!plan->is_object() || !plan->contains("files") || !(*plan)["files"].is_array()) {
@@ -642,7 +791,10 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
     bool complete=!(*plan)["files"].empty();
     for (const auto& f : (*plan)["files"])
         complete=complete && f.is_object() && f.contains("content") && f["content"].is_string();
-    if (complete) return plan;
+    if (complete) {
+        progress("validating","",static_cast<int>((*plan)["files"].size()),static_cast<int>((*plan)["files"].size()));
+        return plan;
+    }
     auto entries=(*plan)["files"];
     if (entries.empty() || entries.size()>16) {
         request_error={{"kind","manifest"},{"message","模块规划的文件数量需为1至16"}};
@@ -664,8 +816,8 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
     }
     auto priority=[](const json& f) {
         const auto path=f.at("path").get<std::string>();
-        if (path.size()>=2 && path.substr(path.size()-2)==".h") return 0;
-        if (path.find("main.")!=std::string::npos) return 2;
+        if (std::regex_search(path,std::regex("\\.(h|hpp)$"))) return 0;
+        if (path.find("main.")!=std::string::npos || std::regex_search(path,std::regex("\\.ino$"))) return 2;
         if (path.size()>=3 && path.substr(path.size()-3)==".md") return 3;
         return 1;
     };
@@ -687,8 +839,13 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
                 "你是嵌入式多文件工程开发助手。本轮只生成current_file指定的文件。直接输出完整文件正文，"
                 "不要JSON包装，不要文件列表，不要解释。严格遵守module_plan的公共接口和generated_headers，"
                 "原始需求original_request中的各项功能均需实现。STM32必须用SPL标准库，禁止HAL。"
-                "board.h中的Board_Init/Board_GetMs/Board_DelayMs/Board_DelayUs/Error_Handler由系统提供，"
-                "无需重复定义。驱动需要有超时和错误处理，应用必须调用驱动。Markdown文件输出纯Markdown正文。",
+                "provided_headers是系统提供的精确声明，generated_headers是已经生成的公共接口，必须使用其实际函数名和参数类型，"
+                "不要凭空使用NVIC_InitStruct等不存在的SPL函数。board.h中的Board_Init/Board_GetMs/Board_DelayMs/Board_DelayUs/Error_Handler由系统提供，"
+                "#if/#elif只允许纯整数条件，不能比较TIM3/GPIOA等外设指针或TIM_Channel_1等含类型转换的SPL常量；使用整数选择宏或普通C条件。"
+                "无需重复定义。驱动需要有超时和错误处理，应用必须调用驱动。Markdown文件输出纯Markdown正文。"
+                "每个静态辅助函数都应有实际调用方，不生成未使用的兼容函数。"
+                "Arduino平台使用Arduino API，.ino提供setup/loop，不使用STM32板级函数。"
+                "如果存在retry_feedback，按反馈修复当前文件并输出完整正文，保持已确定的接口。",
                 input.dump(2),attempt==0 ? 4096 : 8192,false,120000);
             if (raw) {
                 auto content=*raw;
@@ -702,15 +859,23 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
                 if (wrapped && wrapped->is_object() && wrapped->contains("path") &&
                     (*wrapped)["path"]==path && wrapped->contains("content") && (*wrapped)["content"].is_string())
                     content=(*wrapped)["content"].get<std::string>();
-                if (!content.empty() && !(platform=="stm32" && path.find(".md")==std::string::npos &&
-                    (content.find("HAL_")!=std::string::npos || content.find("stm32f1xx_hal")!=std::string::npos))) {
+                std::string error;
+                const auto begin_content=content.find_first_not_of(" \t\r\n");
+                if (!std::regex_search(path,std::regex("\\.json$")) && wrapped && wrapped->is_object() && begin_content!=std::string::npos && content[begin_content]=='{' &&
+                    (wrapped->contains("files") || wrapped->contains("path") || wrapped->contains("content")))
+                    error="本轮只需要当前文件的正文，不是其他文件或文件列表JSON；请返回"+path+"的完整正文";
+                else error=generation_body_error(path,content,stm32,headers);
+                if (error.empty()) {
                     body=content; break;
                 }
-                request_error={{"kind","file_content"},{"message","当前文件为空或使用了错误的HAL框架"}};
+                request_error={{"kind","file_content"},{"message",error}};
+                input["previous_file"]=utf8_prefix(content,24000);
             }
             const int status=request_error.value("http_status",0);
             if (status && status!=429 && status<500) break;
             input["retry_feedback"]=request_error.value("message","请返回当前文件的完整正文");
+            if (status==429 || status>=500 || request_error.value("kind","")=="network" || request_error.value("kind","")=="timeout")
+                Sleep(500);
         }
         if (!body) {
             if (request_error.empty()) request_error={{"kind","file_protocol"},{"message","当前文件缺少完整正文"}};
@@ -725,13 +890,16 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
         files.push_back({{"path",path},{"content",content}});
         if (priority(file)==0) headers[path]=content;
         if (progress_enabled) {
-            const auto target=fs::path("output")/task_id/"generation"/fs::path(path);
-            fs::create_directories(target.parent_path());
-            std::ofstream saved(target,std::ios::binary); saved<<content;
+            try {
+                const auto target=fs::path("output")/task_id/"generation"/fs::path(path);
+                fs::create_directories(target.parent_path());
+                std::ofstream saved(target,std::ios::binary); saved<<content;
+            } catch (...) { /* The final transactional file writer reports disk failures. */ }
         }
     }
     progress("validating","",total,total);
-    return json{{"summary",plan->value("summary","按模块与接口逐文件生成")},{"files",files},{"staged_generation",true}};
+    return json{{"summary",plan->value("summary","按模块与接口逐文件生成")},{"files",files},
+        {"connections",plan->value("connections",json::array())},{"staged_generation",true}};
 }
 
 } // namespace mwb

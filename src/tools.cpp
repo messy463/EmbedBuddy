@@ -506,9 +506,10 @@ public:
             return r;
         }
         if (spec.value("mode","") == "custom") {
-            // 复杂/未知需求：不判死，产出「可编译的驱动骨架」并说明需要补全什么
-            gen_custom_scaffold(r, spec, platform, mcu, why);
-            inject_fault(r);
+            r.ok = false;
+            r.data["implementation_complete"] = false;
+            r.error = "定制代码生成未完成：" + why;
+            r.output = r.error + "。原工程保留；已生成文件可在任务生成目录查看，修正连接或需求后重试。";
             return r;
         }
 
@@ -564,222 +565,13 @@ private:
         return false;
     }
 
-    // 设备名规范化：只保留字母数字下划线，避免生成非法文件名
-    static std::string sanitize_dev(const std::string& in) {
-        std::string out;
-        for (const char c : in) {
-            const unsigned char u = static_cast<unsigned char>(c);
-            if (std::isalnum(u) || c == '_') out.push_back(static_cast<char>(std::tolower(u)));
-        }
-        if (out.empty()) out = "custom_drv";
-        if (std::isdigit(static_cast<unsigned char>(out[0]))) out = "dev_" + out;
-        if (out.size() > 20) out.resize(20);
-        return out;
-    }
-
-    // SPL（标准外设库）骨架：为每个 required_device 生成独立的 .c/.h（SPL 风格，不含 HAL），
-    // 并给出调用它们的 main.c，满足 task_eval 的「框架一致 + 每器件独立驱动」检查。
-    static void gen_spl_scaffold(ToolResult& r, const std::vector<std::string>& devs,
-                                 std::ostringstream& os) {
-        const std::string first = devs.front();
-        for (const auto& d : devs) {
-            std::ostringstream h, c;
-            h << "#ifndef __" << d << "_H\n#define __" << d << "_H\n"
-              << "#include \"stm32f10x.h\"\n#include <stdint.h>\n\n"
-              << "typedef struct {\n    int16_t raw[8];   /* 原始寄存器数据 */\n"
-              << "    uint8_t ok;       /* 1=本次读取有效 */\n} " << d << "_data_t;\n\n"
-              << "void " << d << "_init(void);\n"
-              << "int  " << d << "_read(" << d << "_data_t* out);\n#endif\n";
-            c << "#include \"" << d << ".h\"\n\n"
-              << "/* 【" << d << " 驱动骨架】STM32 标准外设库(SPL) 版本，只保证可编译通过。\n"
-              << " * 需要补全：\n"
-              << " *   1) 使能通信外设时钟，如 RCC_APB1PeriphClockCmd(RCC_APB1Periph_I2C1, ENABLE)\n"
-              << " *   2) 配置引脚（I2C1 常用 PB6=SCL / PB7=SDA，或按模块要求）\n"
-              << " *   3) 按芯片手册读写寄存器（含 WHO_AM_I 自检）\n"
-              << " *   4) 原始数据到物理量的换算\n */\n\n"
-              << "void " << d << "_init(void) {\n"
-              << "    /* TODO: 时钟 / 引脚 / " << d << " 自检 */\n"
-              << "}\n\n"
-              << "int " << d << "_read(" << d << "_data_t* out) {\n"
-              << "    if (out == 0) return -1;\n"
-              << "    /* TODO: 读取 " << d << " 寄存器并填充 out->raw，成功后 out->ok = 1 */\n"
-              << "    out->ok = 0;\n"
-              << "    return 0;\n"
-              << "}\n";
-            r.files.emplace_back("src/" + d + ".h", h.str());
-            r.files.emplace_back("src/" + d + ".c", c.str());
-            os << "|- src/" << d << ".c\n|- src/" << d << ".h\n";
-        }
-        std::ostringstream m;
-        m << "#include \"stm32f10x.h\"\n#include \"" << first << ".h\"\n\n"
-          << "/* " << first << " 骨架主程序：SPL 版本，实现待补全 */\n"
-          << "int main(void) {\n"
-          << "    " << first << "_init();\n\n"
-          << "    while (1) {\n"
-          << "        " << first << "_data_t d = {0};\n"
-          << "        if (" << first << "_read(&d) == 0 && d.ok) {\n"
-          << "            /* TODO: 把 d.raw 换算成物理量并处理 */\n"
-          << "        }\n"
-          << "        /* TODO: 需要延时请用 SysTick 或 TIM */\n"
-          << "    }\n}\n";
-        r.files.emplace_back("src/main.c", m.str());
-        os << "|- src/main.c\n";
-    }
-
-    // 复杂需求兜底：生成可编译的驱动骨架（STM32 HAL / Arduino），
-    // 保证用户拿到「能编译、能接线、有 TODO 指引」的工程，而不是一句报错。
-    static void gen_custom_scaffold(ToolResult& r, const json& spec, const std::string& platform,
-                                    const std::string& mcu, const std::string& why) {
-        // 器件名优先取解析阶段提取出的 required_devices（如 mpu6050），比猜更准
-        std::string dev = sanitize_dev(spec.value("device", "custom_drv"));
-        json req_devs = spec.value("required_devices", json::array());
-        std::vector<std::string> devs;
-        if (req_devs.is_array()) {
-            for (const auto& d : req_devs) {
-                if (d.is_string() && devs.size() < 4) {
-                    std::string s2 = sanitize_dev(d.get<std::string>());
-                    if (std::find(devs.begin(), devs.end(), s2) == devs.end()) devs.push_back(s2);
-                }
-            }
-        }
-        if (!devs.empty()) dev = devs.front();
-        if (devs.empty()) devs.push_back(dev);
-        const std::string need = spec.value("need_reason", "");
-        std::ostringstream os;
-        os << "已生成【" << dev << "】驱动骨架工程（可编译，实现待补全）\n";
-        if (!why.empty()) os << "未走 AI 生成的原因：" << why << "\n";
-        if (!need.empty()) os << "说明：" << need << "\n";
-
-        if (platform == "arduino" || platform == "esp32") {
-            std::ostringstream ino;
-            ino << "/* " << dev << " 驱动骨架（由 MiniEmbedBuddy 生成，仅保证可编译）\n"
-                << " * 需要补全：引脚定义、通信初始化、寄存器读写与数据换算。\n */\n"
-                << "const int " << dev << "_PIN = 2;   // TODO: 按接线修改\n\n"
-                << "void setup() {\n"
-                << "    Serial.begin(115200);\n"
-                << "    pinMode(" << dev << "_PIN, INPUT);\n"
-                << "    // TODO: 初始化 " << dev << " 通信（I2C/SPI/GPIO）\n"
-                << "}\n\n"
-                << "void loop() {\n"
-                << "    // TODO: 读取 " << dev << " 并处理数据\n"
-                << "    delay(500);\n"
-                << "}\n";
-            r.files.emplace_back("src/main.ino", ino.str());
-        } else if (spec.value("code_framework", "") == "spl") {
-            gen_spl_scaffold(r, devs, os);
-        } else {
-            std::ostringstream h, c, m;
-            h << "#ifndef __" << dev << "_H\n#define __" << dev << "_H\n"
-              << "#include \"stm32f1xx_hal.h\"\n#include <stdint.h>\n\n"
-              << "typedef struct {\n"
-              << "    int16_t raw[8];   /* 原始寄存器数据 */\n"
-              << "    uint8_t ok;       /* 1=本次读取有效 */\n"
-              << "} " << dev << "_data_t;\n\n"
-              << "int " << dev << "_init(void);\n"
-              << "int " << dev << "_read(" << dev << "_data_t* out);\n"
-              << "#endif\n";
-
-            c << "#include \"" << dev << ".h\"\n\n"
-              << "/* 【驱动骨架】由 MiniEmbedBuddy 生成，只保证可编译通过。\n"
-              << " * 需要补全：\n"
-              << " *   1) 通信端口初始化（I2C1 建议 PB6=SCL / PB7=SDA；SPI1 建议 PA5/PA6/PA7）\n"
-              << " *   2) 寄存器地址、时序与量程配置（按芯片手册）\n"
-              << " *   3) 原始数据到物理量的换算\n"
-              << " */\n\n"
-              << "int " << dev << "_init(void) {\n"
-              << "    /* TODO: 使能通信时钟、配置引脚、读 WHO_AM_I 做自检 */\n"
-              << "    return 0;\n"
-              << "}\n\n"
-              << "int " << dev << "_read(" << dev << "_data_t* out) {\n"
-              << "    if (out == 0) return -1;\n"
-              << "    /* TODO: 读取寄存器并填入 out->raw，成功后 out->ok = 1 */\n"
-              << "    out->ok = 0;\n"
-              << "    return 0;\n"
-              << "}\n";
-
-            m << "#include \"stm32f1xx_hal.h\"\n#include \"" << dev << ".h\"\n\n"
-              << "void SystemClock_Config(void);\nvoid Error_Handler(void);\n\n"
-              << "int main(void) {\n"
-              << "    HAL_Init();\n"
-              << "    SystemClock_Config();\n"
-              << "    __HAL_RCC_GPIOB_CLK_ENABLE();\n\n"
-              << "    " << dev << "_init();   /* TODO: 在 " << dev << ".c 中补全初始化 */\n\n"
-              << "    while (1) {\n"
-              << "        " << dev << "_data_t d = {0};\n"
-              << "        if (" << dev << "_read(&d) == 0 && d.ok) {\n"
-              << "            /* TODO: 把 d.raw 换算成实际物理量并处理 */\n"
-              << "        }\n"
-              << "        HAL_Delay(500);\n"
-              << "    }\n}\n\n"
-              << "void SystemClock_Config(void) {\n"
-              << "    RCC_OscInitTypeDef osc = {0};\n    RCC_ClkInitTypeDef clk = {0};\n"
-              << "    osc.OscillatorType = RCC_OSCILLATORTYPE_HSE;\n"
-              << "    osc.HSEState = RCC_HSE_ON;\n"
-              << "    osc.HSEPredivValue = RCC_HSE_PREDIV_DIV1;\n"
-              << "    osc.HSIState = RCC_HSI_ON;\n"
-              << "    osc.PLL.PLLState = RCC_PLL_ON;\n"
-              << "    osc.PLL.PLLSource = RCC_PLLSOURCE_HSE;\n"
-              << "    osc.PLL.PLLMUL = RCC_PLL_MUL9;\n"
-              << "    if (HAL_RCC_OscConfig(&osc) != HAL_OK) Error_Handler();\n"
-              << "    clk.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;\n"
-              << "    clk.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;\n"
-              << "    clk.AHBCLKDivider = RCC_SYSCLK_DIV1;\n"
-              << "    clk.APB1CLKDivider = RCC_HCLK_DIV2;\n"
-              << "    clk.APB2CLKDivider = RCC_HCLK_DIV1;\n"
-              << "    if (HAL_RCC_ClockConfig(&clk, FLASH_LATENCY_2) != HAL_OK) Error_Handler();\n"
-              << "}\n\nvoid Error_Handler(void) { __disable_irq(); while (1) {} }\n";
-
-            r.files.emplace_back("src/" + dev + ".h", h.str());
-            r.files.emplace_back("src/" + dev + ".c", c.str());
-            r.files.emplace_back("src/main.c", m.str());
-            os << "├─ src/main.c\n├─ src/" << dev << ".c\n├─ src/" << dev << ".h\n";
-        }
-
-        std::ostringstream wd;
-        wd << "# " << dev << " 接线建议（骨架）\n\n"
-           << "| 信号 | 建议引脚 | 说明 |\n|------|---------|------|\n"
-           << "| SCL/SCK | PB6 | I2C1 时钟（或按模块要求） |\n"
-           << "| SDA/MOSI | PB7 | I2C1 数据（或按模块要求） |\n"
-           << "| VCC | 3.3V | 确认模块电压，5V 模块需电平转换 |\n"
-           << "| GND | GND | 共地 |\n\n"
-           << "> 这是骨架建议，实际引脚以芯片手册 / 模块丝印为准；改完引脚后同步更新 `src/" << dev << ".c`。\n";
-        r.files.emplace_back("wiring.md", wd.str());
-        os << "├─ wiring.md\n";
-
-        std::ostringstream rm;
-        rm << "# " << dev << " 驱动骨架（需要补全）\n\n"
-           << "## 这是什么\n\n"
-           << "本工程由 MiniEmbedBuddy 在「大模型未可用」时生成，**只保证可以编译通过**，"
-              "驱动逻辑是带 TODO 的桩函数，不会真的读到芯片数据。\n\n"
-           << "## 为什么是骨架\n\n"
-           << "- " << (why.empty() ? std::string("未走 AI 多文件生成") : why) << "\n"
-           << "- " << (need.empty() ? std::string("复杂/未知器件需要模型参与设计") : need) << "\n\n"
-           << "## 怎么补全\n\n"
-           << "1. `src/" << dev << ".c` 的 `" << dev << "_init()`：配置 I2C/SPI 引脚与通信，读 WHO_AM_I 自检；\n"
-           << "2. `" << dev << "_read()`：按手册填寄存器地址、时序与数据换算；\n"
-           << "3. `src/main.c` 的主循环：把读到的数据用于你的业务逻辑；\n"
-           << "4. 引脚以 `wiring.md` 为起点，按实际模块调整。\n\n"
-           << "## 想要完整实现\n\n"
-           << "在页面右上角 `API` 里填入有效的模型 Key（`deepseek-chat` 等），再提交一次同样的需求，"
-              "系统会走 AI 生成完整驱动。\n";
-        r.files.emplace_back("README.md", rm.str());
-        os << "├─ README.md\n";
-
-        r.data["scaffold"] = true;
-        r.data["framework"] = (platform == "arduino" || platform == "esp32")
-                                  ? "arduino"
-                                  : (spec.value("code_framework", "hal") == "spl" ? "spl" : "hal");
-        r.data["platform"] = platform;
-        if (!why.empty()) r.data["llm_fallback"] = why;
-        r.data["device"] = dev;
-        r.output = os.str();
-    }
-
     // 返回 true 表示已用大模型结果填充 r.files；false 时 why 里写明降级原因
     static bool try_llm_multifile(ToolResult& r, const std::string& platform, const std::string& mcu,
                                   const json& spec, std::string& why) {
         auto reject = [&](const std::string& reason) {
             why = reason;
+            if (!r.data.contains("validation_errors")) r.data["validation_errors"]=json::array();
+            r.data["validation_errors"].push_back(reason);
             if (spec.value("mode","")=="custom" && spec.value("_validation_retry",0)==0) {
                 json corrected=spec;
                 corrected["_validation_retry"]=1;
@@ -798,14 +590,18 @@ private:
         // 瞬态失败（超时、空响应）重试一次；配置类错误不重试，直接带出真实原因
         std::optional<json> out;
         std::string err_msg, err_kind;
-        for (int attempt = 0; attempt < 2 && !out; ++attempt) {
+        // Custom generation retries at the manifest/file boundary and keeps completed files.
+        const int attempts=spec.value("mode","")=="custom" ? 1 : 2;
+        for (int attempt = 0; attempt < attempts && !out; ++attempt) {
             out = LlmClient::generate_project(spec, platform, mcu);
             if (!out) {
                 const auto error = LlmClient::last_error();
                 err_msg = error.value("message", "模型未返回生成结果");
                 err_kind = error.value("kind", "");
                 r.data["model_error"] = error;
-                if (err_kind == "configuration" || err_kind == "disabled") break;
+                const int status=error.value("http_status",0);
+                if (err_kind == "configuration" || err_kind == "disabled" || err_kind=="cancelled" ||
+                    (status>=400 && status<500 && status!=408 && status!=429)) break;
             }
         }
         if (!out) {
@@ -817,7 +613,7 @@ private:
             return false;
         }
         if (!out->is_object() || !out->contains("files") || !(*out)["files"].is_array()) {
-            why = "大模型返回不符合多文件协议，使用内置模板";
+            why = "大模型返回不符合多文件协议";
             return false;
         }
         json files = json::array();
@@ -830,20 +626,23 @@ private:
                                             ? f["content"].get<std::string>() : std::string();
             if (!valid_rel_path(path)) { why = "大模型给出的路径不合法：" + path; return false; }
             if (content.size() > 64 * 1024) { why = "单个文件超过 64KB：" + path; return false; }
-            if (!seen.insert(path).second) { why = "大模型给出重复文件：" + path; return false; }
+            std::string path_key=path;
+            std::transform(path_key.begin(),path_key.end(),path_key.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+            if (!seen.insert(path_key).second) { why = "大模型给出重复文件：" + path; return false; }
             total += content.size();
             files.push_back(json{{"path", path}, {"content", content}});
         }
         if (files.empty()) { why = "大模型没有返回任何文件"; return false; }
         if (total > 512 * 1024) { why = "生成内容超过 512KB 上限"; return false; }
-        auto has = [&](const char* needle) {
-            for (const auto& f : files)
-                if (f["content"].get<std::string>().find(needle) != std::string::npos) return true;
-            return false;
-        };
         if (platform == "stm32") {
-            if (!has("int main(")) return reject("大模型输出缺少 int main(void)");
-            if (!has("Board_Init(") && !has("SystemClock_Config")) return reject("大模型输出缺少时钟初始化");
+            bool main_entry=false,clock_entry=false;
+            for (const auto& f : files) {
+                const auto body=f["content"].get<std::string>();
+                main_entry |= std::regex_search(body,std::regex("\\bint\\s+main\\s*\\("));
+                clock_entry |= std::regex_search(body,std::regex("\\b(Board_Init|SystemClock_Config)\\s*\\("));
+            }
+            if (!main_entry) return reject("大模型输出缺少 int main(void)");
+            if (!clock_entry) return reject("大模型输出缺少时钟初始化");
         } else if (platform == "arduino" || platform == "esp32") {
             bool has_ino = false;
             for (const auto& f : files)
@@ -871,6 +670,8 @@ private:
         if (out->contains("summary") && (*out)["summary"].is_string())
             os << "说明：" << (*out)["summary"].get<std::string>() << "\n";
         r.data["llm_generated"] = true;
+        if (out->contains("connections") && (*out)["connections"].is_array())
+            r.data["hardware_connections"] = (*out)["connections"];
         r.data["file_count"] = static_cast<int>(files.size());
         r.output = os.str();
         return true;
@@ -1422,6 +1223,13 @@ public:
         } else status += "尚无自动构建结果。请按 README.md 在对应 IDE 编译，不能把源码导出视为编译或烧录成功。\n";
         status += "\n本软件不会在导出操作中自动对真实板卡执行烧录。\n";
         out["BUILD_STATUS.md"] = status;
+        if(out.count("wiring.svg") && out.count("circuit.svg") &&
+            out["README.md"].find("![接线图](wiring.svg)")==std::string::npos)
+            out["README.md"]+="\n## 电路与接线图\n\n"
+                "- [接线说明](wiring.md) · [完整连接清单](hardware_connections.json)\n"
+                "- [下载接线图](wiring.svg) · [下载电路图](circuit.svg)\n\n"
+                "![接线图](wiring.svg)\n\n![电路图](circuit.svg)\n\n"
+                "信号连接来自源码；参考供电和驱动元件需核对实际模块与负载。\n";
         std::set<std::string> dirs;
         for (const auto& [name, content] : out) {
             r.files.emplace_back(name, content);
@@ -1460,6 +1268,12 @@ public:
         json assigns = args.value("assigns", json::array());
         json spec = args.value("spec", json::object());
         double thresh = spec.value("params", json::object()).value("threshold", 35.0);
+        json proposed=assigns;
+        if (spec.contains("hardware_connections") && spec["hardware_connections"].is_array())
+            for (const auto& connection:spec["hardware_connections"]) proposed.push_back(connection);
+        const auto hardware=resolve_hardware_connections(proposed,args.value("codefiles",json::array()),board,spec);
+        assigns=hardware["assigns"];
+        r.data=hardware;
 
         std::ostringstream os;
         os << "# 硬件接线说明（" << board.value("name", mcu) << "）\n\n";
@@ -1472,14 +1286,17 @@ public:
             os << "| " << name << " | " << device_pin << " | " << pin << " | " << desc << " |\n";
         }
         os << "\n## 硬件清单\n\n| 器件 | 数量 | 备注 |\n|------|------|------|\n";
+        std::set<std::string> hardware_listed;
         for (auto& a : assigns) {
             std::string name = a.value("name", "?");
+            if(!hardware_listed.insert(name).second)continue;
             if (name == "buzzer")
-                os << "| 有源蜂鸣器 | 1 | 需 S8050 三极管驱动 + 1k 基极电阻 + 续流二极管 |\n";
+                os << "| 蜂鸣器（与驱动方式匹配） | 1 | 外接驱动级；S8050/1k为参考，磁性负载需续流二极管 |\n";
             else if (name == "DHT11")
                 os << "| DHT11 温湿度模块 | 1 | 3 脚（VCC/DATA/GND），DATA 需 4.7k~10k 上拉 |\n";
-            else if (name == "led")
+            else if (name == "led" || name=="LED")
                 os << "| LED | 1 | 串 220Ω~1k 限流电阻 |\n";
+            else os << "| " << name << " | 1 | 按模块丝印连接，核对供电与逻辑电平 |\n";
         }
         os << "| 杜邦线 | 若干 | - |\n| 面包板 | 1 | 可选 |\n";
 
@@ -1530,19 +1347,23 @@ public:
         }
 
         os << "\n## 注意事项\n\n";
+        os << "- 图纸根据最终源码GPIO初始化和已分配连接生成；未知器件内部电路用模块符号表示。\n";
+        for (const auto& warning:hardware["warnings"])
+            if(warning.is_string())os << "- 待核对：" << warning.get<std::string>() << "\n";
         if (spec.value("motor_driver","")=="TB6612FNG")
             os << "- TB6612FNG VCC接3.3V，VM按电机和模块额定值供电，并与STM32共地。"
                   "上电保持STBY低，核对接线后显式使能；两个PWM通道共享TIM3。\n";
         for (auto& n : board.value("notes", json::array()))
             os << "- " << n.get<std::string>() << "\n";
         if (has_buzzer || has_motor)
-            os << "- 蜂鸣器/电机等感性负载**不可直接接 GPIO**，须经三极管/MOSFET 驱动并加续流二极管。\n";
+            os << "- 蜂鸣器使用外部驱动级；图中的S8050与1k基极电阻为参考，需按负载额定电压/电流选型。磁性负载的续流二极管阴极接正电源。电机经专用驱动模块连接。\n";
         if (has_dht)
             os << "- DHT11 上电后需稳定 1s 再读取，读取间隔建议 ≥1s。\n";
         if (has_dht && has_buzzer && thresh > 0)
             os << "- 温度阈值 " << thresh << " ℃，超过则蜂鸣器报警。\n";
 
         std::string doc = os.str();
+        r.files.emplace_back("hardware_connections.json",hardware.dump(2));
         auto diagrams = generate_diagrams(assigns, board, spec);
         if (!diagrams.first.empty() && !diagrams.second.empty()) {
             os << "\n同时生成了接线图 `wiring.svg` 与电路图 `circuit.svg`（由已分配引脚绘制，不重新解析需求）。\n";
@@ -2262,7 +2083,7 @@ public:
 
         bool tb6612 = false;
         for (const auto& a : assigns)
-            if (a.value("name","").rfind("TB6612_",0)==0) tb6612 = true;
+            if (std::regex_search(a.value("name",""),std::regex("tb6612",std::regex::icase))) tb6612 = true;
         const auto requested = args.value("spec",json::object()).value("required_devices",json::array());
         for (const auto& d : requested) if (d=="tb6612") tb6612 = true;
         if (tb6612)
@@ -2270,14 +2091,17 @@ public:
                 "电机独立供电并与主控共地，A/B通道按实际负载连接",
                 "https://toshiba.semicon-storage.com/info/TB6612FNG_datasheet_en_20141001.pdf?did=10660&prodName=TB6612FNG");
         // 根据外设分配元件
+        std::set<std::string> listed_devices;
         for (auto& a : assigns) {
             std::string n = a.value("name", "");
+            std::transform(n.begin(),n.end(),n.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+            if(!listed_devices.insert(n).second)continue;
             if (n == "led") {
                 add("发光二极管 LED", "5mm 红/绿", "直插", 1, "0.05", "指示",
                     "https://so.szlcsc.com/global.html?k=LED");
                 add("限流电阻", "220Ω", "直插", 1, "0.01", "串 LED",
                     "https://so.szlcsc.com/global.html?k=电阻");
-            } else if (n == "DHT11") {
+            } else if (n == "dht11") {
                 add("DHT11 温湿度模块", "3 脚 VCC/DATA/GND", "模块", 1, "5.00", "传感器",
                     "https://www.aosong.com/products-21.html");
                 add("上拉电阻", "4.7kΩ", "直插", 1, "0.01", "DATA 上拉",

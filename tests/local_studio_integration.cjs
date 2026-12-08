@@ -76,6 +76,9 @@ async function main() {
   const dom = new JSDOM(html, { url: base, runScripts: 'outside-only', virtualConsole,
     pretendToBeVisual: true });
   const w = dom.window;
+  const pendingRequests = new Set(), intervals = [];
+  const setInterval = w.setInterval.bind(w);
+  w.setInterval = (...args) => { const id = setInterval(...args); intervals.push(id); return id; };
   w.fetch = (url, options) => fetch(new URL(url, base), options);
   w.HTMLElement.prototype.scrollIntoView = function () {};
   let confirmAnswer = true;
@@ -89,6 +92,15 @@ async function main() {
     vm.runInContext(await (await fetch(base + source)).text(), context, {filename: source});
   w.document.dispatchEvent(new w.Event('DOMContentLoaded'));
   const evaluate = source => vm.runInContext(source, context);
+  const api = evaluate('API');
+  for (const name of ['get','post','text']) {
+    const original = api[name].bind(api);
+    api[name] = (...args) => {
+      const request = original(...args);
+      pendingRequests.add(request);
+      return Promise.resolve(request).finally(() => pendingRequests.delete(request));
+    };
+  }
   await until(() => evaluate('IDE.ready && store.workspace.tasks !== undefined'), 'app ready');
   const IDE = evaluate('IDE');
   const store = evaluate('store');
@@ -179,8 +191,11 @@ async function main() {
   $('#btn-memory').click();
   await until(() => $('.mem-desk'), 'memory entry');
   evaluate('closeModal()');
-  assert.equal(errors.length, 0, errors.join('\n'));
   evaluate('clearPoll()');
+  intervals.forEach(id => w.clearInterval(id));
+  // Let HTTP bodies and their UI continuations settle before destroying document.
+  for(let n=0;n<2;n++) { await until(() => pendingRequests.size===0,'pending UI requests'); await sleep(0); }
+  assert.equal(errors.length, 0, errors.join('\n'));
   dom.window.close();
   console.log('PASS studio integration: main entry, resource loading, project templates, Chinese paths, disk save, recent reopen, isolated models, conflicts, and modal draft protection');
 }

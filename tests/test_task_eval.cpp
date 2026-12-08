@@ -227,6 +227,17 @@ int main() {
         write_file(dir + "/project/README.md", t.steps[1].files[1].second);
         auto v = evaluate_task_success(t, dir);
         check(v.ok, "Source ZIP may be delivered while build success remains false", v.reason);
+        t.steps[2].data["errors"]=1;
+        v = evaluate_task_success(t, dir);
+        check(!v.ok, "Known source compile/link errors must not become successful delivery", v.reason);
+        t.steps[2].data["errors"]=0;
+        t.spec["assigns"]=json::array({{{"name","led"},{"pin","PC13"}}});
+        v=evaluate_task_success(t,dir);
+        check(!v.ok && v.reason.find("图纸")!=std::string::npos,"Known hardware pins require actual diagram files",v.reason);
+        for(const auto* name:{"wiring.svg","circuit.svg","wiring.md","hardware_connections.json"})write_file(dir+"/project/"+name,"hardware");
+        v=evaluate_task_success(t,dir);
+        check(v.ok,"Hardware delivery includes both diagrams and the connection table",v.reason);
+        t.spec.erase("assigns");
         fs::remove(dir + "/project/README.md");
         v = evaluate_task_success(t, dir);
         check(!v.ok, "Source delivery requires an exported README.md", v.reason);

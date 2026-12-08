@@ -233,10 +233,13 @@ int main(int argc, char** argv) {
                     std::cout << "  [SKIP] SPL 官方库未配置\n";
                     continue;
                 }
-                check(br.level == VerifyLevel::syntax && br.errors == 0,
-                      scenarios[i].name + " 使用真实 SPL 头文件通过 Arm 语法检查", one_line(br.error));
-                check(!br.ok && !br.real_build && br.artifacts.empty(),
-                      scenarios[i].name + " 语法检查不冒充编译链接/烧录产物");
+                check(br.level >= VerifyLevel::syntax && br.errors == 0,
+                      scenarios[i].name + " 使用真实 SPL 通过 Arm 验证", one_line(br.error));
+                if (br.level == VerifyLevel::artifacts)
+                    check(br.ok && br.real_build && br.artifacts.size()==4,
+                          scenarios[i].name + " 完整链接产物必须真实存在");
+                else check(!br.ok && !br.real_build && br.artifacts.empty(),
+                           scenarios[i].name + " 语法检查不冒充编译链接/烧录产物");
             }
         }
     }
@@ -399,7 +402,7 @@ int main(int argc, char** argv) {
                           << " flash=" << br.flash.value("used", 0LL) << "\n";
                 (void)okb;
                 if (br.missing.empty())
-                    check(br.level == VerifyLevel::syntax && br.errors == 0,
+            check(br.level >= VerifyLevel::syntax && br.errors == 0,
                           "多定时器组合通过真实 SPL Arm 语法检查", one_line(br.error));
             }
         }

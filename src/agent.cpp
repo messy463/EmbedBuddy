@@ -13,6 +13,12 @@
 #include <thread>
 #include <chrono>
 #include <set>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace mwb {
 
@@ -24,17 +30,6 @@ std::string to_lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return std::tolower(c); });
     return s;
-}
-
-// 从需求文本里猜设备型号（mpu6050 / tb6612 / ssd1306 …），用于生成驱动骨架的文件名与注释
-std::string guess_device_name(const std::string& s) {
-    static const std::regex re("([A-Za-z]{2,}[0-9]{2,}[A-Za-z0-9]{0,6})");
-    std::smatch m;
-    if (std::regex_search(s, m, re)) {
-        std::string v = to_lower(m[1].str());
-        if (v.rfind("stm32", 0) != 0 && v.size() <= 20) return v;
-    }
-    return "custom_drv";
 }
 
 int env_int(const char* name, int def) {
@@ -281,6 +276,130 @@ void Agent::build_project_dag(Task& task) {
 // ============================================================
 // 工作区（任务 + 工程）与工程文件读取（Studio 前端使用）
 // ============================================================
+static json task_snapshot(const Task& t) {
+    json j;
+    j["id"] = t.id;
+    j["input"] = t.input;
+    j["platform"] = t.platform;
+    j["mcu"] = t.mcu;
+    j["spec"] = t.spec;
+    j["status"] = t.status;
+    j["summary"] = t.summary;
+    j["need_confirm"] = t.need_confirm;
+    j["confirmed"] = t.confirmed;
+    j["project_mode"] = t.project_mode;
+    j["project_id"] = t.project_id;
+    j["reverted"] = t.spec.is_object() && t.spec.value("reverted", false);
+    j["has_zip"] = fs::exists("output/" + t.id + "/project.zip");
+    j["has_build"] = fs::exists("output/" + t.id + "/build/build_report.json");
+    j["replans"] = t.replans;
+    j["llm_calls"] = t.llm_calls;
+    json steps = json::array();
+    for (const auto& s : t.steps) {
+        json sj;
+        sj["id"] = s.id;
+        sj["title"] = s.title;
+        sj["tool"] = s.tool;
+        sj["status"] = s.status;
+        sj["layer"] = s.layer;
+        sj["deps"] = s.deps;
+        sj["output"] = s.output;
+        sj["retries"] = s.retries;
+        sj["max_retries"] = s.max_retries;
+        sj["last_error"] = s.last_error;
+        json fj = json::array();
+        for (const auto& f : s.files) fj.push_back({{"name", f.first}, {"content", f.second}});
+        sj["files"] = fj;
+        sj["data"] = s.data;
+        steps.push_back(sj);
+    }
+    j["steps"] = steps;
+    json evs = json::array();
+    for (const auto& e : t.events)
+        evs.push_back({{"ts", e.ts}, {"type", e.type}, {"step_id", e.step_id},
+                       {"message", e.message}, {"payload", e.payload}});
+    j["events"] = evs;
+    return j;
+}
+
+static json read_task_json(const fs::path& path) {
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec || size > 16 * 1024 * 1024) return json();
+    std::ifstream in(path, std::ios::binary);
+    try { json value; in >> value; return value; } catch (...) { return json(); }
+}
+
+static bool save_task_snapshot(const Task& task) {
+    auto value = task_snapshot(task);
+    value["schema_version"] = 1;
+    const auto path = fs::path("output") / task.id / "task_state.json";
+    const auto temp = fs::path(path.string() + ".tmp");
+    {
+        std::ofstream out(temp, std::ios::binary);
+        if (!out || !(out << value.dump(2))) return false;
+        out.close();
+        if (!out) return false;
+    }
+#ifdef _WIN32
+    const bool ok = MoveFileExW(temp.c_str(), path.c_str(),
+                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    std::error_code ec;
+    fs::rename(temp, path, ec);
+    const bool ok = !ec;
+#endif
+    if (!ok) { std::error_code ec; fs::remove(temp, ec); }
+    return ok;
+}
+
+static json disk_task_snapshot(const std::string& id) {
+    const auto dir = fs::path("output") / id;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return {{"error", "task not found"}};
+    json j = {{"id",id}, {"input",""}, {"platform","stm32"}, {"mcu",""},
+        {"spec",{{"mode","archived"}}}, {"status","archived"},
+        {"summary","历史任务（服务重启前生成，可从产物下载）"},
+        {"need_confirm",false}, {"confirmed",true},
+        {"project_mode",fs::exists(dir/"CHANGES.md",ec)}, {"project_id",""},
+        {"reverted",false}, {"replans",0}, {"llm_calls",0},
+        {"steps",json::array()}, {"events",json::array()}};
+    const auto saved = read_task_json(dir / "task_state.json");
+    if (saved.is_object() && saved.value("id",json()) == id &&
+        saved.value("schema_version",json()) == 1 && saved.contains("status") &&
+        saved["status"].is_string() && saved.contains("steps") && saved["steps"].is_array() &&
+        saved.contains("events") && saved["events"].is_array() &&
+        saved.contains("input") && saved["input"].is_string() &&
+        saved.contains("summary") && saved["summary"].is_string() &&
+        saved.contains("spec") && saved["spec"].is_object() &&
+        saved.contains("project_mode") && saved["project_mode"].is_boolean() &&
+        saved.contains("project_id") && saved["project_id"].is_string() &&
+        saved.contains("platform") && saved["platform"].is_string() &&
+        saved.contains("mcu") && saved["mcu"].is_string() &&
+        (saved["status"]=="done" || saved["status"]=="failed" || saved["status"]=="cancelled")) {
+        j = saved;
+        j["restored"] = true;
+    } else {
+        // Old releases saved an immutable source record only after successful
+        // delivery. Restore that evidence; a ZIP alone never implies success.
+        const auto memory = read_task_json(dir / "memory.json");
+        const auto source = memory.is_object() ? memory.value("source",json()) : json();
+        if (source.is_object()) {
+            for (const auto* key : {"input","platform","mcu","summary","project_id"})
+                if (source.contains(key) && source[key].is_string()) j[key]=source[key];
+            if (source.contains("project_mode") && source["project_mode"].is_boolean())
+                j["project_mode"]=source["project_mode"];
+            if (source.contains("summary") && source["summary"].is_string() &&
+                !source["summary"].get<std::string>().empty() && fs::exists(dir/"project.zip",ec)) j["status"]="done";
+        }
+        const auto events = read_task_json(dir / "events.json");
+        if (events.is_array()) j["events"] = events;
+    }
+    j["has_zip"] = fs::exists(dir/"project.zip",ec);
+    j["has_build"] = fs::exists(dir/"build/build_report.json",ec);
+    return j;
+}
+
 json Agent::workspace() {
     std::lock_guard<std::mutex> lk(mtx_);
     std::set<std::string> seen;
@@ -306,11 +425,13 @@ json Agent::workspace() {
             if (name.rfind("task_", 0) != 0 || seen.count(name)) continue;
             bool zip = fs::exists(it->path() / "project.zip", ec);
             bool build = fs::exists(it->path() / "build" / "build_report.json", ec);
-            if (!zip && !build) continue;
-            tasks.push_back(json{{"id", name}, {"input", ""}, {"status", "archived"},
-                                 {"project_mode", fs::exists(it->path() / "CHANGES.md", ec)},
-                                 {"project_id", ""}, {"summary", ""},
-                                 {"has_zip", zip}, {"has_build", build}});
+            if (!zip && !build && !fs::exists(it->path()/"task_state.json",ec)) continue;
+            const auto saved = disk_task_snapshot(name);
+            tasks.push_back(json{{"id",name}, {"input",saved.value("input", "")},
+                {"status",saved.value("status", "archived")},
+                {"project_mode",saved.value("project_mode",false)},
+                {"project_id",saved.value("project_id", "")}, {"summary",saved.value("summary", "")},
+                {"has_zip",zip}, {"has_build",build}});
         }
     }
     // 按任务号倒序
@@ -503,6 +624,7 @@ bool Agent::revert_project(const std::string& task_id) {
     fs::remove("output/" + t.id + "/project.zip", ec);
     fs::remove("output/" + t.id + "/MODIFY_REPORT.md", ec);
     emit(t, "reverted", -1, "已撤销修改，工程恢复为导入快照", json());
+    save_task_snapshot(t);
     return true;
 }
 
@@ -533,6 +655,7 @@ bool Agent::cancel(const std::string& task_id) {
     if (t.status == "pending" || t.status == "waiting_confirm") {
         t.status = "cancelled";
         t.summary = "任务已取消";
+        save_task_snapshot(t);
     }
     return true;
 }
@@ -556,74 +679,11 @@ json Agent::status(const std::string& task_id) {
     std::lock_guard<std::mutex> lk(mtx_);
     auto it = tasks_.find(task_id);
     if (it == tasks_.end()) {
-        // 服务重启前的历史任务：磁盘上仍有产物时返回可查看的最小状态
-        std::error_code ec;
-        std::string dir = "output/" + task_id;
-        if (!fs::is_directory(dir, ec)) return json{{"error", "task not found"}};
-        json j;
-        j["id"] = task_id;
-        j["input"] = "";
-        j["platform"] = "stm32";
-        j["mcu"] = "";
-        j["spec"] = json{{"mode", "archived"}};
-        j["status"] = "archived";
-        j["summary"] = "历史任务（服务重启前生成，可从产物下载）";
-        j["need_confirm"] = false;
-        j["confirmed"] = true;
-        j["project_mode"] = fs::exists(dir + "/CHANGES.md", ec);
-        j["project_id"] = "";
-        j["reverted"] = false;
-        j["replans"] = 0;
-        j["llm_calls"] = 0;
-        j["steps"] = json::array();
-        j["events"] = json::array();
-        j["has_zip"] = fs::exists(dir + "/project.zip", ec);
-        j["has_build"] = fs::exists(dir + "/build/build_report.json", ec);
+        auto j = disk_task_snapshot(task_id);
+        if (!j.contains("error")) j["llm"] = LlmClient::config_status();
         return j;
     }
-    const Task& t = it->second;
-    json j;
-    j["id"] = t.id;
-    j["input"] = t.input;
-    j["platform"] = t.platform;
-    j["mcu"] = t.mcu;
-    j["spec"] = t.spec;
-    j["status"] = t.status;
-    j["summary"] = t.summary;
-    j["need_confirm"] = t.need_confirm;
-    j["confirmed"] = t.confirmed;
-    j["project_mode"] = t.project_mode;
-    j["project_id"] = t.project_id;
-    j["reverted"] = t.spec.is_object() && t.spec.value("reverted", false);
-    j["has_zip"] = fs::exists("output/" + t.id + "/project.zip");
-    j["has_build"] = fs::exists("output/" + t.id + "/build/build_report.json");
-    j["replans"] = t.replans;
-    j["llm_calls"] = t.llm_calls;
-    json steps = json::array();
-    for (const auto& s : t.steps) {
-        json sj;
-        sj["id"] = s.id;
-        sj["title"] = s.title;
-        sj["tool"] = s.tool;
-        sj["status"] = s.status;
-        sj["layer"] = s.layer;
-        sj["deps"] = s.deps;
-        sj["output"] = s.output;
-        sj["retries"] = s.retries;
-        sj["max_retries"] = s.max_retries;
-        sj["last_error"] = s.last_error;
-        json fj = json::array();
-        for (const auto& f : s.files) fj.push_back({{"name", f.first}, {"content", f.second}});
-        sj["files"] = fj;
-        sj["data"] = s.data;
-        steps.push_back(sj);
-    }
-    j["steps"] = steps;
-    json evs = json::array();
-    for (const auto& e : t.events)
-        evs.push_back({{"ts", e.ts}, {"type", e.type}, {"step_id", e.step_id},
-                       {"message", e.message}, {"payload", e.payload}});
-    j["events"] = evs;
+    auto j = task_snapshot(it->second);
     j["llm"] = LlmClient::config_status();
     return j;
 }
@@ -651,6 +711,16 @@ json Agent::diagnose(const std::string& symptom) {
 void Agent::flush(const Task& t) {
     std::lock_guard<std::mutex> lk(mtx_);
     tasks_[t.id] = t;
+    if (t.status == "done" || t.status == "failed" || t.status == "cancelled") {
+        bool saved = false;
+        try { saved = save_task_snapshot(t); } catch (...) {}
+        if (!saved) {
+            Event warning;
+            warning.ts = now_ms(); warning.type = "persistence_warning";
+            warning.message = "任务状态保存失败，请检查 output 目录权限";
+            tasks_[t.id].events.push_back(warning);
+        }
+    }
 }
 
 void Agent::emit(Task& task, const std::string& type, int step_id,
@@ -761,14 +831,13 @@ void Agent::understand(Task& task) {
 
     json features = json::array();
     bool has_dht = false, has_buzzer = false, has_led = false, has_key = false;
-    if (low.find("dht") != std::string::npos || s.find("温湿度") != std::string::npos) {
+    if (std::regex_search(low,std::regex("\\bdht[-_ ]?11\\b"))) {
         has_dht = true; features.push_back("dht11");
     }
-    if (low.find("buzzer") != std::string::npos || s.find("蜂鸣") != std::string::npos ||
-        s.find("报警") != std::string::npos) {
+    if (low.find("buzzer") != std::string::npos || s.find("蜂鸣") != std::string::npos) {
         has_buzzer = true; features.push_back("buzzer");
     }
-    if (low.find("led") != std::string::npos || s.find("灯") != std::string::npos ||
+    if (std::regex_search(low,std::regex("\\bled[0-9]*\\b")) || s.find("灯") != std::string::npos ||
         s.find("闪") != std::string::npos || s.find("点亮") != std::string::npos) {
         has_led = true; features.push_back("led");
     }
@@ -791,15 +860,22 @@ void Agent::understand(Task& task) {
 
     double threshold = 35.0;
     long long period_ms = 500;
+    bool explicit_threshold = false, explicit_period = false;
     std::smatch m;
-    if (std::regex_search(s, m, std::regex("(?:大于|高于|超过|>)\\s*(\\d+(?:\\.\\d+)?)")))
+    if (std::regex_search(s, m, std::regex("(?:大于|高于|超过|>)\\s*(\\d+(?:\\.\\d+)?)"))) {
         threshold = std::stod(m[1].str());
-    else if (std::regex_search(s, m, std::regex("(\\d+(?:\\.\\d+)?)\\s*(?:度|℃|°c)")))
+        explicit_threshold = true;
+    } else if (std::regex_search(s, m, std::regex("(\\d+(?:\\.\\d+)?)\\s*(?:度|℃|°c)"))) {
         threshold = std::stod(m[1].str());
-    if (std::regex_search(s, m, std::regex("(\\d+)\\s*ms")))
+        explicit_threshold = true;
+    }
+    if (std::regex_search(low, m, std::regex("(\\d+)\\s*(?:ms|毫秒)"))) {
         period_ms = std::stoll(m[1].str());
-    else if (std::regex_search(s, m, std::regex("(\\d+)\\s*s\\b")))
+        explicit_period = true;
+    } else if (std::regex_search(low, m, std::regex("(\\d+)\\s*(?:s\\b|秒)"))) {
         period_ms = std::stoll(m[1].str()) * 1000;
+        explicit_period = true;
+    }
 
     task.spec = {
         {"original_request", s},
@@ -822,8 +898,18 @@ void Agent::understand(Task& task) {
             task.platform = (*llm)["platform"].get<std::string>();
         if (llm->contains("mcu") && (*llm)["mcu"].is_string())
             task.mcu = (*llm)["mcu"].get<std::string>();
-        if (llm->contains("features") && (*llm)["features"].is_array())
-            task.spec["features"] = (*llm)["features"];
+        if (llm->contains("features") && (*llm)["features"].is_array()) {
+            json inferred=json::array();
+            std::set<std::string> seen;
+            for (const auto& f : (*llm)["features"]) {
+                if (!f.is_string()) continue;
+                auto name=to_lower(f.get<std::string>());
+                if (!name.empty() && name.size()<=64 && seen.insert(name).second) inferred.push_back(name);
+                if (inferred.size()>=32) break;
+            }
+            task.spec["features"] = inferred;
+            task.spec["model_features"] = inferred;
+        }
         if (llm->contains("params") && (*llm)["params"].is_object()) {
             if ((*llm)["params"].contains("threshold") && (*llm)["params"]["threshold"].is_number())
                 task.spec["params"]["threshold"] = (*llm)["params"]["threshold"];
@@ -833,6 +919,8 @@ void Agent::understand(Task& task) {
     }
     // Explicit hardware in the original request takes precedence over model labels.
     if (!rule_features.empty()) task.spec["features"] = rule_features;
+    if (explicit_threshold) task.spec["params"]["threshold"] = threshold;
+    if (explicit_period) task.spec["params"]["period_ms"] = period_ms;
     if (explicit_platform) {
         task.platform = requested_platform;
         task.mcu = requested_mcu;
@@ -842,12 +930,17 @@ void Agent::understand(Task& task) {
     }
     json devices = json::array();
     std::set<std::string> seen_devices;
-    const std::regex device_pattern("\\b[a-z]{2,}[-_]?[0-9]{2,}[a-z0-9]*\\b");
+    const std::regex device_pattern("\\b[a-z][a-z_-]*[0-9][a-z0-9_-]*\\b");
     for (std::sregex_iterator it(low.begin(),low.end(),device_pattern), end; it != end; ++it) {
         std::string device = it->str();
-        if (std::regex_match(device,std::regex("p[a-e][0-9]{1,2}(?:led|gpio)?"))) continue;
+        // Net names and reference designators are not programmable devices.
+        if (std::regex_match(device,std::regex("(?:[a-d]?in|out|en|dir|step|trig|echo|rx|tx|ch|clk|cs|dc|rst|reset)[0-9]+")) ||
+            std::regex_match(device,std::regex("(?:r|c|l|q|u|j|p|k|s|t|d|y|x|led|bz)[0-9]+"))) continue;
+        if (std::regex_match(device,std::regex("(?:p[a-e][0-9]{1,2}(?:led|gpio)?|[ad][0-9]{1,2}|led[0-9]*)"))) continue;
         if (device.rfind("stm32",0)==0 || device.rfind("atmega",0)==0 || device=="esp32" ||
-            device.rfind("usart",0)==0 || device.rfind("gpio",0)==0) continue;
+            std::regex_match(device,std::regex("f[0-9]{3}[a-z0-9]*")) ||
+            std::regex_match(device,std::regex("(?:usart|uart|gpio|tim|timer|adc|dac|dma|exti|spi|can|i2c|i2s|pwm|rcc|nvic|apb|ahb|ch)[0-9_]*[a-z0-9_-]*"))) continue;
+        if (device=="dht-11" || device=="dht_11") device="dht11";
         if (device.rfind("tb6612",0)==0) device="tb6612";
         if (seen_devices.insert(device).second) devices.push_back(device);
     }
@@ -883,6 +976,83 @@ void Agent::understand(Task& task) {
     if ((feature_present("dht11") || feature_present("buzzer")) &&
         (feature_present("usart") || feature_present("timer") || feature_present("pwm") || feature_present("key")))
         custom_logic=true;
+    // Templates implement a small set of complete behaviours. A recognised peripheral
+    // alone is not evidence that its requested application fits one of those behaviours.
+    const bool legacy_alarm=feature_present("dht11") && feature_present("buzzer") &&
+                            !feature_present("led") && !feature_present("key");
+    if ((feature_present("dht11") || feature_present("buzzer")) && !legacy_alarm) custom_logic=true;
+    if (feature_present("key") && !feature_present("led")) custom_logic=true;
+    static const std::set<std::string> simple_features={"led","key","dht11","buzzer","motor","usart","timer","pwm"};
+    for (const auto& f : feats)
+        if (!f.is_string() || !simple_features.count(f.get<std::string>())) custom_logic=true;
+    // Retain model-only peripherals as evidence for a custom implementation without
+    // letting a hallucinated generic LED replace explicitly requested hardware.
+    for (const auto& f : task.spec.value("model_features",json::array()))
+        if (!simple_features.count(f.get<std::string>())) custom_logic=true;
+    for (const auto* word : {"命令","协议","接收控制","收到","接收到","长按","双击","单击",
+                             "三短一长","交替","流水灯","跑马灯","多路","多个","两个","两路",
+                             "分别","轮流","累计","计数","计时","倒计时","校验","存储","保存数据",
+                             "显示屏","温湿度","温度采集","湿度采集","测距","测量电压","报警","松开"})
+        if (low.find(word)!=std::string::npos && !(legacy_alarm &&
+            (std::string(word)=="温湿度" || std::string(word)=="温度采集" || std::string(word)=="湿度采集" || std::string(word)=="报警"))) custom_logic=true;
+    if (feature_present("usart") && (feature_present("led") || feature_present("pwm")) &&
+        (low.find("接收")!=std::string::npos || low.find("receive")!=std::string::npos)) custom_logic=true;
+    if (feature_present("usart") && feature_present("led") && !feature_present("key")) custom_logic=true;
+    if (feature_present("usart") && !feature_present("led") && !feature_present("key") &&
+        (low.find("发送")!=std::string::npos || low.find("输出")!=std::string::npos || low.find("打印")!=std::string::npos) &&
+        low.find("回显")==std::string::npos && low.find("echo")==std::string::npos) custom_logic=true;
+    if (feature_present("pwm") && (feature_present("key") ||
+        ((low.find('%')!=std::string::npos || low.find("固定")!=std::string::npos) &&
+         low.find("呼吸")==std::string::npos && low.find("渐变")==std::string::npos && low.find("sweep")==std::string::npos))) custom_logic=true;
+    if (feature_present("led") && !feature_present("key") &&
+        (low.find("常亮")!=std::string::npos || low.find("熄灭")!=std::string::npos ||
+         (low.find("点亮")!=std::string::npos && low.find("闪")==std::string::npos))) custom_logic=true;
+    // A fixed component has one period and one channel. Multiple requested periods or
+    // resource instances need independent state and must not collapse into one timer.
+    std::set<std::string> periods;
+    const std::regex period_pattern("[0-9]+(?:\\.[0-9]+)?\\s*(?:ms|毫秒|s\\b|秒)");
+    for (std::sregex_iterator it(low.begin(),low.end(),period_pattern), end; it!=end; ++it) periods.insert(it->str());
+    if (periods.size()>1) {
+        custom_logic=true;
+        task.spec["timing_requirements"]=json::array();
+        for (const auto& period : periods) task.spec["timing_requirements"].push_back(period);
+    }
+    for (const auto& family : {std::string("usart"),std::string("uart"),std::string("tim")}) {
+        const std::regex instance_pattern("\\b"+family+"[0-9]+\\b");
+        std::set<std::string> instances;
+        for (std::sregex_iterator it(low.begin(),low.end(),instance_pattern),end;it!=end;++it) instances.insert(it->str());
+        if (instances.size()>1) custom_logic=true;
+    }
+    if (task.platform!="stm32" && (feature_present("usart") || feature_present("timer") || feature_present("pwm"))) custom_logic=true;
+    // The existing templates use fixed default connections. Custom pins/resources
+    // must reach the model unchanged instead of silently being reset to defaults.
+    std::set<std::string> default_pins;
+    if (task.platform=="stm32") {
+        if (feature_present("led")) default_pins.insert("pc13");
+        if (feature_present("key")) default_pins.insert("pb5");
+        if (feature_present("dht11")) default_pins.insert("pb0");
+        if (feature_present("buzzer")) default_pins.insert("pb1");
+        if (feature_present("pwm")) default_pins.insert("pa6");
+        if (feature_present("usart")) {
+            if (low.find("usart2")!=std::string::npos) {default_pins.insert("pa2");default_pins.insert("pa3");}
+            else if (low.find("usart3")!=std::string::npos) {default_pins.insert("pb10");default_pins.insert("pb11");}
+            else {default_pins.insert("pa9");default_pins.insert("pa10");}
+        }
+    } else if (task.platform=="arduino") {
+        if (feature_present("led")) default_pins.insert("d13");
+        if (feature_present("key")) default_pins.insert("d4");
+        if (feature_present("dht11")) default_pins.insert("d2");
+        if (feature_present("buzzer")) default_pins.insert("d3");
+    }
+    const std::regex explicit_pin_pattern(task.platform=="stm32"?"\\bp[a-e][0-9]{1,2}\\b":"\\b[ad][0-9]{1,2}\\b");
+    for (std::sregex_iterator it(low.begin(),low.end(),explicit_pin_pattern),end;it!=end;++it)
+        if (!default_pins.count(it->str())) custom_logic=true;
+    if (task.platform=="stm32") {
+        const std::regex timer_pattern("\\btim[0-9]+\\b");
+        for (std::sregex_iterator it(low.begin(),low.end(),timer_pattern),end;it!=end;++it)
+            if (!(feature_present("timer") && it->str()=="tim2") &&
+                !(feature_present("pwm") && it->str()=="tim3")) custom_logic=true;
+    }
     bool specialized = false, advanced_logic = false;
     for (const auto& d : devices) if (d != "dht11") specialized = true;
     for (const auto* word : {"pid","encoder","rtos","freertos","oled","lcd","spi","i2c","can总线",
@@ -919,17 +1089,11 @@ void Agent::understand(Task& task) {
         task.spec["mode"] = "custom";
         task.spec["params"].erase("threshold");
         task.spec["params"].erase("period_ms");
-        if (has_dht || low.find("温度阈值")!=std::string::npos) task.spec["params"]["threshold"]=threshold;
-        if (std::regex_search(low,std::regex("[0-9]+\\s*(ms|s\\b)"))) task.spec["params"]["period_ms"]=period_ms;
-        // 复杂/未知需求：不再直接判死。
-        // 大模型可用时优先交给 AI 生成完整驱动；不可用或调用失败时，
-        // 由 firmware_codegen 产出「可编译的驱动骨架 + 说明」，而不是让用户空手而归。
-        task.spec["scaffold"] = true;
-        task.spec["device"] = guess_device_name(s);
-        task.spec["requirement"] = s;   // 原始需求原文交给大模型，避免信息在解析阶段丢失
-        task.spec["need_reason"] = LlmClient::enabled()
-            ? "大模型可用时优先由 AI 生成完整驱动；若调用失败会退回驱动骨架"
-            : "未配置可用的大模型 Key，本次交付驱动骨架（需按 TODO 补全实现）";
+        if (explicit_threshold && (has_dht || low.find("温度")!=std::string::npos)) task.spec["params"]["threshold"]=threshold;
+        if (explicit_period && periods.size()<=1) task.spec["params"]["period_ms"]=period_ms;
+        task.spec["device"] = devices.empty()?"custom_drv":devices.front();
+        task.spec["requirement"] = s;
+        task.spec["need_reason"] = "现有固定模板不能完整覆盖原始需求，按模块生成真实驱动与应用；未实现的骨架不能视为完成";
         return;
     }
     static const std::set<std::string> kAllowedFeatures = {
@@ -1101,6 +1265,23 @@ bool Agent::build_llm_dag(Task& task, const json& dag) {
             task.steps[i + 1].deps.push_back(idmap[old]);
         }
     }
+    auto tool_id=[&](const char* tool) {
+        for(const auto& step:task.steps)if(step.tool==tool)return step.id;
+        return -1;
+    };
+    const int code=tool_id("firmware_codegen"), build=tool_id("compile_invoker"),
+        hardware=tool_id("hardware_doc_generator"), bom=tool_id("bom_generator"),
+        assembly=tool_id("project_assemble");
+    if(code<0 || hardware<0 || bom<0 || assembly<0 || tool_id("file_writer")<0 || (task.platform=="stm32" && build<0))return false;
+    for(auto& step:task.steps) {
+        int dep=-1;
+        if(step.tool=="hardware_doc_generator")dep=build>=0?build:code;
+        else if(step.tool=="bom_generator")dep=hardware;
+        else if(step.tool=="file_writer")dep=assembly;
+        if(dep>=0 && std::find(step.deps.begin(),step.deps.end(),dep)==step.deps.end())step.deps.push_back(dep);
+        if(step.tool=="project_assemble")for(const int id:{hardware,bom,build>=0?build:code})
+            if(std::find(step.deps.begin(),step.deps.end(),id)==step.deps.end())step.deps.push_back(id);
+    }
     return validate_dag(task.steps);
 }
 
@@ -1127,17 +1308,18 @@ void Agent::build_fallback_dag(Task& task) {
     s4.deps = {s3.id};
     task.steps.push_back(s4);
 
-    Step s5; s5.id = id++; s5.tool = "hardware_doc_generator"; s5.title = "生成接线文档"; s5.layer = 3;
-    s5.deps = {s3.id};
+    Step s5; s5.id = id++; s5.tool = "hardware_doc_generator"; s5.title = "绘制电路图、接线图与接线表"; s5.layer = 5;
+    s5.deps = {s4.id};
     task.steps.push_back(s5);
 
     Step s6; s6.id = id++; s6.tool = "bom_generator"; s6.title = "生成 BOM 物料清单"; s6.layer = 3;
-    s6.deps = {s3.id};
+    s6.deps = {s5.id};
     task.steps.push_back(s6);
 
     Step s7; s7.id = id++; s7.tool = "compile_invoker"; s7.title = "检查目标平台编译与定位错误"; s7.layer = 4;
     s7.deps = {s4.id};
     task.steps.push_back(s7);
+    task.steps[s5.id].deps = {s7.id}; // diagrams use final code, including repairs
 
     Step s8; s8.id = id++; s8.tool = "project_assemble"; s8.title = "整理 IDE 工程、源码与使用说明"; s8.layer = 5;
     s8.deps = {s7.id, s5.id, s6.id};
@@ -1309,6 +1491,10 @@ void Agent::run_step(Task& task, Step& step, json& ctx) {
         }
 
         if (r.ok) {
+            if (r.data.is_object() && step.tool=="firmware_codegen" && r.data.contains("hardware_connections"))
+                task.spec["hardware_connections"]=r.data["hardware_connections"];
+            if (r.data.is_object() && step.tool=="hardware_doc_generator" && r.data.contains("assigns"))
+                task.spec["assigns"]=r.data["assigns"];
             step.status = "done";
             step.output = r.output;
             step.files = r.files;
@@ -1364,6 +1550,7 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
         step.args["mcu"] = task.mcu;
         step.args["assigns"] = task.spec["assigns"];
         step.args["spec"] = task.spec;
+        step.args["codefiles"] = ctx.value("codefiles",json::array());
     } else if (step.tool == "bom_generator") {
         step.args["platform"] = task.platform;
         step.args["assigns"] = task.spec["assigns"];
@@ -1474,7 +1661,9 @@ bool Agent::classify_retryable(const std::string& tool, const std::string& err) 
     // 构建工具内部已经完成「编译→诊断→AI 修复→重新编译」的有限重试，
     // 调度器再重试只会重复消耗时间与 Token，且结果必然相同。
     if (tool == "compile_invoker") return false;
-    if (tool == "firmware_codegen" && err.find("定制工程生成未通过需求检查")!=std::string::npos) return false;
+    // The generator already retries the manifest/current file with feedback;
+    // retrying the whole tool repeats completed requests and loses that context.
+    if (tool == "firmware_codegen") return false;
     (void)err;
     return is_retryable_error(err);
 }

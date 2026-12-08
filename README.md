@@ -578,8 +578,10 @@ node tests/multifile_fallback_check.mjs       # AI 多文件显式降级 + 产�
 定制任务失败会保留诊断及生成中的文件，不会把其他示例当作需求完成。
 
 STM32 自动组装 SPL 基础文件、独立驱动、Keil 工程及 Markdown 说明，并按实际使用加入标准库驱动。
-检测到官方 SPL、CMSIS 和 Arm 工具链时执行源码语法检查，依据编译诊断有限轮次自动修复。
-此检查不等于链接或烧录；具体验证等级见 BUILD_STATUS.md。Arduino 输出可在 Arduino IDE 打开的草图目录。
+检测到官方 SPL、CMSIS、Arm 工具链及 F103 GNU 启动/链接文件时，执行真实编译、链接和 ELF/HEX/BIN/MAP 生成，
+根据编译或跨文件链接诊断有限轮次修复。缺少完整环境时如实保留语法检查等级，已知编译错误不会当成交付成功。
+生成失败不再用 TODO 驱动骨架代替完整实现。具体验证等级见 BUILD_STATUS.md；硬件测试仍需实际开发板。
+Arduino 输出可在 Arduino IDE 打开的草图目录。详见 [复杂任务验收](docs/COMPLEX_TASK_RELIABILITY.md)。
 
 文件落盘改为事务式：**全量校验 → 写暂存目录 → 原子替换 `project/`**，中途任一步失败回滚，不会留下半成品工程。
 

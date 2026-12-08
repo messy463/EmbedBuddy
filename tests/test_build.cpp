@@ -211,6 +211,24 @@ int main(int argc, char** argv) {
             if (d.file == "C:/x/src/main.c" && d.line == 12 && d.severity == "error") found = true;
         check(found, "诊断解析：文件与行号正确");
     }
+    {
+        const std::string log =
+            "C:/tools/ld.exe: C:/lib/libc.a(close.o): warning: _close is not implemented\n"
+            "(.text._write+0x10): warning: _write is not implemented\n"
+            " warning: fw.elf has a LOAD segment with RWX permissions\n"
+            "C:/tools/ld.exe: C:/lib/libc.a(close.o): note: garbage collection may discard this code\n"
+            "C:/tools/ld.exe: error: unrecognized option\n"
+            " warning: fw.elf has a LOAD segment with RWX permissions\n";
+        const auto ds = parse_diagnostics(log, "");
+        int warnings = 0, notes = 0, errors = 0;
+        for (const auto& d : ds) {
+            warnings += d.severity == "warning";
+            notes += d.severity == "note";
+            errors += d.severity == "error";
+        }
+        check(warnings == 3 && notes == 1 && errors == 1 && ds.size() == 5,
+              "诊断解析：保留链接器警告与提示等级，去除重复行");
+    }
 
     if (!tc.arm_ok() || !fw.valid()) {
         std::cout << "\n[SKIP] 缺少 Arm GNU Toolchain 或 STM32CubeF1，后续真实构建用例不执行\n";

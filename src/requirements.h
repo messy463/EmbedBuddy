@@ -8,9 +8,11 @@ namespace mwb {
 inline std::string check_requested_code(const json& spec,
     const std::map<std::string,std::string>& files, bool stm32) {
     std::string source;
-    for (const auto& f : files) if (f.first.size()>2 && (f.first.substr(f.first.size()-2)==".c" ||
-        f.first.substr(f.first.size()-2)==".h" || f.first.find(".ino")!=std::string::npos))
+    for (const auto& f : files) if (std::regex_search(f.first,std::regex("\\.(c|h|cpp|hpp|ino)$",std::regex::icase)))
         source += "\n" + f.second;
+    if (spec.value("mode","")=="custom" &&
+        std::regex_search(source,std::regex("\\bTODO\\b|\\bFIXME\\b|驱动骨架|实现待补全")))
+        return "定制源码仍包含待实现标记，请完成业务和驱动后交付";
     source = std::regex_replace(source,std::regex("/\\*[\\s\\S]*?\\*/|//[^\\n]*"),"");
     std::string low = source;
     std::transform(low.begin(),low.end(),low.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
@@ -22,16 +24,24 @@ inline std::string check_requested_code(const json& spec,
             return std::string(function)+"重复定义，请仅在一个源文件中实现";
     }
     for (const auto& device : spec.value("required_devices",json::array())) {
+        if (!device.is_string()) return "器件需求应为型号字符串";
         const std::string name = device.get<std::string>();
+        auto identity=[](std::string value) {
+            std::transform(value.begin(),value.end(),value.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+            return std::regex_replace(value,std::regex("[^a-z0-9]"),"");
+        };
+        const auto device_id=identity(name);
         bool driver = false;
         for (const auto& f : files) {
             std::string path=f.first;
             std::transform(path.begin(),path.end(),path.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
-            if (path.find(name)==std::string::npos || path.size()<2 || path.substr(path.size()-2)!=".c") continue;
+            if (identity(path).find(device_id)==std::string::npos || !std::regex_search(path,
+                std::regex(stm32 ? "\\.(c|cpp)$" : "\\.(c|cpp|ino)$"))) continue;
             auto body=std::regex_replace(f.second,std::regex("/\\*[\\s\\S]*?\\*/|//[^\\n]*"),"");
             if (std::regex_search(body,std::regex("\\)\\s*\\{"))) driver=true;
         }
-        if (low.find(name)==std::string::npos || !driver) return "缺少用户指定器件"+name+"的独立C驱动实现";
+        if (device_id.empty() || identity(low).find(device_id)==std::string::npos || !driver)
+            return "缺少用户指定器件"+name+"的独立驱动实现";
     }
     const auto devices=spec.value("required_devices",json::array());
     const bool tb6612=std::find(devices.begin(),devices.end(),json("tb6612"))!=devices.end();

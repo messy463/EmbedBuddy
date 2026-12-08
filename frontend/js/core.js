@@ -16,7 +16,7 @@ function localLlmKey() {
 const API = {
   async request(url, opts) {
     opts = opts || {};
-    const key = localLlmKey();
+    const key = store.online ? localLlmKey() : '';
     if (key) {
       opts.headers = Object.assign({}, opts.headers || {}, { 'X-LLM-Key': key });
     }

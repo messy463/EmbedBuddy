@@ -17,8 +17,8 @@ int main(int argc,char** argv) {
     options.mcu="STM32F103C8T6";
     mwb::BuildEngine engine;
     auto result=engine.run(files,options);
-    std::cout << result.error << "\nerrors=" << result.errors << ", fix_rounds=" << result.fix_rounds << "\n";
-    if (result.errors || result.level!=mwb::VerifyLevel::syntax) return 1;
+    std::cout << result.error << "\nlevel=" << mwb::verify_level_key(result.level) << ", errors=" << result.errors << ", fix_rounds=" << result.fix_rounds << "\n";
+    if (result.errors || result.level<mwb::VerifyLevel::syntax) return 1;
     const auto packaged=mwb::package_stm32_spl_sources(result.files);
     for (const auto& file : packaged.files) {
         if (files.count(file.first) && files.at(file.first)==file.second) continue;

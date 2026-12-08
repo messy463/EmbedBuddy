@@ -801,6 +801,11 @@ std::vector<Diagnostic> parse_diagnostics(const std::string& log,
     static const std::regex re(
         R"(^(.+?):(\d+):(?:(\d+):)?\s*(fatal error|error|warning|note)\s*:\s*(.+)$)",
         std::regex::icase);
+    // Linker diagnostics may identify an archive/section instead of a source
+    // line, or put the severity on the next line. Preserve their severity.
+    static const std::regex unlocated(
+        R"(^\s*(?:(.+?):\s*)?(fatal error|error|warning|note)\s*:\s*(.+)$)",
+        std::regex::icase);
 
     std::istringstream iss(log);
     std::string line;
@@ -823,6 +828,15 @@ std::vector<Diagnostic> parse_diagnostics(const std::string& log,
             if (!seen.insert(key).second) continue;
             d.context = code_context(src_dir, d.file, d.line, d.col);
             out.push_back(std::move(d));
+            continue;
+        }
+        if (std::regex_match(line, m, unlocated)) {
+            Diagnostic d;
+            const auto sev = lower(m[2].str());
+            d.severity = sev == "fatal error" ? "fatal" : sev;
+            d.message = m[3].str();
+            d.raw = line;
+            if (seen.insert("unlocated:" + line).second) out.push_back(std::move(d));
             continue;
         }
         std::string low = lower(line);
@@ -1028,16 +1042,22 @@ struct Patch {
 };
 
 bool apply_patches(SourceFiles& files, const json& patches, std::string& summary, std::string& err) {
-    if (!patches.is_array() || patches.empty()) { err = "补丁列表为空"; return false; }
+    if (!patches.is_array() || patches.empty() || patches.size()>32) { err = "补丁列表需为1至32项"; return false; }
     std::vector<Patch> ps;
     for (const auto& p : patches) {
         if (!p.is_object()) { err = "补丁格式错误（非对象）"; return false; }
         Patch q;
-        q.file = p.value("file", "");
-        q.find = p.value("find", "");
+        if (!p.contains("file") || !p["file"].is_string() || !p.contains("find") ||
+            !p["find"].is_string() || !p.contains("replace") || !p["replace"].is_string()) {
+            err="补丁file/find/replace必须为字符串"; return false;
+        }
+        q.file = p["file"].get<std::string>();
+        q.find = p["find"].get<std::string>();
         q.replace = p.contains("replace") && p["replace"].is_string()
                         ? p["replace"].get<std::string>() : "";
-        if (q.file.empty() || q.find.empty()) { err = "补丁缺少 file/find 字段"; return false; }
+        if (!safe_rel_name(q.file) || q.find.empty()) { err = "补丁缺少有效file/find字段"; return false; }
+        if (q.find==q.replace) continue;
+        if (q.replace.size()>128*1024) {err="单个替换片段过大"; return false;}
         auto it = files.find(q.file);
         if (it == files.end()) { err = "补丁指向不存在的文件: " + q.file; return false; }
         q.pos = it->second.find(q.find);
@@ -1045,17 +1065,36 @@ bool apply_patches(SourceFiles& files, const json& patches, std::string& summary
             err = "补丁片段在 " + q.file + " 中未找到（大模型复述的代码与实际不一致）";
             return false;
         }
-        if (it->second.find(q.find, q.pos + 1) != std::string::npos) {
+        const bool all=p.contains("replace_all") && p["replace_all"].is_boolean() && p["replace_all"].get<bool>();
+        if (!all && it->second.find(q.find, q.pos + 1) != std::string::npos) {
             err = "补丁片段在 " + q.file + " 中不唯一，拒绝应用";
             return false;
         }
-        ps.push_back(std::move(q));
+        do {
+            ps.push_back(q);
+            if (ps.size()>128) {err="替换位置过多，请拆分修复"; return false;}
+            if (!all) break;
+            q.pos=it->second.find(q.find,q.pos+q.find.size());
+        } while (q.pos!=std::string::npos);
     }
+    if (ps.empty()) {err="补丁没有实际修改"; return false;}
+    // All offsets refer to the same snapshot. Apply later offsets first so that
+    // a length-changing edit cannot invalidate the positions of earlier edits.
+    std::sort(ps.begin(),ps.end(),[](const Patch& a,const Patch& b) {
+        return a.file==b.file ? a.pos>b.pos : a.file<b.file;
+    });
+    for (size_t i=1;i<ps.size();++i) {
+        if (ps[i].file==ps[i-1].file && ps[i].pos+ps[i].find.size()>ps[i-1].pos) {
+            err="同一文件补丁范围重叠，整批拒绝"; return false;
+        }
+    }
+    auto candidate=files;
     std::ostringstream sum;
     for (auto& q : ps) {
-        files[q.file].replace(q.pos, q.find.size(), q.replace);
+        candidate[q.file].replace(q.pos, q.find.size(), q.replace);
         sum << q.file << "(-" << q.find.size() << "/+" << q.replace.size() << ") ";
     }
+    files=std::move(candidate);
     summary = "应用补丁 " + std::to_string(ps.size()) + " 处：" + sum.str();
     return true;
 }
@@ -1101,7 +1140,8 @@ bool llm_repair(SourceFiles& files, const std::vector<Diagnostic>& diags,
     auto resp = LlmClient::repair_build(fj, dj, info);
     std::string analysis;
     if (resp) {
-        analysis = resp->value("analysis", "");
+        analysis = resp->contains("analysis") && (*resp)["analysis"].is_string()
+            ? (*resp)["analysis"].get<std::string>() : "";
         if (resp->contains("patches")) {
             std::string err;
             if (apply_patches(files, (*resp)["patches"], summary, err)) {
@@ -1110,6 +1150,15 @@ bool llm_repair(SourceFiles& files, const std::vector<Diagnostic>& diags,
             }
             summary = "补丁不可用：" + err;
         }
+    }
+    auto account_blocked=[]() {
+        const auto error=LlmClient::last_error();
+        const int status=error.value("http_status",0);
+        return status==401 || status==402 || status==403 || error.value("kind","")=="disabled";
+    };
+    if(!resp && account_blocked()) {
+        summary=LlmClient::last_error().value("message","模型账户不可用");
+        return false;
     }
 
     // 2. 回退：整文件重写（沿用既有 fix_code 能力，保证鲁棒性）
@@ -1122,10 +1171,17 @@ bool llm_repair(SourceFiles& files, const std::vector<Diagnostic>& diags,
     }
     bool any = false;
     std::ostringstream done;
+    json public_headers=json::object();
+    size_t header_budget=24000;
+    for(const auto& file:files) if((ends_with(file.first,".h") || ends_with(file.first,".hpp")) && file.second.size()<=header_budget) {
+        public_headers[file.first]=file.second; header_budget-=file.second.size();
+    }
+    const auto interfaces="\n\n工程公共头文件（只读上下文，保持现有函数签名及SPL/HAL框架）：\n"+public_headers.dump(2);
     for (auto& [name, errs] : err_by_file) {
         auto it = files.find(name);
         if (it == files.end() || !source_like(name)) continue;
-        auto fixed = LlmClient::fix_code(it->second, errs);
+        auto fixed = LlmClient::fix_code(it->second, errs+interfaces);
+        if(!fixed && account_blocked()) {summary=LlmClient::last_error().value("message","模型账户不可用");return false;}
         if (fixed && !fixed->empty() && *fixed != it->second) {
             it->second = *fixed;
             done << name << " ";
@@ -1441,6 +1497,120 @@ static bool uses_spl(const SourceFiles& sources) {
     return false;
 }
 
+// Validate SPL applications with the real vendor implementation, including
+// cross-file symbols. Cube supplies only the compatible F103 GNU startup/linker;
+// all peripheral and system C sources below come from the SPL installation.
+static OneBuild build_spl_firmware(const Toolchain& tc, const BuildOptions& opt,
+    const fs::path& wd, const SourceFiles& sources, const fs::path& device,
+    const fs::path& core, const fs::path& driver_inc, const FirmwarePackage& startup,
+    std::string& log) {
+    OneBuild result;
+    const auto started=now_ms();
+    const auto validation=wd/"_spl_validation";
+    std::error_code ec;
+    fs::create_directories(validation/"obj",ec);
+    if (ec || !write_file((validation/"startup.s").generic_string(),read_file(startup.startup)) ||
+        !write_file((validation/"firmware.ld").generic_string(),read_file(startup.linker))) {
+        result.errors=1;
+        result.diags.push_back({"",0,0,"error","SPL 启动/链接文件准备失败","",""});
+        return result;
+    }
+    std::vector<std::string> common={"-mcpu=cortex-m3","-mthumb","-Os","-g3","-Wall",
+        "-ffunction-sections","-fdata-sections","-Werror=implicit-function-declaration",
+        "-Werror=incompatible-pointer-types","-Werror=return-type","-DSTM32F10X_MD",
+        "-DUSE_STDPERIPH_DRIVER","-DHSE_VALUE=8000000","-I.",
+        "-I"+fs::absolute(device).generic_string(),"-I"+fs::absolute(core).generic_string(),
+        "-I"+fs::absolute(driver_inc).generic_string()};
+    std::set<std::string> directories, drivers={"rcc","gpio","flash","exti","usart","tim"};
+    std::vector<std::string> inputs;
+    std::string all_source;
+    for (const auto& file : sources) {
+        if (ends_with(file.first,".h") || ends_with(file.first,".hpp"))
+            directories.insert(fs::path(file.first).parent_path().generic_string());
+        if (ends_with(file.first,".c") || ends_with(file.first,".cpp")) inputs.push_back(file.first);
+        if (source_like(file.first)) all_source+="\n"+file.second;
+    }
+    for (const auto& dir : directories) common.push_back("-I"+dir);
+    for (const auto* driver : {"adc","dma","i2c","spi","can","pwr","bkp","rtc","crc","iwdg","wwdg","dac","sdio","fsmc","dbgmcu"}) {
+        std::string upper_driver=upper(driver);
+        if (all_source.find("stm32f10x_"+std::string(driver)+".h")!=std::string::npos ||
+            all_source.find(upper_driver+"_")!=std::string::npos) drivers.insert(driver);
+    }
+    const auto vendor=driver_inc.parent_path()/"src";
+    for (const auto& driver : drivers) inputs.push_back(fs::absolute(vendor/("stm32f10x_"+driver+".c")).generic_string());
+    inputs.push_back(fs::absolute(vendor/"misc.c").generic_string());
+    fs::path system=device/"system_stm32f10x.c";
+    if (!fs::exists(system,ec)) system=device.parent_path()/"Source/system_stm32f10x.c";
+    inputs.push_back(fs::absolute(system).generic_string());
+    inputs.push_back("_spl_validation/startup.s");
+    std::vector<std::string> objects;
+    std::string attempt_log;
+    auto run=[&](const std::string& exe,const std::vector<std::string>& args) {
+        log+="\n[cmd] "+format_cmd(exe,args)+"\n";
+        const auto process=run_process(exe,args,wd.generic_string(),opt.per_cmd_timeout_ms,opt.max_output_bytes);
+        log+=process.joined(); attempt_log+=process.joined();
+        if (!process.started || process.exit_code!=0) {
+            result.diags=parse_diagnostics(attempt_log,wd.generic_string());
+            for (const auto& diagnostic : result.diags)
+                if (diagnostic.severity=="warning") ++result.warnings;
+                else if (diagnostic.severity=="error" || diagnostic.severity=="fatal" || diagnostic.severity=="linker") ++result.errors;
+            if (!result.errors) {
+                result.errors=1;
+                result.diags.push_back({"",0,0,"error","SPL 编译/链接命令失败："+process.error,"",""});
+            }
+            return false;
+        }
+        return true;
+    };
+    for (size_t i=0;i<inputs.size();++i) {
+        const auto object="_spl_validation/obj/"+std::to_string(i)+".o";
+        auto args=common;
+        if (ends_with(inputs[i],".c")) args.push_back("-std=c99");
+        args.insert(args.end(),{"-c",inputs[i],"-o",object});
+        if (!run(tc.arm_gcc,args)) return result;
+        objects.push_back(object);
+        if (now_ms()-started>opt.total_timeout_ms) {
+            result.errors=1;
+            result.diags.push_back({"",0,0,"error","SPL 编译超过时间预算","",""});
+            return result;
+        }
+    }
+    std::vector<std::string> link={"-mcpu=cortex-m3","-mthumb","-T","_spl_validation/firmware.ld",
+        "-save-temps",
+        "--specs=nano.specs","--specs=nosys.specs","-Wl,--gc-sections","-Wl,--print-memory-usage",
+        "-Wl,-Map=fw.map","-o","fw.elf"};
+    link.insert(link.end(),objects.begin(),objects.end());
+    // nano.specs excludes floating formatting unless explicitly retained.
+    if (std::regex_search(all_source,std::regex("%[-+ #0-9.*]*[lL]?[aAeEfFgG]"))) {
+        if (all_source.find("printf")!=std::string::npos) link.insert(link.end(),{"-u","_printf_float"});
+        if (all_source.find("scanf")!=std::string::npos) link.insert(link.end(),{"-u","_scanf_float"});
+    }
+    link.push_back("-lm");
+    if (!run(tc.arm_gcc,link)) return result;
+    result.linked=true;
+    if (!run(tc.arm_objcopy,{"-O","ihex","fw.elf","fw.hex"}) ||
+        !run(tc.arm_objcopy,{"-O","binary","fw.elf","fw.bin"})) return result;
+    const auto size=run_process(tc.arm_size,{"-A","fw.elf"},wd.generic_string(),30000,65536);
+    log+=size.joined();
+    long long flash_used=0,ram_used=0,flash_limit=0,ram_limit=0;
+    mcu_memory(opt.mcu,flash_limit,ram_limit);
+    if (parse_size_output(size.joined(),flash_used,ram_used)) {
+        result.flash=make_region(flash_used,flash_limit,"Flash");
+        result.ram=make_region(ram_used,ram_limit,"RAM");
+    }
+    for (const auto* name : {"fw.elf","fw.hex","fw.bin","fw.map"}) {
+        const auto file=wd/name;
+        if (!fs::exists(file,ec) || fs::file_size(file,ec)==0) {
+            result.errors=1; result.diags.push_back({"",0,0,"error",std::string("缺少SPL编译产物：")+name,"",""}); return result;
+        }
+        result.artifacts.push_back({{"name",name},{"desc","SPL 真实构建产物"},{"size",file_size(file.generic_string())}});
+    }
+    result.diags=parse_diagnostics(attempt_log,wd.generic_string());
+    for (const auto& diagnostic : result.diags) if (diagnostic.severity=="warning") ++result.warnings;
+    result.ok=true; result.duration_ms=now_ms()-started;
+    return result;
+}
+
 static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOptions& opt,
                                     const Toolchain& tc, const fs::path& wd, BuildResult br, const RepairFn& repair) {
     const auto start = now_ms();
@@ -1519,6 +1689,10 @@ static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOpti
     if (root.empty()) br.missing.push_back("STM32F10x SPL 官方库（MINIBUDDY_SPL_F1 指向解压目录或 Libraries）");
     if (!tc.arm_ok()) br.missing.push_back("Arm GNU Toolchain（可在 Keil 中编译导出工程）");
     br.log = "[keil-spl] 标准库源码交付；禁止使用 Cube HAL 驱动或主机桩头文件冒充验证。\n";
+    const auto startup=find_cubef1(opt.mcu,opt.cubefw_dir);
+    const bool full_check=tc.arm_ok() && !startup.startup.empty() && !startup.linker.empty() &&
+                          upper(opt.mcu).find("STM32F103")==0;
+    if (full_check) br.strategy="spl-arm-direct";
     if (br.missing.empty()) {
         std::vector<std::string> args = {"-mcpu=cortex-m3", "-mthumb", "-std=c99", "-fsyntax-only", "-Wall",
             "-Werror=implicit-function-declaration", "-Werror=incompatible-pointer-types", "-Werror=return-type",
@@ -1529,11 +1703,11 @@ static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOpti
         for (const auto& kv : sources) if (ends_with(kv.first, ".h")) dirs.insert(fs::path(kv.first).parent_path().generic_string());
         for (const auto& d : dirs) args.push_back("-I" + d);
         for (const auto& kv : sources) if (ends_with(kv.first, ".c")) args.push_back(kv.first);
-        br.log += "[cmd] " + format_cmd(tc.arm_gcc, args) + "\n";
         bool checked=false;
         for (int round=0; round<=opt.max_fix_rounds; ++round) {
             write_progress(wd, "running", "检查 SPL 源码", br.attempts+1, br.fix_rounds,
                            br.errors, br.warnings, "使用官方标准库和 Arm 编译器检查接口", br.strategy);
+            br.log += "[cmd] " + format_cmd(tc.arm_gcc, args) + "\n";
             ProcResult pr = run_process(tc.arm_gcc, args, wd.generic_string(), opt.per_cmd_timeout_ms, opt.max_output_bytes);
             br.log += pr.joined();
             ++br.attempts;
@@ -1544,6 +1718,19 @@ static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOpti
                 else if (d.severity == "error" || d.severity == "fatal") ++br.errors;
             }
             checked = pr.started && pr.exit_code == 0;
+            if (checked && full_check) {
+                write_progress(wd,"running","编译并链接 SPL 工程",br.attempts,br.fix_rounds,
+                    0,br.warnings,"检查跨文件接口和真实标准库依赖",br.strategy);
+                auto linked=build_spl_firmware(tc,opt,wd,br.files,device,core,driver_inc,startup,br.log);
+                checked=linked.ok;
+                br.real_build=true;
+                br.diagnostics=linked.diags; br.errors=linked.errors; br.warnings=linked.warnings;
+                br.artifacts=linked.artifacts; br.flash=linked.flash; br.ram=linked.ram;
+            }
+            BuildAttempt attempt;
+            attempt.index=br.attempts; attempt.action=full_check?"SPL compile/link":"SPL syntax";
+            attempt.ok=checked; attempt.exit_code=checked?0:1; attempt.errors=br.errors; attempt.warnings=br.warnings;
+            br.attempt_log.push_back(attempt);
             if (checked || !repair || round==opt.max_fix_rounds || br.diagnostics.empty() ||
                 now_ms()-start>opt.total_timeout_ms) break;
             auto candidate=br.files;
@@ -1553,6 +1740,7 @@ static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOpti
             if (!repair(candidate,br.diagnostics,round+1,summary)) {
                 br.log+="\n[SPL repair] "+summary+"\n"; break;
             }
+            br.attempt_log.back().note=summary;
             bool saved=true;
             for (const auto& f : candidate) {
                 if (!safe_rel_name(f.first) || !write_file((wd/f.first).generic_string(),f.second)) { saved=false; break; }
@@ -1571,19 +1759,20 @@ static BuildResult check_spl_sources(const SourceFiles& sources, const BuildOpti
             for (const auto& f : sources) write_file((wd/f.first).generic_string(),f.second);
             br.log+="\n[SPL repair] 修复未通过，已恢复生成时源码。\n";
         }
-        if (checked) br.level = VerifyLevel::syntax;
+        if (checked) br.level = full_check?VerifyLevel::artifacts:VerifyLevel::syntax;
         else if (br.errors == 0) br.errors = 1;
-        br.error = checked ? "SPL 已通过 Arm 语法检查；尚未链接、生成 HEX 或烧录，请使用导出的 Keil 工程完成验证"
-                           : "SPL 语法检查未通过，请查看诊断并在 Keil 中修复后编译";
+        br.ok=checked && full_check;
+        br.error = br.ok ? "" : checked ? "SPL 已通过 Arm 语法检查；缺少完整启动/链接环境，尚未生成 HEX 或烧录"
+                           : "SPL 编译或链接检查未通过，诊断及源码已保留";
     } else {
         br.error = "源码已准备，当前环境未完成 SPL 编译验证：";
         for (const auto& m : br.missing) br.error += m + "；";
     }
-    br.degraded = true;
+    br.degraded = br.level<VerifyLevel::compiled;
     br.log += "\n" + br.error + "\n";
     br.duration_ms = now_ms() - start;
     finish_report(wd, br);
-    write_progress(wd, br.level == VerifyLevel::syntax ? "done" : "failed", "待 IDE 编译验证",
+    write_progress(wd, br.ok || br.level == VerifyLevel::syntax ? "done" : "failed", br.ok?"SPL 编译链接完成":"待 IDE 编译验证",
                    br.attempts, br.fix_rounds, br.errors, br.warnings, br.error, br.strategy);
     return br;
 }
@@ -1742,6 +1931,7 @@ OneBuild build_arm_direct(const Toolchain& tc, const FirmwarePackage& fw,
         std::string ld_name = project_ld.empty() ? "STM32F103XB_FLASH.ld" : project_ld;
         std::vector<std::string> args = {
             "-mcpu=cortex-m3", "-mthumb",
+            "-save-temps",
             "-T", ld_name,
             "--specs=nano.specs", "--specs=nosys.specs",
             "-Wl,--gc-sections", "-Wl,--print-memory-usage",

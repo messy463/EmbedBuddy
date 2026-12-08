@@ -22,15 +22,16 @@ document.addEventListener('DOMContentLoaded', () => {
   ensureToolchain();
   // 深链接：#task=task_12 / #project=proj_1
   const hash = new URLSearchParams(String(location.hash || '').replace(/^#/, ''));
+  const requestedTab = hash.get('tab');
+  const openRequestedTab = () => {
+    if (['code','dag','hardware','diff','build','result'].includes(requestedTab)) switchTab(requestedTab);
+  };
   if (hash.get('task')) {
-    setTimeout(() => loadTask(hash.get('task')), 300);
+    setTimeout(async () => { await loadTask(hash.get('task')); openRequestedTab(); }, 300);
   } else if (hash.get('project')) {
     store.projectId = hash.get('project');
-    setTimeout(() => loadProject(store.projectId), 300);
-  }
-  if (hash.get('tab')) {
-    setTimeout(() => switchTab(hash.get('tab')), 1200);
-  }
+    setTimeout(async () => { await loadProject(store.projectId); openRequestedTab(); }, 300);
+  } else openRequestedTab();
   window.addEventListener('error', e => {
     logConsole('前端错误: ' + (e.message || e.error), 'err');
   });
@@ -88,6 +89,7 @@ function switchTab(name) {
     renderBuildPanel(store.task);
   }
   if (name === 'result' && store.task) renderResultPanel(store.task);
+  if (name === 'hardware' && store.task && typeof DiagramView !== 'undefined') DiagramView.render(store.task);
   if (name === 'diff') showDiffForCurrent();
 }
 
@@ -373,6 +375,11 @@ async function applyTask(task) {
   // 文件树（工程修改任务需要等待工程文件列表）
   await loadTaskFiles(task);
   if (task.id !== store.taskId) return;
+  if (typeof DiagramView !== 'undefined') {
+    await DiagramView.load(task);
+    if (task.id !== store.taskId) return;
+    DiagramView.render(task);
+  }
   // 流程 / 构建 / 成品
   DAG.render(task.steps || []);
   renderBuildPanel(task);
@@ -414,7 +421,7 @@ async function loadTaskFiles(task) {
       store.treeFiles = new Map(list.map(f => [f.path, { size: f.size }]));
       if (!store.openTabs.length) {
         const preferred = list.find(f => f.path.endsWith('main.c')) || list.find(f => f.path.endsWith('.md')) || list[0];
-        if (preferred) Editor.open(preferred.path).then(() => switchTab('code'));
+        if (preferred) await Editor.open(preferred.path);
       }
       Editor.renderTree();
       return;
@@ -446,7 +453,7 @@ async function loadTaskFiles(task) {
       const list = Array.from(files.keys());
       const preferred = list.find(p => /(^|\/)main\.(c|cpp|ino)$/.test(p)) ||
         list.find(p => /mwb_periph\.c$/.test(p)) || list.find(p => /\.(c|h|ino)$/.test(p)) || list[0];
-      if (preferred) Editor.open(preferred).then(() => switchTab('code'));
+      if (preferred) await Editor.open(preferred);
     } else if (before === 0 && store.activeFile) {
       Editor.open(store.activeFile, store.files.get(store.activeFile) || '');
     }
@@ -660,6 +667,7 @@ function renderResultPanel(task) {
       <button class="btn small" id="btn-revert">撤销修改</button></div></div>`;
   }
   host.innerHTML = html;
+  if (typeof DiagramView !== 'undefined') DiagramView.bind(host, DiagramView.pick(task, store.files));
   $$('#result-view .row[data-open]').forEach(row => {
     row.onclick = () => { switchTab('code'); Editor.open(row.dataset.open); };
   });

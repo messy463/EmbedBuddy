@@ -77,6 +77,8 @@ TaskVerdict evaluate_task_success(const Task& task, const std::string& output_di
 
     // 3) 编译结果必须真实成功；STM32 必须达到 artifacts
     const Step* compile = find_step(task, "compile_invoker");
+    if (source_delivery && compile && compile->data.is_object() && compile->data.value("errors",0)>0)
+        add(reasons,"源码编译或链接检查仍有错误，已保留源码与诊断，请修复后再交付");
     if (compile && compile->status == "done" && !source_delivery) {
         const json& d = compile->data;
         if (!d.is_object() || !d.value("success", false)) {
@@ -146,6 +148,10 @@ TaskVerdict evaluate_task_success(const Task& task, const std::string& output_di
         }
         if (!has_source) add(reasons, "源码文件未导出");
         if (!has_guide) add(reasons, "README.md 使用说明未导出");
+        if(task.spec.contains("assigns") && task.spec["assigns"].is_array() && !task.spec["assigns"].empty()) {
+            for(const auto* name:{"wiring.svg","circuit.svg","wiring.md","hardware_connections.json"})
+                if(!file_nonempty(output_dir+"/project/"+name))add(reasons,std::string("已确定引脚但缺少图纸交付文件：")+name);
+        }
     }
 
     if (task.project_mode) {

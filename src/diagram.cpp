@@ -3,6 +3,8 @@
 #include <cctype>
 #include <cmath>
 #include <map>
+#include <regex>
+#include <set>
 #include <sstream>
 #include <vector>
 
@@ -35,7 +37,7 @@ bool contains_ci(const std::string& hay, const std::string& needle) {
     return lower_copy(hay).find(lower_copy(needle)) != std::string::npos;
 }
 
-enum class DevKind { Led, Button, Dht11, Buzzer, Uart, Pwm, Generic };
+enum class DevKind { Led, Button, Dht11, Buzzer, Uart, Pwm, Analog, Generic };
 
 struct PinConn {
     std::string name;
@@ -45,6 +47,35 @@ struct PinConn {
     std::string voltage;
     std::string type;
 };
+
+std::string upper_copy(std::string text) {
+    for (auto& c : text) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return text;
+}
+
+std::string code_tokens(const std::string& source) {
+    std::string out = source;
+    enum Mode { normal, line_comment, block_comment, quoted, character } mode = normal;
+    bool escaped = false;
+    for (size_t i=0; i<source.size(); ++i) {
+        const char c=source[i], next=i+1<source.size()?source[i+1]:'\0';
+        if (mode==normal) {
+            if (c=='/' && next=='/') { mode=line_comment; out[i]=' ';out[++i]=' '; }
+            else if (c=='/' && next=='*') { mode=block_comment; out[i]=' ';out[++i]=' '; }
+            else if (c=='"' || c=='\'') {mode=c=='"'?quoted:character;out[i]=' ';}
+        } else {
+            if (c!='\n') out[i]=' ';
+            if (mode==line_comment && c=='\n') mode=normal;
+            else if (mode==block_comment && c=='*' && next=='/') {out[++i]=' ';mode=normal;}
+            else if (mode==quoted || mode==character) {
+                if (escaped) escaped=false;
+                else if (c=='\\') escaped=true;
+                else if (c==(mode==quoted?'"':'\'')) mode=normal;
+            }
+        }
+    }
+    return out;
+}
 
 struct Device {
     std::string id;
@@ -76,6 +107,7 @@ DevKind classify(const PinConn& p) {
     std::string n = lower_copy(p.name);
     std::string t = lower_copy(p.type);
     std::string d = lower_copy(p.desc);
+    if(t=="analog" || n.find("模拟信号源")!=std::string::npos)return DevKind::Analog;
     if (n.find("dht") != std::string::npos) return DevKind::Dht11;
     if (n.find("buzzer") != std::string::npos || d.find("蜂鸣") != std::string::npos)
         return DevKind::Buzzer;
@@ -91,10 +123,10 @@ DevKind classify(const PinConn& p) {
 
 std::string kind_title(DevKind k, const std::string& fallback) {
     switch (k) {
-    case DevKind::Led:    return "LED";
-    case DevKind::Button: return "按键";
+    case DevKind::Led:    return "LED（含限流电阻）";
+    case DevKind::Button: return "按键电路（含上下拉）";
     case DevKind::Dht11:  return "DHT11";
-    case DevKind::Buzzer: return "蜂鸣器";
+    case DevKind::Buzzer: return "蜂鸣器驱动级";
     case DevKind::Uart:   return fallback.empty() ? "USART" : fallback;
     case DevKind::Pwm:    return "PWM";
     default:              return fallback.empty() ? "外设" : fallback;
@@ -176,7 +208,7 @@ std::vector<Device> collect_devices(const json& assigns, const BoardInfo& board)
         }
         auto add_pwr = [&](const std::string& dp, const std::string& mcu) {
             PinConn p;
-            p.name = d.title;
+            p.name = d.pins.empty()?d.title:d.pins.front().name;
             p.mcu_pin = mcu;
             p.device_pin = dp;
             p.desc = (dp == "GND") ? "电源地"
@@ -185,11 +217,25 @@ std::vector<Device> collect_devices(const json& assigns, const BoardInfo& board)
             p.type = "power";
             d.pins.push_back(p);
         };
-        if (d.kind == DevKind::Uart) {
+        if (d.kind == DevKind::Uart || d.kind==DevKind::Analog) {
             if (!has_gnd) add_pwr("GND", "GND");
+        } else if(d.kind==DevKind::Led) {
+            bool low=false;for(const auto& p:d.pins)if(contains_ci(p.desc,"低电平"))low=true;
+            if(low && !has_vcc)add_pwr("VCC",d.voltage);
+            if(!low && !has_gnd)add_pwr("GND","GND");
         } else {
             if (!has_vcc) add_pwr("VCC", d.voltage.empty() ? board.voltage : d.voltage);
             if (!has_gnd) add_pwr("GND", "GND");
+        }
+        if(contains_ci(d.id,"tb6612")) {
+            auto external=[&](const std::string& role,const std::string& net,const std::string& description) {
+                for(const auto& p:d.pins)if(upper_copy(p.device_pin)==role)return;
+                PinConn p;p.name=d.pins.front().name;p.device_pin=role;p.mcu_pin=net;
+                p.type="external";p.desc=description;d.pins.push_back(p);
+            };
+            external("VM","VM_EXT","独立电机电源，按电机额定电压");
+            external("AO1","MOTOR_A1","电机A端子1");external("AO2","MOTOR_A2","电机A端子2");
+            external("BO1","MOTOR_B1","电机B端子1");external("BO2","MOTOR_B2","电机B端子2");
         }
     }
     return devs;
@@ -395,110 +441,37 @@ const char* wire_color(size_t i) {
 }
 
 std::string make_wiring(const std::vector<Device>& devs, const BoardInfo& board) {
-    Svg s;
-    std::vector<std::string> mcu_pins;
-    auto add_mcu = [&](const std::string& lab) {
-        if (lab.empty()) return;
-        if (std::find(mcu_pins.begin(), mcu_pins.end(), lab) == mcu_pins.end())
-            mcu_pins.push_back(lab);
-    };
-    std::string vcc = board.voltage.empty() ? "3.3V" : board.voltage;
-    add_mcu(vcc);
-    for (const auto& d : devs)
-        for (const auto& p : d.pins)
-            if (!is_power_name(p.mcu_pin) && p.type != "power")
-                add_mcu(p.mcu_pin);
-    add_mcu("GND");
-
-    int pin_n = (int)mcu_pins.size();
-    double mcu_x = 36, mcu_y = 62, mcu_w = 270;
-    double mcu_h = std::max(220.0, 56.0 + pin_n * 26.0);
-
-    struct DevBox {
-        const Device* dev;
-        double x, y, w, h;
-        std::vector<double> pin_y;
-    };
-    std::vector<DevBox> boxes;
-    double dev_x = 640;
-    double dev_y = 62;
-    double max_bottom = mcu_y + mcu_h;
-    for (const auto& d : devs) {
-        DevBox b;
-        b.dev = &d;
-        b.x = dev_x;
-        b.y = dev_y;
-        b.w = 250;
-        b.h = std::max(78.0, 44.0 + (double)d.pins.size() * 24.0);
-        boxes.push_back(b);
-        dev_y += b.h + 22;
-        max_bottom = std::max(max_bottom, b.y + b.h);
-    }
-
-    s.width = 960;
-    s.height = (int)std::ceil(max_bottom + 56);
-    s.begin("接线图（" + board.name + "）");
-    s.text(20, 46, "板卡模块 — " + board.mcu +
-                       "    导线连接 MCU 引脚与器件引脚",
-           11, "#6b7280");
-
-    s.rect(mcu_x, mcu_y, mcu_w, mcu_h, "#e8f1fb", "#185fa5", 2.0, 10);
-    s.text(mcu_x + mcu_w / 2, mcu_y + 22, board.name, 14, "#185fa5", "middle", "700");
-    s.text(mcu_x + mcu_w / 2, mcu_y + 40, board.mcu, 11, "#3b5b7a", "middle");
-
-    std::map<std::string, double> mcu_py;
-    for (int i = 0; i < pin_n; ++i) {
-        double y = mcu_y + 58 + i * 26;
-        mcu_py[mcu_pins[i]] = y;
-        s.line(mcu_x + mcu_w - 18, y, mcu_x + mcu_w, y, "#185fa5", 1.6);
-        s.pin_dot(mcu_x + mcu_w, y, "#185fa5");
-        s.text(mcu_x + mcu_w - 24, y + 4, mcu_pins[i], 11, "#0f172a", "end", "600");
-    }
-
-    for (auto& b : boxes) {
-        s.rect(b.x, b.y, b.w, b.h, "#ffffff", "#334155", 1.6, 8);
-        s.text(b.x + b.w / 2, b.y + 18, b.dev->title, 13, "#0f172a", "middle", "700");
-        b.pin_y.resize(b.dev->pins.size());
-        for (size_t i = 0; i < b.dev->pins.size(); ++i) {
-            const auto& p = b.dev->pins[i];
-            double y = b.y + 40 + i * 24;
-            b.pin_y[i] = y;
-            s.line(b.x, y, b.x + 16, y, "#334155", 1.5);
-            s.pin_dot(b.x, y, "#334155");
-            std::string lab = p.device_pin;
-            if (lab == "-" || lab.empty()) lab = p.name;
-            s.text(b.x + 22, y + 4, lab, 11, "#0f172a", "start", "600");
+    Svg s;s.width=1000;
+    double bottom=78;
+    for(const auto& d:devs)bottom+=54+d.pins.size()*34+24;
+    s.height=static_cast<int>(bottom+50);
+    s.begin("接线图（"+board.name+"）");
+    s.text(20,46,"按器件分组：每行一根连接线。各组MCU是同一块主控；橙色端子为外部电源/负载。",11,"#64748b");
+    double top=78;size_t color_index=0;
+    for(const auto& d:devs) {
+        const double height=54+d.pins.size()*34;
+        s.os<<"<g data-device=\""<<xml_esc(d.id)<<"\"><title>"<<xml_esc(d.pins.empty()?d.title:d.pins.front().name)<<"</title>\n";
+        s.rect(36,top,270,height,"#e8f1fb","#185fa5",1.6,8);
+        s.text(171,top+22,board.mcu,13,"#185fa5","middle","700");
+        s.text(171,top+38,"MCU / 公共电源 / 外接端子",10,"#64748b","middle");
+        s.rect(650,top,314,height,"#ffffff","#334155",1.6,8);
+        s.text(807,top+24,d.title,13,"#0f172a","middle","700");
+        for(size_t n=0;n<d.pins.size();++n) {
+            const auto& p=d.pins[n];const double y=top+62+n*34;
+            const bool external=p.type=="external";
+            const auto color=external?"#b45309":wire_color(color_index++);
+            if(external)s.rect(44,y-12,250,25,"#fff7ed","#b45309",1,4);
+            s.text(282,y+4,(external?"外接 ":"")+p.mcu_pin,11,external?"#9a3412":"#0f172a","end","600");
+            s.line(294,y,306,y,color);s.pin_dot(306,y,color);
+            s.line(306,y,650,y,color,1.8);s.pin_dot(650,y,color);
+            s.text(478,y-7,p.mcu_pin+" → "+p.device_pin,10,color,"middle","600");
+            s.line(650,y,667,y,color);s.text(680,y+4,p.device_pin,11,"#334155","start","600");
         }
+        s.os<<"</g>\n";top+=height+24;
     }
-
-    size_t wi = 0;
-    for (const auto& b : boxes) {
-        for (size_t i = 0; i < b.dev->pins.size(); ++i) {
-            const auto& p = b.dev->pins[i];
-            if (p.mcu_pin.empty()) continue;
-            auto mit = mcu_py.find(p.mcu_pin);
-            if (mit == mcu_py.end()) continue;
-            double x1 = mcu_x + mcu_w, y1 = mit->second;
-            double x2 = b.x, y2 = b.pin_y[i];
-            const char* col = wire_color(wi++);
-            double c1x = x1 + (x2 - x1) * 0.4;
-            double c2x = x1 + (x2 - x1) * 0.6;
-            std::ostringstream dth;
-            dth << "M " << x1 << " " << y1 << " C " << c1x << " " << y1 << " "
-                << c2x << " " << y2 << " " << x2 << " " << y2;
-            s.path(dth.str(), col, 1.7);
-            double mx = (x1 + x2) / 2.0;
-            double my = (y1 + y2) / 2.0 - 6;
-            std::string lab = p.name + "  " + p.mcu_pin + " — " + p.device_pin;
-            s.text(mx, my, lab, 10, col, "middle", "600");
-            if (!p.desc.empty())
-                s.text(mx, my + 13, p.desc, 9, "#6b7280", "middle");
-        }
-    }
-
-    s.footer_note("由已分配引脚 assigns 绘制；标签含 name / pin / device_pin / desc。无专用丝印时使用通用 MCU 框图。");
-    s.end();
-    return s.str();
+    bool motor=false;for(const auto& d:devs)if(contains_ci(d.id,"tb6612"))motor=true;
+    s.footer_note(motor?"GND共地；VM_EXT按电机额定电压独立供电；MOTOR_A1/A2和MOTOR_B1/B2分别为电机两端。":"各分组是同一块主控；GND共地。信号经限流电阻/外部驱动级的连接见电路图。");
+    s.end();return s.str();
 }
 
 
@@ -508,197 +481,269 @@ void mcu_port(Svg& s, double x, double y, const std::string& pin) {
 }
 
 std::string make_circuit(const std::vector<Device>& devs, const BoardInfo& board) {
-    const int col_w = 300;
-    int cols = std::max(1, (int)devs.size());
     Svg s;
-    s.width = std::max(720, 40 + cols * col_w);
-    s.height = 520;
-    std::string vcc = board.voltage.empty() ? "3.3V" : board.voltage;
-    s.begin("电路图（" + board.name + "）");
-    s.text(20, 46, "仅根据已分配引脚与已知约束绘制，不发明未约定电路",
-           11, "#6b7280");
-
-    double rail_y = 70;
-    double gnd_y = 455;
-    s.line(24, rail_y, s.width - 24, rail_y, "#b45309", 2.0);
-    s.text(24, rail_y - 8, "VCC " + vcc, 11, "#b45309", "start", "700");
-    s.line(24, gnd_y, s.width - 24, gnd_y, "#111827", 2.0);
-    s.text(24, gnd_y + 16, "GND", 11, "#111827", "start", "700");
-
-    for (int i = 0; i < (int)devs.size(); ++i) {
-        const Device& d = devs[i];
-        double cx = 40.0 + i * col_w + col_w / 2.0;
-        double left = 40.0 + i * col_w;
-        s.text(cx, 88, d.title, 13, "#0f172a", "middle", "700");
-        const PinConn* sig = signal_pin(d);
-
-        if (d.kind == DevKind::Led) {
-            bool active_low = led_active_low(d);
-            std::string pin = sig ? sig->mcu_pin : "GPIO";
-            if (active_low) {
-                // VCC -- R -- LED -- MCU  (低电平点亮)
-                draw_vcc_flag(s, cx, rail_y - 2, vcc);
-                s.line(cx, rail_y + 10, cx, 150, "#334155", 1.5);
-                s.rect(cx - 10, 150, 20, 40, "#fff7ed", "#334155", 1.4, 2);
-                s.text(cx + 16, 174, "220Ω~1k", 10, "#9a3412", "start");
-                s.line(cx, 190, cx, 215, "#334155", 1.5);
-                draw_led_symbol(s, cx, 230, false); // cathode toward MCU (down)
-                s.line(cx, 245, cx, 310, "#334155", 1.5);
-                mcu_port(s, cx + 26, 330, pin);
-                s.line(cx, 310, cx, 316, "#334155", 1.5);
-                s.text(cx, 365, "限流电阻：220Ω~1k；低电平点亮",
-                       10, "#6b7280", "middle");
+    const int cols=std::min(3,std::max(1,static_cast<int>(devs.size()))), cell_w=320;
+    int cell_h=500;
+    for(const auto& d:devs)cell_h=std::max(cell_h,200+static_cast<int>(d.pins.size())*34);
+    const int rows=(static_cast<int>(devs.size())+cols-1)/cols;
+    s.width=std::max(720,40+cols*cell_w);s.height=80+rows*cell_h;
+    s.begin("电路图（"+board.name+"）");
+    s.text(20,46,"信号按最终源码；未知器件绘制完整模块接口。供电/驱动级按标注的参考方案核对。",11,"#64748b");
+    for(size_t i=0;i<devs.size();++i) {
+        const auto& d=devs[i];
+        const double x=(s.width-cols*cell_w)/2.0+(i%cols)*cell_w,y=62+(i/cols)*cell_h;
+        s.os<<"<g transform=\"translate("<<x<<" "<<y<<")\">\n";
+        s.text(160,18,d.title,13,"#0f172a","middle","700");
+        const auto* sig=signal_pin(d);
+        const auto pin=sig?sig->mcu_pin:"GPIO";
+        const auto supply=d.voltage.empty()?board.voltage:d.voltage;
+        const double ground=cell_h-65;
+        if(d.kind==DevKind::Led) {
+            const bool low=led_active_low(d);
+            if(low){draw_vcc_flag(s,160,40,"VCC "+supply);s.line(160,40,160,130,"#b45309");}
+            else {mcu_port(s,76,100,pin);s.line(76,100,160,100,"#2563eb");s.line(160,100,160,130,"#334155");}
+            s.rect(150,130,20,40,"#fff7ed","#334155",1.4,2);
+            s.text(184,155,"220Ω~1k",10,"#9a3412");
+            s.line(160,170,160,210,"#334155");
+            s.poly("150,210 170,210 160,230","#fee2e2","#b91c1c",1.5);
+            s.line(149,232,171,232,"#b91c1c",1.6);
+            s.text(184,225,"LED",11,"#b91c1c");
+            s.line(160,234,160,300,"#334155");
+            if(low){mcu_port(s,76,300,pin);s.line(76,300,160,300,"#2563eb");}
+            else {s.line(160,300,160,ground,"#111827");draw_gnd(s,160,ground);}
+            s.text(160,360,low?"低电平点亮；K接GPIO":"高电平点亮；A经限流电阻接GPIO",10,"#64748b","middle");
+        } else if(d.kind==DevKind::Button) {
+            const bool up=button_pull(d)==Pull::Up;
+            draw_vcc_flag(s,160,40,"VCC "+supply);
+            mcu_port(s,76,250,pin);s.line(76,250,160,250,"#2563eb");s.pin_dot(160,250,"#334155");
+            if(up) {
+                s.line(160,40,160,130,"#b45309");s.rect(150,130,20,40,"#fff7ed","#334155",1.4,2);
+                s.line(160,170,160,312,"#334155");
+                s.os<<"<g transform=\"rotate(90 160 330)\">";draw_button(s,160,330);s.os<<"</g>";
+                s.line(160,348,160,380,"#111827");
             } else {
-                mcu_port(s, cx + 26, 140, pin);
-                s.line(cx, 154, cx, 180, "#334155", 1.5);
-                s.rect(cx - 10, 180, 20, 40, "#fff7ed", "#334155", 1.4, 2);
-                s.text(cx + 16, 204, "220Ω~1k", 10, "#9a3412", "start");
-                s.line(cx, 220, cx, 245, "#334155", 1.5);
-                draw_led_symbol(s, cx, 260, true); // anode up, cathode to GND
-                s.line(cx, 275, cx, gnd_y, "#334155", 1.5);
-                draw_gnd(s, cx, gnd_y);
-                s.text(cx, 365, "限流电阻：220Ω~1k；高电平点亮",
-                       10, "#6b7280", "middle");
+                s.line(160,40,160,142,"#b45309");
+                s.os<<"<g transform=\"rotate(90 160 160)\">";draw_button(s,160,160);s.os<<"</g>";
+                s.line(160,178,160,300,"#334155");s.rect(150,300,20,40,"#fff7ed","#334155",1.4,2);
+                s.line(160,340,160,380,"#111827");
             }
-            (void)left;
-        } else if (d.kind == DevKind::Button) {
-            Pull pull = button_pull(d);
-            std::string pin = sig ? sig->mcu_pin : "GPIO";
-            if (pull == Pull::Down) {
-                // VCC -- SW -- MCU -- R pulldown -- GND
-                draw_vcc_flag(s, cx, rail_y - 2, vcc);
-                s.line(cx, rail_y + 10, cx, 150, "#334155", 1.5);
-                draw_button(s, cx, 168);
-                s.line(cx, 186, cx, 250, "#334155", 1.5);
-                mcu_port(s, cx + 26, 268, pin);
-                s.line(cx, 282, cx, 310, "#334155", 1.5);
-                s.rect(cx - 10, 310, 20, 40, "#fff7ed", "#334155", 1.4, 2);
-                s.text(cx + 16, 334, "下拉", 10, "#9a3412", "start");
-                s.line(cx, 350, cx, gnd_y, "#334155", 1.5);
-                draw_gnd(s, cx, gnd_y);
-                s.text(cx, 400, "按键：下拉，按下高电平",
-                       10, "#6b7280", "middle");
-            } else {
-                draw_vcc_flag(s, cx, rail_y - 2, vcc);
-                s.line(cx, rail_y + 10, cx, 150, "#334155", 1.5);
-                s.rect(cx - 10, 150, 20, 40, "#fff7ed", "#334155", 1.4, 2);
-                s.text(cx + 16, 174, "上拉", 10, "#9a3412", "start");
-                s.line(cx, 190, cx, 250, "#334155", 1.5);
-                mcu_port(s, cx + 26, 268, pin);
-                s.line(cx, 282, cx, 320, "#334155", 1.5);
-                draw_button(s, cx, 340);
-                s.line(cx, 358, cx, gnd_y, "#334155", 1.5);
-                draw_gnd(s, cx, gnd_y);
-                s.text(cx, 400, "按键：上拉，按下低电平",
-                       10, "#6b7280", "middle");
-            }
-        } else if (d.kind == DevKind::Dht11) {
-            std::string pin = sig ? sig->mcu_pin : "GPIO";
-            s.rect(cx - 60, 170, 120, 90, "#ffffff", "#334155", 1.6, 6);
-            s.text(cx, 198, "DHT11", 14, "#0f172a", "middle", "700");
-            s.text(cx, 218, "VCC / DATA / GND", 10, "#6b7280", "middle");
-            // VCC
-            s.line(cx - 30, rail_y, cx - 30, 170, "#b45309", 1.5);
-            s.text(cx - 36, 160, "VCC", 9, "#b45309", "end");
-            draw_vcc_flag(s, cx - 30, rail_y - 2, vcc);
-            // DATA + pull-up
-            s.line(cx, 260, cx, 300, "#334155", 1.5);
-            mcu_port(s, cx + 26, 318, pin);
-            // pull-up 4.7k~10k from DATA node to VCC
-            s.line(cx, 150, cx, rail_y, "#b45309", 1.2);
-            s.rect(cx + 40, 118, 20, 40, "#fff7ed", "#334155", 1.4, 2);
-            s.line(cx, 138, cx + 40, 138, "#334155", 1.4);
-            s.line(cx + 50, 118, cx + 50, rail_y, "#b45309", 1.4);
-            s.text(cx + 66, 142, "4.7k~10k 上拉", 10, "#9a3412", "start");
-            // GND
-            s.line(cx + 30, 260, cx + 30, gnd_y, "#111827", 1.5);
-            s.text(cx + 36, 280, "GND", 9, "#374151", "start");
-            draw_gnd(s, cx + 30, gnd_y);
-            s.text(cx, 400, "DATA 需 4.7k~10k 上拉", 10, "#6b7280", "middle");
-        } else if (d.kind == DevKind::Buzzer) {
-            std::string pin = sig ? sig->mcu_pin : "GPIO";
-            // MCU -- 1k -- base of S8050; emitter GND;
-            // VCC -- buzzer -- collector; flyback diode across buzzer
-            mcu_port(s, left + 70, 200, pin);
-            double bx = cx + 20;
-            double by = 250;
-            s.line(left + 70, 200, left + 90, 200, "#334155", 1.5);
-            s.line(left + 90, 200, left + 90, by, "#334155", 1.5);
-            s.line(left + 90, by, bx - 28, by, "#334155", 1.5);
-            s.rect(left + 80, 214, 36, 16, "#fff7ed", "#334155", 1.3, 2);
-            s.text(left + 98, 226, "1k", 10, "#9a3412", "middle");
-            draw_npn(s, bx, by, "S8050");
-            // emitter to GND
-            s.line(bx + 10, by + 26, bx + 10, gnd_y, "#111827", 1.5);
-            draw_gnd(s, bx + 10, gnd_y);
-            // collector to buzzer to VCC
-            double bz_x = bx + 70;
-            s.line(bx + 10, by - 26, bx + 10, 150, "#334155", 1.5);
-            s.line(bx + 10, 150, bz_x, 150, "#334155", 1.5);
-            s.rect(bz_x - 22, 128, 44, 24, "#fef9c3", "#854d0e", 1.4, 4);
-            s.text(bz_x, 144, "蜂鸣器", 10, "#854d0e", "middle", "700");
-            s.line(bz_x, 128, bz_x, rail_y, "#b45309", 1.5);
-            draw_vcc_flag(s, bz_x, rail_y - 2, vcc);
-            // flyback diode across buzzer (cathode at VCC / top)
-            s.line(bx + 10, 150, bx + 10, 110, "#0e7490", 1.2);
-            s.line(bx + 10, 110, bz_x, 110, "#0e7490", 1.2);
-            draw_diode(s, (bx + 10 + bz_x) / 2.0, 110, "续流二极管");
-            s.text(cx, 400, "不可 GPIO 直驱；S8050 + 1k 基极电阻 + 续流二极管",
-                   10, "#6b7280", "middle");
-        } else if (d.kind == DevKind::Uart) {
-            const PinConn* rx = uart_role(d, "RX");
-            const PinConn* tx = uart_role(d, "TX");
-            s.rect(cx - 70, 180, 140, 110, "#ffffff", "#334155", 1.6, 6);
-            s.text(cx, 204, d.title, 13, "#0f172a", "middle", "700");
-            s.text(cx, 222, "USB-TTL", 10, "#6b7280", "middle");
-            if (tx) {
-                s.text(cx - 60, 250, "RX", 10, "#334155", "start", "600");
-                mcu_port(s, left + 56, 250, tx->mcu_pin);
-                s.line(left + 56, 250, cx - 70, 246, "#2563eb", 1.5);
-                s.text(cx, 246, "← " + tx->name, 9, "#2563eb", "middle");
-            }
-            if (rx) {
-                s.text(cx - 60, 274, "TX", 10, "#334155", "start", "600");
-                mcu_port(s, left + 56, 300, rx->mcu_pin);
-                s.line(left + 56, 300, cx - 70, 270, "#059669", 1.5);
-                s.text(cx, 292, "← " + rx->name, 9, "#059669", "middle");
-            }
-            s.line(cx, 290, cx, gnd_y, "#111827", 1.5);
-            draw_gnd(s, cx, gnd_y);
-        } else if (d.kind == DevKind::Pwm) {
-            std::string pin = sig ? sig->mcu_pin : "GPIO";
-            s.rect(cx - 55, 200, 110, 70, "#ffffff", "#334155", 1.6, 6);
-            s.text(cx, 224, "PWM", 13, "#0f172a", "middle", "700");
-            std::string dp = sig ? sig->device_pin : "SIG";
-            s.text(cx, 244, dp, 11, "#6b7280", "middle");
-            mcu_port(s, cx + 26, 160, pin);
-            s.line(cx, 174, cx, 200, "#7c3aed", 1.5);
-            if (sig && !sig->desc.empty())
-                s.text(cx, 290, sig->desc, 10, "#6b7280", "middle");
-            s.line(cx - 30, 200, cx - 30, rail_y, "#b45309", 1.4);
-            draw_vcc_flag(s, cx - 30, rail_y - 2, vcc);
-            s.line(cx + 30, 270, cx + 30, gnd_y, "#111827", 1.4);
-            draw_gnd(s, cx + 30, gnd_y);
+            draw_gnd(s,160,380);s.text(192,up?155:325,up?"10k 上拉":"10k 下拉",10,"#9a3412");
+            s.text(160,420,up?"按下低电平":"按下高电平",10,"#64748b","middle");
+        } else if(d.kind==DevKind::Dht11) {
+            s.rect(100,170,140,90,"#ffffff","#334155",1.5,6);
+            s.text(170,196,"DHT11",13,"#0f172a","middle","700");
+            s.text(145,184,"VCC",9,"#9a3412");s.text(106,224,"DATA",10,"#334155");s.text(218,250,"GND",9,"#334155","end");
+            draw_vcc_flag(s,140,40,"VCC "+supply);s.line(140,40,140,170,"#b45309");
+            mcu_port(s,60,220,pin);s.line(60,220,100,220,"#2563eb");
+            s.line(80,40,140,40,"#b45309");s.line(80,40,80,110,"#b45309");
+            s.rect(70,110,20,40,"#fff7ed","#334155",1.4,2);s.line(80,150,80,220,"#334155");s.pin_dot(80,220,"#334155");
+            s.text(100,135,"4.7k~10k 上拉",10,"#9a3412");
+            s.line(220,260,220,300,"#111827");draw_gnd(s,220,300);
+            s.text(160,330,"模块已带上拉时无需重复添加",10,"#64748b","middle");
+        } else if(d.kind==DevKind::Buzzer) {
+            mcu_port(s,70,245,pin);draw_resistor(s,70,172,245,"1k 基极电阻");draw_npn(s,200,245,"S8050");
+            s.line(210,271,210,310,"#111827");draw_gnd(s,210,310);
+            s.line(210,219,210,170,"#334155");s.line(210,170,260,170,"#334155");s.line(260,170,260,145,"#334155");
+            s.rect(238,115,44,30,"#fef9c3","#854d0e",1.4,4);s.text(260,134,"蜂鸣器",10,"#854d0e","middle","700");
+            draw_vcc_flag(s,260,40,"VCC "+supply);s.line(260,40,260,115,"#b45309");
+            s.line(260,85,295,85,"#0e7490");s.line(295,85,295,119,"#0e7490");
+            s.poly("295,121 287,133 303,133","#ecfeff","#0e7490",1.4);s.line(287,119,303,119,"#0e7490");
+            s.line(295,133,295,170,"#0e7490");s.line(295,170,260,170,"#0e7490");
+            s.text(304,110,"K",10,"#0e7490");s.text(160,345,"磁性负载：续流二极管K接正电源",10,"#64748b","middle");
+            s.text(160,370,"不可 GPIO 直驱；基极串1k为参考",10,"#64748b","middle");
         } else {
-            std::string pin = sig ? sig->mcu_pin : "GPIO";
-            s.rect(cx - 55, 200, 110, 80, "#ffffff", "#334155", 1.6, 6);
-            s.text(cx, 230, d.title, 13, "#0f172a", "middle", "700");
-            if (sig) s.text(cx, 250, sig->device_pin, 10, "#6b7280", "middle");
-            mcu_port(s, cx + 26, 160, pin);
-            s.line(cx, 174, cx, 200, "#334155", 1.5);
-            s.line(cx - 30, 200, cx - 30, rail_y, "#b45309", 1.4);
-            draw_vcc_flag(s, cx - 30, rail_y - 2, vcc);
-            s.line(cx + 30, 280, cx + 30, gnd_y, "#111827", 1.4);
-            draw_gnd(s, cx + 30, gnd_y);
+            const double height=44+d.pins.size()*34;
+            s.rect(112,65,192,height,"#ffffff","#334155",1.5,6);
+            s.text(208,87,d.title,12,"#0f172a","middle","700");
+            for(size_t n=0;n<d.pins.size();++n) {
+                const auto& p=d.pins[n];const double py=105+n*34;
+                mcu_port(s,80,py,p.mcu_pin);
+                const auto color=is_power_name(p.mcu_pin)||p.type=="power"?"#b45309":"#2563eb";
+                s.line(80,py,112,py,color);s.pin_dot(112,py,color);
+                s.text(124,py+4,p.device_pin,11,"#334155","start","600");
+            }
+            s.text(160,height+100,"按模块端子名连接；核对实际丝印",10,"#64748b","middle");
         }
+        s.os<<"</g>\n";
     }
-
-    s.footer_note("约束：LED 串 220Ω~1k；DHT11 DATA 4.7k~10k 上拉；蜂鸣器经 S8050 + 1k + 续流二极管，不可 GPIO 直驱；按键依 assigns 说明绘制上拉/下拉。");
-    s.end();
-    return s.str();
+    s.footer_note("同名网络相连；信号/供电取自连接清单。模块内部电路不作虚构；参考元件参数需按实际负载核对。");
+    s.end();return s.str();
 }
 
 } // namespace
+
+json resolve_hardware_connections(const json& proposed, const json& codefiles,
+                                  const json& board, const json& spec) {
+    json observed=json::array(), warnings=json::array();
+    std::map<std::string,std::string> units;
+    if (codefiles.is_array()) for (const auto& file:codefiles) {
+        if (!file.is_object() || !file.contains("content") || !file["content"].is_string()) continue;
+        const auto path=file.value("name",file.value("path",std::string()));
+        if (!std::regex_search(path,std::regex("\\.(c|h|cpp|hpp|ino)$",std::regex::icase)) ||
+            path.rfind("Libraries/",0)==0 || path.find("/vendor/")!=std::string::npos) continue;
+        units[path]=code_tokens(file["content"].get<std::string>());
+    }
+    const std::regex define(R"((?:^|\n)[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+([^\n]+))");
+    std::map<std::string,std::set<std::string>> definitions;
+    for (const auto& unit:units)
+        for (std::sregex_iterator it(unit.second.begin(),unit.second.end(),define),end;it!=end;++it)
+            definitions[(*it)[1].str()].insert((*it)[2].str());
+    std::map<std::string,std::string> shared;
+    for (const auto& item:definitions) if(item.second.size()==1)shared[item.first]=*item.second.begin();
+    auto warn=[&](const std::string& message) {
+        if(std::find(warnings.begin(),warnings.end(),json(message))==warnings.end())warnings.push_back(message);
+    };
+    const auto voltage=read_board(board).voltage;
+    auto text=[](const json& j,const char* key,const std::string& fallback=std::string()) {
+        return j.contains(key) && j[key].is_string()?j[key].get<std::string>():fallback;
+    };
+    for (const auto& unit:units) {
+        if (std::regex_search(unit.first,std::regex("\\.(h|hpp)$",std::regex::icase)))continue;
+        auto macros=shared;
+        for (std::sregex_iterator it(unit.second.begin(),unit.second.end(),define),end;it!=end;++it)
+            if(definitions[(*it)[1].str()].size()==1)macros[(*it)[1].str()]=(*it)[2].str();
+        const std::regex constant(R"(\b(?:const\s+)?(?:uint8_t|uint16_t|int|byte)\s+([A-Za-z_]\w*)\s*=\s*([0-9]+|[DA][0-9]+)\s*;)");
+        for(std::sregex_iterator it(unit.second.begin(),unit.second.end(),constant),end;it!=end;++it)
+            macros[(*it)[1].str()]=(*it)[2].str();
+        macros["LED_BUILTIN"]="13";
+        auto expand=[&](std::string value) {
+            const std::regex token(R"(\b[A-Za-z_]\w*\b)");
+            for(int pass=0;pass<8;++pass) {
+                std::string next;size_t endpos=0;
+                for(std::sregex_iterator it(value.begin(),value.end(),token),end;it!=end;++it) {
+                    next+=value.substr(endpos,it->position()-endpos);
+                    const auto found=macros.find(it->str());
+                    next+=found==macros.end()?it->str():found->second;
+                    endpos=it->position()+it->length();
+                }
+                next+=value.substr(endpos);
+                if(next==value)break;
+                if(next.size()>32768)return std::string();
+                value=std::move(next);
+            }
+            return value;
+        };
+        auto add=[&](const std::string& pin,const std::string& expression,const std::string& mode) {
+            std::string base=unit.first.substr(unit.first.find_last_of('/')==std::string::npos?0:unit.first.find_last_of('/')+1);
+            base=lower_copy(base.substr(0,base.find_last_of('.')));
+            std::string name=base, role, type="digital";
+            const std::regex signal(R"((?:^|_)(SCL|SDA|AIN[12]|BIN[12]|PWMA|PWMB|STBY|TX|RX|MOSI|MISO|SCK|CS|DC|RST|RESET|DATA|DQ)(?:_|$))");
+            const std::regex token(R"(\b[A-Za-z_]\w*\b)");
+            for(std::sregex_iterator it(expression.begin(),expression.end(),token),end;it!=end;++it) {
+                const auto resolved=expand(it->str());
+                std::smatch found;
+                if (std::regex_search(resolved,found,std::regex(R"(GPIO_(?:Pin|PIN)_([0-9]+)\b)")) &&
+                    pin.size()>2 && found[1].str()!=pin.substr(2))continue;
+                const auto label=upper_copy(it->str());
+                if(std::regex_search(label,found,signal)) {role=found[1].str();break;}
+            }
+            if (base.find("beep")!=std::string::npos || base.find("buzzer")!=std::string::npos) {
+                name="buzzer";role="SIG";
+                if(unit.second.find("TIM_OC")!=std::string::npos || unit.second.find("tone(")!=std::string::npos)type="pwm";
+            } else if(base.find("dht")!=std::string::npos) {name=base.find("22")!=std::string::npos?"DHT22":"DHT11";role="DATA";}
+            else if(base.find("led")!=std::string::npos) {name="LED";role=pin=="PC13"?"K":"A";}
+            else if(base.find("tb6612")!=std::string::npos)name="TB6612FNG";
+            else if(base.find("i2c")!=std::string::npos) {
+                type="i2c";
+                if(spec.contains("required_devices") && spec["required_devices"].is_array() && spec["required_devices"].size()==1 && spec["required_devices"][0].is_string())
+                    name=spec["required_devices"][0].get<std::string>();
+            }
+            std::smatch serial;
+            if ((base.find("uart")!=std::string::npos || base.find("usart")!=std::string::npos || base=="app" || base=="main") &&
+                std::regex_search(unit.second,serial,std::regex(R"(\b(?:USART|UART)[1-6]\b)")) &&
+                (mode.find("AF_PP")!=std::string::npos || mode.find("IN_FLOATING")!=std::string::npos || mode.find("IPU")!=std::string::npos)) {
+                name=serial.str();type="uart";
+                role=mode.find("AF_PP")!=std::string::npos?"RX":"TX"; // peer-side label
+            } else if(type!="uart") {
+                if(role=="TX")role="RX";else if(role=="RX")role="TX";
+            }
+            if(mode.find("AIN")!=std::string::npos || mode.find("ANALOG")!=std::string::npos) {
+                type="analog";name="模拟信号源_"+pin;role="OUT";
+            }
+            if(role.empty())role="SIG_"+pin;
+            for(const auto& old:observed)if(old["name"]==name && old["pin"]==pin && old["device_pin"]==role)return;
+            std::string desc="源码 GPIO 初始化："+unit.first;
+            if(name=="buzzer")desc+="；经外部驱动级，不直接连接负载";
+            if(name=="LED" && pin=="PC13")desc+="；Blue Pill板载LED假设，低电平点亮";
+            observed.push_back({{"name",name},{"pin",pin},{"device_pin",role},{"type",type},
+                {"voltage",voltage},{"load",name=="buzzer"?"high":"low"},{"desc",desc},{"source","code"}});
+        };
+        struct Config {std::string pin,mode;};
+        std::map<std::string,Config> variables;
+        size_t scanned=0;int scope_depth=0;
+        const std::regex actions(R"((\b[A-Za-z_]\w*)\.(GPIO_Pin|GPIO_Mode|Pin|Mode)\s*=\s*([^;]+);|(?:HAL_)?GPIO_Init\s*\(([^,;]+),\s*&\s*([A-Za-z_]\w*)\s*\))");
+        for(std::sregex_iterator it(unit.second.begin(),unit.second.end(),actions),end;it!=end;++it) {
+            for(size_t pos=scanned;pos<static_cast<size_t>(it->position());++pos) {
+                if(unit.second[pos]=='{')++scope_depth;
+                else if(unit.second[pos]=='}' && scope_depth>0 && --scope_depth==0)variables.clear();
+            }
+            scanned=it->position()+it->length();
+            if((*it)[1].matched) {
+                auto& config=variables[(*it)[1].str()];
+                if((*it)[2].str().find("Pin")!=std::string::npos)config.pin=(*it)[3].str();else config.mode=expand((*it)[3].str());
+                continue;
+            }
+            const auto port=expand((*it)[4].str());
+            const auto config=variables.find((*it)[5].str());
+            std::smatch pm;
+            if(config==variables.end() || !std::regex_match(port,pm,std::regex(R"(\s*\(*\s*GPIO([A-G])\s*\)*\s*)")))continue;
+            const auto mask=expand(config->second.pin);
+            if(mask.find_first_of("~^")!=std::string::npos) {warn("跳过取反或异或 GPIO 掩码，需人工确认："+unit.first);continue;}
+            const std::regex pin(R"(\bGPIO_(?:Pin|PIN)_([0-9]+)\b)");
+            for(std::sregex_iterator pi(mask.begin(),mask.end(),pin),pe;pi!=pe;++pi) {
+                if(std::stoi((*pi)[1].str())>15)continue;
+                add("P"+pm[1].str()+(*pi)[1].str(),config->second.pin,config->second.mode);
+            }
+        }
+        const std::regex pinmode(R"(\bpinMode\s*\(\s*([^,;]+),\s*([A-Za-z_]\w*)\s*\))");
+        for(std::sregex_iterator it(unit.second.begin(),unit.second.end(),pinmode),end;it!=end;++it) {
+            const auto pin=expand((*it)[1].str());std::smatch pm;
+            if(std::regex_match(pin,pm,std::regex(R"(\s*(?:\(\s*)?([0-9]{1,2}|[DA][0-9]{1,2})(?:\s*\))?\s*)"))) {
+                auto value=pm[1].str();if(std::isdigit(static_cast<unsigned char>(value[0])))
+                    value=(contains_ci(read_board(board).mcu,"esp32")?"GPIO":"D")+value;
+                add(value,(*it)[1].str(),(*it)[2].str());
+            }
+        }
+    }
+    json assigns=observed;
+    if(proposed.is_array())for(const auto& item:proposed) {
+        if(!item.is_object())continue;
+        const auto pin=upper_copy(text(item,"pin")), name=text(item,"name"), role=text(item,"device_pin");
+        if(name.empty() || role.empty() || !std::regex_match(pin,std::regex(R"(P[A-G](?:1[0-5]|[0-9])|[DA][0-9]{1,2}|GPIO[0-9]{1,2}|3\.3V|5V|GND|VCC|VM_EXT|MOTOR_[AB][12])")))continue;
+        bool conflict=false, matched=false;
+        for(auto& actual:assigns) {
+            const bool same_device=lower_copy(text(actual,"name"))==lower_copy(name);
+            if(same_device && text(actual,"device_pin")==role && text(actual,"pin")!=pin) {
+                warn(name+" "+role+"规划引脚"+pin+"与源码"+text(actual,"pin")+"不一致，图纸采用源码引脚");conflict=true;break;
+            }
+            if(text(actual,"pin")==pin && (same_device || text(actual,"device_pin").rfind("SIG_",0)==0)) {
+                actual["name"]=name;actual["device_pin"]=role;
+                actual["desc"]=text(item,"desc",text(actual,"desc"));
+                actual["voltage"]=text(item,"voltage",voltage);
+                actual["type"]=text(item,"type",text(actual,"type"));
+                matched=true;break;
+            }
+        }
+        if(conflict || matched)continue;
+        if(observed.empty() || is_power_name(pin) || pin=="VM_EXT" || pin.rfind("MOTOR_",0)==0) {
+            auto value=item;value["pin"]=pin;value["source"]="assigned";
+            if(!value.contains("type") || !value["type"].is_string())value["type"]="digital";
+            if(!value.contains("desc") || !value["desc"].is_string())value["desc"]="已分配连接";
+            if(!value.contains("voltage") || !value["voltage"].is_string())value["voltage"]=voltage;
+            assigns.push_back(value);
+        } else warn("规划连接未在静态 GPIO 初始化中确认："+name+" "+role+"="+pin+"，未擅自绘制");
+    }
+    if(observed.empty() && !assigns.empty() && !units.empty())warn("源码使用库封装或动态初始化；图纸采用已分配连接，需核对驱动内部配置");
+    if(assigns.empty())warn("没有可确认的静态引脚；未生成虚构的接线图，请提供明确引脚或静态GPIO配置");
+    const auto devices=collect_devices(assigns,read_board(board));
+    for(const auto& device:devices)for(const auto& pin:device.pins) {
+        bool found=false;for(const auto& item:assigns)
+            if(text(item,"name")==pin.name && text(item,"device_pin")==pin.device_pin && text(item,"pin")==pin.mcu_pin)found=true;
+        if(!found)assigns.push_back({{"name",pin.name},{"pin",pin.mcu_pin},{"device_pin",pin.device_pin},
+            {"type",pin.type},{"voltage",pin.voltage},{"load","low"},{"desc",pin.desc+"（参考连接，核对模块额定值）"},{"source","reference"}});
+    }
+    return {{"assigns",assigns},{"warnings",warnings},{"source",observed.empty()?"assigned":"code"}};
+}
 
 std::string generate_wiring_svg(const json& assigns, const json& board, const json& /*spec*/) {
     BoardInfo b = read_board(board);

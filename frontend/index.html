@@ -25,7 +25,7 @@ if (location.protocol === 'file:') {
 }
 </script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2338bdf8'/%3E%3Ctext x='16' y='22' font-size='17' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%2304101d'%3E%E5%B5%8C%3C/text%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/styles.css">
+<link rel="stylesheet" href="/static/styles.css?v=20261208-hardware">
 <link rel="stylesheet" href="/static/library.css">
 <link rel="stylesheet" href="/static/memory.css">
 </head>
@@ -99,6 +99,7 @@ if (location.protocol === 'file:') {
     <div class="center-tabs" id="center-tabs">
       <button class="active" data-tab="code">代码</button>
       <button data-tab="dag">任务流程</button>
+      <button data-tab="hardware">电路与接线</button>
       <button data-tab="diff">修改对比</button>
       <button data-tab="build">构建验证</button>
       <button data-tab="result">成品</button>
@@ -145,6 +146,9 @@ if (location.protocol === 'file:') {
 
       <section class="tab-pane" id="tab-result">
         <div class="result-wrap" id="result-view"><div class="empty">任务完成后展示成品工程与下载</div></div>
+      </section>
+      <section class="tab-pane" id="tab-hardware">
+        <div class="result-wrap" id="hardware-view"><div class="empty">生成工程后查看电路图、接线图与完整连接表</div></div>
       </section>
     </div>
   </main>
@@ -207,13 +211,13 @@ if (location.protocol === 'file:') {
 <script src="/static/vendor/monaco/vs/loader.js"></script>
 <script src="/static/js/debug.js"></script>
 <script src="/static/js/editor.js"></script>
-<script src="/static/js/ide.js"></script>
+<script src="/static/js/ide.js?v=20261208-hardware"></script>
 <script src="/static/js/dag.js"></script>
-<script src="/static/js/diagram.js"></script>
+<script src="/static/js/diagram.js?v=20261208-hardware"></script>
 <script src="/static/js/agent.js"></script>
 <script src="/static/js/library.js"></script>
 <script src="/static/js/studio.js"></script>
 <script src="/static/js/memory.js"></script>
-<script src="/static/js/app.js"></script>
+<script src="/static/js/app.js?v=20261208-hardware"></script>
 </body>
 </html>
