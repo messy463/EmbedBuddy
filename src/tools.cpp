@@ -1,6 +1,7 @@
 #include "common.h"
 #include "build.h"
 #include "periph.h"
+#include "coursework.h"
 #include "requirements.h"
 #include "project.h"
 #include "llm.h"
@@ -725,6 +726,19 @@ private:
     }
 
     static void gen_arduino(ToolResult& r, const json& spec) {
+        const std::string logic = spec.value("logic", "");
+        if (logic == "key_hold" || logic == "buzzer_drive" || logic == "usart_periodic" || logic == "dht_print") {
+            const std::string code = arduino_sketch(spec);
+            r.files.emplace_back("src/main.ino", code);
+            r.files.emplace_back("Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino", code);
+            r.data["framework"] = "arduino";
+            r.data["ide_entry"] = "Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino";
+            if (logic == "key_hold") r.output = "已生成 Arduino 工程源码：按键按住点亮 LED，松开熄灭";
+            else if (logic == "buzzer_drive") r.output = "已生成 Arduino 工程源码：有源蜂鸣器驱动";
+            else if (logic == "usart_periodic") r.output = "已生成 Arduino 工程源码：串口周期发送固定字符串";
+            else r.output = "已生成 Arduino 工程源码：DHT11 读取并串口打印";
+            return;
+        }
         json assigns = spec.value("assigns", json::array());
         bool has_dht = false, has_key = false;
         for (auto& a : assigns) {
@@ -2120,6 +2134,10 @@ public:
                     "https://so.szlcsc.com/global.html?k=轻触按键");
                 add("下拉电阻", "10kΩ", "直插", 1, "0.01", "按键下拉",
                     "https://so.szlcsc.com/global.html?k=电阻");
+            } else if (n.find("usart") != std::string::npos || n.find("uart") != std::string::npos) {
+                if (listed_devices.insert("usb-ttl").second)
+                    add("USB转TTL模块", "电平与板卡一致", "模块", 1, "8.00", "TX/RX交叉，共地",
+                        "https://so.szlcsc.com/global.html?k=USB%E8%BD%ACTTL");
             }
         }
         add("面包板", "MB-102", "830 孔", 1, "5.00", "可选",

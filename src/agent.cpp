@@ -2,6 +2,7 @@
 #include "llm.h"
 #include "dag.h"
 #include "periph.h"
+#include "coursework.h"
 #include "project.h"
 #include "task_eval.h"
 #include <regex>
@@ -1085,7 +1086,28 @@ void Agent::understand(Task& task) {
             "上电保持待机，main包含双通道API调用示例"});
         return;
     }
-    if (custom_logic || specialized || feats.empty() || std::find(feats.begin(),feats.end(),json("motor"))!=feats.end()) {
+    CourseworkHit course = match_coursework(task.input);
+    const bool coursework_route = course.kind != CourseworkKind::None;
+    if (coursework_route) {
+        const auto board_hit = find_board(course.mcu);
+        if (board_hit.is_null()) throw std::runtime_error("不支持的 MCU: " + course.mcu);
+        task.platform = board_hit.value("platform", board_hit.value("framework", "") == "arduino" ? "arduino" : "stm32");
+        task.mcu = board_hit.value("mcu", course.mcu);
+        task.spec["platform"] = task.platform;
+        task.spec["mcu"] = task.mcu;
+        task.spec["features"] = course.features;
+        task.spec["logic"] = course.logic;
+        task.spec["params"]["period_ms"] = course.period_ms;
+        task.spec["params"]["baudrate"] = course.baud;
+        if (!course.payload.empty()) task.spec["params"]["text"] = course.payload;
+        task.spec["params"].erase("threshold");
+        task.spec["required_devices"] = course.devices;
+        task.spec["code_framework"] = task.platform == "stm32" ? "spl" : "arduino";
+        feats = course.features;
+        custom_logic = false;
+        specialized = false;
+    }
+    if (!coursework_route && (custom_logic || specialized || feats.empty() || std::find(feats.begin(),feats.end(),json("motor"))!=feats.end())) {
         task.spec["mode"] = "custom";
         task.spec["params"].erase("threshold");
         task.spec["params"].erase("period_ms");
@@ -1109,7 +1131,8 @@ void Agent::understand(Task& task) {
 
     // ---------- 组件化组合路径（STM32F1：GPIO / EXTI / USART / TIMER / PWM 自由组合） ----------
     if (!has_legacy && task.platform == "stm32") {
-        json comp_features = (rule_features.is_array() && !rule_features.empty()) ? rule_features : feats;
+        json comp_features = (!coursework_route && rule_features.is_array() && !rule_features.empty())
+                                 ? rule_features : feats;
         ComponentSpec cspec;
         if (build_component_spec(task.mcu, task.platform, comp_features,
                                  task.spec["params"], s, cspec)) {
@@ -1154,6 +1177,14 @@ void Agent::understand(Task& task) {
     }
 
     // ---------- 原有模板路径（DHT11 / 蜂鸣器 / Arduino / ESP32） ----------
+    if (coursework_route) {
+        if (task.platform == "stm32" &&
+            (course.kind == CourseworkKind::KeyHold || course.kind == CourseworkKind::KeyToggle ||
+             course.kind == CourseworkKind::UsartPeriodic))
+            throw std::runtime_error("规则模板未能分配 STM32 引脚");
+        task.spec["assigns"] = coursework_assigns(course);
+        return;
+    }
     if (has_motor) throw std::runtime_error("当前固件模板尚未实现电机逻辑");
     if (has_legacy && (has("usart") || has("timer") || has("pwm")))
         throw std::runtime_error("DHT11/蜂鸣器模板暂不支持与串口/定时器/PWM 组合，"

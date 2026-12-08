@@ -185,12 +185,16 @@ static std::string spl_key_c(const Cfg& c) {
          "    s_changed_at = Board_GetMs();\n}\n\n"
          "uint8_t MWB_KEY_IsPressed(void)\n{\n"
          "    return GPIO_ReadInputDataBit(MWB_KEY_PORT, MWB_KEY_PIN) ? 1U : 0U;\n}\n\n"
-         "uint8_t MWB_KEY_Process(void)\n{\n"
+         "static void MWB_KEY_Debounce(void)\n{\n"
          "    uint8_t raw = MWB_KEY_IsPressed();\n    uint32_t now = Board_GetMs();\n";
     if (c.exti) o << "    if (s_edge) { s_edge = 0U; } /* IRQ only wakes foreground processing. */\n";
     o << "    if (raw != s_raw) { s_raw = raw; s_changed_at = now; }\n"
-         "    if (s_raw != s_stable && (uint32_t)(now - s_changed_at) >= 20U) {\n"
-         "        s_stable = s_raw;\n        return s_stable;\n    }\n    return 0U;\n}\n";
+         "    if (s_raw != s_stable && (uint32_t)(now - s_changed_at) >= 20U) { s_stable = s_raw; }\n"
+         "}\n\n"
+         "uint8_t MWB_KEY_Process(void)\n{\n"
+         "    uint8_t before = s_stable;\n    MWB_KEY_Debounce();\n"
+         "    return s_stable != before ? s_stable : 0U;\n}\n\n"
+         "uint8_t MWB_KEY_Level(void)\n{\n    MWB_KEY_Debounce();\n    return s_stable;\n}\n";
     if (c.exti) o << "\nvoid " << exti_irq_handler(parse_pin(c.key_pin)) << R"C((void)
 {
     if (EXTI_GetITStatus(MWB_KEY_EXTI_LINE) != RESET) {
@@ -453,7 +457,7 @@ static std::string spl_main(const Cfg& c) {
     std::ostringstream o;
     o << "/* main.c - application logic; hardware access lives in independent BSP drivers. */\n"
          "#include \"mwb_periph.h\"\n\nvoid MWB_App_OnKeyPress(void)\n{\n";
-    if (c.key && c.led) o << "    MWB_LED_Toggle();\n";
+    if (c.key && c.led && c.logic != "key_hold") o << "    MWB_LED_Toggle();\n";
     if (c.key && c.uart) {
         if (c.led) o << "    MWB_USART_Printf(\"[KEY] LED = %s\\r\\n\", MWB_LED_IsOn() ? \"ON\" : \"OFF\");\n";
         else o << "    MWB_USART_Send(\"[KEY] pressed\\r\\n\");\n";
@@ -467,11 +471,25 @@ static std::string spl_main(const Cfg& c) {
     if (c.dht) {
         o << "        MWB_DHT11_Data data;\n        if (MWB_DHT11_Read(&data)) {\n"
              "            float temperature = data.temperature_integer + data.temperature_decimal * 0.1f;\n";
+        if (c.uart) {
+            o << "            MWB_USART_Printf(\"T:%u.%uC H:%u.%u%%\\r\\n\",\n"
+                 "                data.temperature_integer, data.temperature_decimal,\n"
+                 "                data.humidity_integer, data.humidity_decimal);\n";
+        }
         if (c.buzzer) o << "            MWB_Buzzer_Write(temperature > " << c.threshold << ");\n";
-        else o << "            (void)temperature; /* Use the reading in your application. */\n";
+        else o << "            (void)temperature;\n";
         o << "        } else {\n";
-        if (c.buzzer) o << "            MWB_Buzzer_Write(0U); /* Explicit output on read failure. */\n";
+        if (c.uart) o << "            MWB_USART_Send(\"DHT11 read failed\\r\\n\");\n";
+        else if (c.buzzer) o << "            MWB_Buzzer_Write(0U); /* Explicit output on read failure. */\n";
         o << "            /* Inspect pull-up, wiring and power; do not use stale data. */\n        }\n        Board_DelayMs(2000U);\n";
+    } else if (c.logic == "buzzer_drive" && c.buzzer) {
+        o << "        MWB_Buzzer_Write(1U);\n        Board_DelayMs(200U);\n"
+             "        MWB_Buzzer_Write(0U);\n        Board_DelayMs(MWB_PERIOD_MS);\n";
+    } else if (c.logic == "usart_periodic" && c.uart) {
+        o << "        static uint32_t previous;\n"
+             "        if ((uint32_t)(Board_GetMs() - previous) >= MWB_PERIOD_MS) {\n"
+             "            previous = Board_GetMs();\n"
+             "            MWB_USART_Send(\"" << c.serial_text << "\\r\\n\");\n        }\n";
     } else if (c.logic == "blink" && c.led && !c.timer) {
         o << "        static uint32_t previous;\n        if ((uint32_t)(Board_GetMs() - previous) >= MWB_PERIOD_MS) {\n"
              "            previous = Board_GetMs();\n            MWB_LED_Toggle();\n        }\n";
@@ -587,7 +605,7 @@ static GeneratedProject spl_project(const Cfg& c, const ComponentSpec& spec) {
         f["Core/Src/" + std::string(name) + ".c"] = body;
     };
     if (c.led) module("bsp_led", "void MWB_LED_Init(void);\nvoid MWB_LED_Write(uint8_t on);\nvoid MWB_LED_Toggle(void);\nuint8_t MWB_LED_IsOn(void);", spl_led_c());
-    if (c.key) module("bsp_key", "void MWB_KEY_Init(void);\nuint8_t MWB_KEY_IsPressed(void);\nuint8_t MWB_KEY_Process(void);", spl_key_c(c));
+    if (c.key) module("bsp_key", "void MWB_KEY_Init(void);\nuint8_t MWB_KEY_IsPressed(void);\nuint8_t MWB_KEY_Process(void);\nuint8_t MWB_KEY_Level(void);", spl_key_c(c));
     if (c.uart) module("bsp_usart", "void MWB_USART_Init(void);\nvoid MWB_USART_Send(const char *text);\nvoid MWB_USART_Printf(const char *format, ...);\nuint8_t MWB_USART_TryRead(uint8_t *byte);", spl_uart_c(c));
     if (c.timer) module("bsp_timer", "void MWB_Timer_Init(void);\nuint8_t MWB_Timer_TakeFlag(void);\nuint32_t MWB_Timer_GetMs(void);", spl_timer_c(c));
     if (c.pwm) module("bsp_pwm", "void MWB_PWM_Init(void);\nvoid MWB_PWM_SetDuty(uint8_t percent);", spl_pwm_c(c));
@@ -604,7 +622,8 @@ static GeneratedProject spl_project(const Cfg& c, const ComponentSpec& spec) {
     }
     f["Core/Inc/mwb_periph.h"] = "#ifndef MWB_PERIPH_H\n#define MWB_PERIPH_H\n\n" + includes + "\nvoid MWB_Periph_Init(void);\nvoid MWB_Periph_Process(void);\nvoid MWB_App_OnKeyPress(void);\nvoid MWB_App_OnTimer(void);\n\n#endif\n";
     init += "}\n\nvoid MWB_Periph_Process(void)\n{\n";
-    if (c.key) init += "    if (MWB_KEY_Process()) { MWB_App_OnKeyPress(); }\n";
+    if (c.key && c.logic == "key_hold" && c.led) init += "    MWB_LED_Write(MWB_KEY_Level());\n";
+    else if (c.key) init += "    if (MWB_KEY_Process()) { MWB_App_OnKeyPress(); }\n";
     if (c.timer) init += "    if (MWB_Timer_TakeFlag()) { MWB_App_OnTimer(); }\n";
     init += "}\n";
     f["Core/Src/mwb_periph.c"] = init;
@@ -706,7 +725,11 @@ Write-Host 'ST SPL and CMSIS copied. Open Keil\MiniEmbedBuddy.uvprojx, then Buil
     if (c.timer) readme << "- 定时器：" << c.timer_inst << " PSC=" << c.timer_psc << " ARR=" << c.timer_arr << "，更新事件合并处理\n";
     if (c.pwm) readme << "- PWM：" << c.pwm_pin << " " << c.pwm_inst << " CH" << c.pwm_channel << "，" << c.pwm_freq << " Hz，" << c.pwm_duty << "%\n";
     if (c.dht) readme << "- DHT11：" << c.dht_pin << "，外接4.7k上拉到3.3V，上电稳定1.5s，2s采样；读取期间短暂关中断（约4ms），不适用于严格实时任务\n";
-    if (c.buzzer) readme << "- 蜂鸣器：" << c.buzzer_pin << "，经三极管驱动；温度超过" << c.threshold << "℃报警，传感器失败关闭输出（请按应用需求调整策略）\n";
+    if (c.buzzer && c.dht) readme << "- 蜂鸣器：" << c.buzzer_pin << "，经三极管驱动；温度超过" << c.threshold << "℃报警，传感器失败关闭输出（请按应用需求调整策略）\n";
+    else if (c.buzzer) readme << "- 蜂鸣器：" << c.buzzer_pin << "，有源蜂鸣器经三极管驱动，高电平导通；主循环鸣叫 200 ms 后关闭 " << c.period_ms << " ms。源码未烧录。\n";
+    if (c.logic == "key_hold") readme << "- 应用：按住按键点亮 LED，松开熄灭（20 ms 消抖）。源码未烧录。\n";
+    if (c.logic == "usart_periodic") readme << "- 应用：每 " << c.period_ms << " ms 从串口发送 \"" << c.serial_text << "\"。源码未烧录。\n";
+    if (c.logic == "dht_print" || (c.dht && c.uart && !c.buzzer)) readme << "- 应用：读取 DHT11 后从串口打印温湿度，不驱动蜂鸣器。源码未烧录。\n";
     readme << "\n## 验证顺序\n\n先检查无引脚冲突，再验证时钟、单个驱动、IRQ及串口输出，最后测试业务组合。"
         "复用/定时器冲突必须先解决，PC13 仅用于小电流负载，PA13/PA14 保留 SWD。\n";
     f["README.md"] = readme.str();

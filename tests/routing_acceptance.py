@@ -50,7 +50,6 @@ class Provider(BaseHTTPRequestHandler):
 
 
 custom_cases = [
-    ("stm32生成蜂鸣器驱动", []),
     ("STM32F103C8T6生成DHT11独立驱动", ["dht11"]),
     ("STM32按键驱动", []),
     ("STM32 USART1收到A点亮LED，收到B熄灭LED", []),
@@ -72,6 +71,12 @@ custom_cases = [
 ]
 simple_cases = [
     ("STM32 PC13 LED每500ms闪烁", "component"),
+    ("按键按下时点亮 LED，松开熄灭", "component"),
+    ("按下点亮，再按熄灭", "component"),
+    ("stm32生成蜂鸣器驱动", ""),
+    ("串口每秒发送 hello", "component"),
+    ("DHT11 串口打印", ""),
+    ("Arduino 按键按下时点亮 LED，松开熄灭", ""),
     ("STM32按键中断控制LED，每次按下翻转，通过USART1输出当前状态", "component"),
     ("STM32使用TIM2定时器每500ms翻转LED", "component"),
     ("STM32 PA6 PWM呼吸灯，1000Hz，占空比50%", "component"),
