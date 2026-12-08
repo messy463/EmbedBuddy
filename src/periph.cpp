@@ -2,6 +2,7 @@
 // 外设组件库 + STM32F1 平台适配 + 工程组合生成
 // ============================================================
 #include "periph.h"
+#include "coursework.h"
 
 #include <algorithm>
 #include <cctype>
@@ -310,6 +311,7 @@ struct Cfg {
     int pwm_psc = 0, pwm_arr = 0;
     bool led_active_low = false;
     std::string logic = "manual";
+    std::string serial_text = "hello";
 };
 
 Cfg resolve_cfg(const ComponentSpec& spec) {
@@ -320,6 +322,7 @@ Cfg resolve_cfg(const ComponentSpec& spec) {
         c.baudrate = spec.params.value("baudrate", 115200);
         c.pwm_freq = spec.params.value("pwm_freq_hz", 1000);
         c.pwm_duty = spec.params.value("pwm_duty_pct", 50);
+        c.serial_text = coursework_sanitize_text(spec.params.value("text", "hello"));
     }
     for (const auto& comp : spec.components) {
         if (comp.id == "gpio_out") {
@@ -1357,6 +1360,7 @@ bool build_component_spec(const std::string& mcu, const std::string& platform,
 
     std::string low = lower(input);
     bool key_exti = !(contains(low, "轮询") || contains(low, "查询") || contains(low, "poll"));
+    if (key && led && coursework_key_hold_text(input)) key_exti = false;
     bool want_report = contains(low, "状态") || contains(low, "打印") ||
                        contains(low, "输出") || contains(low, "上报") ||
                        contains(low, "串口");
@@ -1368,6 +1372,8 @@ bool build_component_spec(const std::string& mcu, const std::string& platform,
     // 逻辑组合
     if (pwm) {
         spec.logic = "pwm_sweep";
+    } else if (key && led && coursework_key_hold_text(input)) {
+        spec.logic = "key_hold";
     } else if (key && led) {
         if (!key_exti) spec.logic = (uart && want_report) ? "poll_toggle_report" : "poll_toggle";
         else spec.logic = (uart && want_report) ? "exti_toggle_report" : "exti_toggle";
@@ -1378,6 +1384,8 @@ bool build_component_spec(const std::string& mcu, const std::string& platform,
         spec.logic = "timer_blink";
     } else if (led) {
         spec.logic = "blink";
+    } else if (uart && coursework_usart_periodic_text(input)) {
+        spec.logic = "usart_periodic";
     } else if (uart) {
         spec.logic = "usart_only";
     } else {
@@ -1396,6 +1404,7 @@ bool build_component_spec(const std::string& mcu, const std::string& platform,
     std::smatch m;
     if (std::regex_search(input, m, std::regex("(\\d+)\\s*ms"))) period = std::stoi(m[1].str());
     else if (std::regex_search(input, m, std::regex("(\\d+)\\s*s\\b"))) period = std::stoi(m[1].str()) * 1000;
+    else period = static_cast<int>(coursework_period_ms(input, period));
     if (std::regex_search(input, m, std::regex("(\\d{4,7})\\s*(?:bps|baud|波特)", std::regex::icase)))
         baud = std::stoi(m[1].str());
     else if (std::regex_search(input, m, std::regex("波特率\\s*[:：]?\\s*(\\d{4,7})")))
@@ -1448,6 +1457,10 @@ bool build_component_spec(const std::string& mcu, const std::string& platform,
     spec.params = final_params;
     spec.params["period_ms"] = period;
     spec.params["baudrate"] = baud;
+    if (spec.logic == "usart_periodic" &&
+        (!spec.params.contains("text") || !spec.params["text"].is_string() ||
+         spec.params["text"].get<std::string>().empty()))
+        spec.params["text"] = coursework_payload(input);
     spec.params["pwm_freq_hz"] = pwm_freq;
     spec.params["pwm_duty_pct"] = pwm_duty;
     out = spec;
@@ -1552,8 +1565,22 @@ GeneratedProject generate_stm32_spl_template(const json& spec) {
         else if (name == "key") { cfg.key = true; cfg.key_pin = p; cfg.logic = "poll_toggle"; }
         else if (name == "dht11") { cfg.dht = true; cfg.dht_pin = p; cfg.logic = "temperature_alarm"; }
         else if (name == "buzzer") { cfg.buzzer = true; cfg.buzzer_pin = p; }
+        else if (name.find("usart") != std::string::npos || name.find("uart") != std::string::npos) {
+            cfg.uart = true;
+            if (name.find("tx") != std::string::npos) cfg.uart_tx = p;
+            if (name.find("rx") != std::string::npos) cfg.uart_rx = p;
+            std::smatch um;
+            if (std::regex_search(name, um, std::regex("usart([123])")))
+                cfg.uart_inst = "USART" + um[1].str();
+        }
     }
-    if (!cfg.led && !cfg.dht && !cfg.key) return GeneratedProject{};
+    const std::string requested = spec.value("logic", "");
+    if (requested == "buzzer_drive" || requested == "dht_print" ||
+        requested == "usart_periodic" || requested == "key_hold" || requested == "key_toggle")
+        cfg.logic = requested == "key_toggle" ? "poll_toggle" : requested;
+    cfg.serial_text = coursework_sanitize_text(spec.value("params", json::object()).value("text", "hello"));
+    if (cfg.logic == "key_hold") cfg.exti = false;
+    if (!cfg.led && !cfg.dht && !cfg.key && !cfg.buzzer && !cfg.uart) return GeneratedProject{};
     ComponentSpec components;
     components.params = params;
     components.logic = cfg.logic;
@@ -1572,8 +1599,10 @@ json assigns_from_spec(const ComponentSpec& spec) {
         arr.push_back({{"name", "KEY"}, {"pin", c.key_pin}, {"type", "digital"},
                        {"voltage", "3.3V"}, {"load", "low"},
                        {"device_pin", "SIG"},
-                       {"desc", c.exti ? "按键（下拉，按下高电平，EXTI 上升沿）"
-                                       : "按键（下拉，按下高电平，轮询）"}});
+                       {"desc", c.logic == "key_hold"
+                                     ? "按键（下拉，按住高电平点亮 LED，松开熄灭）"
+                                     : (c.exti ? "按键（下拉，按下高电平，EXTI 上升沿）"
+                                               : "按键（下拉，按下高电平，轮询）")}});
     }
     if (c.uart) {
         arr.push_back({{"name", c.uart_inst + "_TX"}, {"pin", c.uart_tx}, {"type", "uart"},
