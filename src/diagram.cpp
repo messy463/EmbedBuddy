@@ -46,6 +46,8 @@ struct PinConn {
     std::string desc;
     std::string voltage;
     std::string type;
+    // -1 unknown, 0 active-high, 1 active-low. Set from the assign's active_low field.
+    int active_low = -1;
 };
 
 std::string upper_copy(std::string text) {
@@ -159,11 +161,122 @@ bool is_power_name(const std::string& s) {
            l == "vin" || l == "gnd" || l == "vss" || l == "ground";
 }
 
+bool is_led_name(const std::string& name) {
+    return lower_copy(name).find("led") != std::string::npos;
+}
+
+bool is_cathode_terminal(const std::string& pin) {
+    const auto u = upper_copy(pin);
+    return u == "K" || u == "C" || u == "CATHODE" || pin == "阴极";
+}
+
+bool is_anode_terminal(const std::string& pin) {
+    const auto u = upper_copy(pin);
+    return u == "A" || u == "ANODE" || pin == "+" || pin == "阳极";
+}
+
+std::string replace_literal(std::string s, const std::string& from, const std::string& to) {
+    if (from.empty()) return s;
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return s;
+}
+
+// -1 when the assign has no structured polarity flag.
+int read_active_low_flag(const json& row) {
+    if (!row.is_object() || !row.contains("active_low") || row["active_low"].is_null()) return -1;
+    const auto& v = row["active_low"];
+    if (v.is_boolean()) return v.get<bool>() ? 1 : 0;
+    if (v.is_number()) return v.get<double>() != 0.0 ? 1 : 0;
+    if (v.is_string()) {
+        const auto s = lower_copy(v.get<std::string>());
+        if (s == "1" || s == "true" || s == "yes" || s == "on") return 1;
+        if (s == "0" || s == "false" || s == "no" || s == "off") return 0;
+    }
+    return -1;
+}
+
+bool assign_is_led_signal(const json& row) {
+    if (!row.is_object() || !is_led_name(row.value("name", std::string()))) return false;
+    const auto role = row.value("device_pin", std::string());
+    const auto pin = row.value("pin", std::string());
+    const auto type = row.value("type", std::string());
+    if (type == "power" || type == "external") return false;
+    if (is_power_name(role) || is_power_name(pin)) return false;
+    return true;
+}
+
+// Structured active_low wins. PC13 is the Blue Pill onboard LED when the flag
+// is absent. Cathode terminal names and the legacy description phrases are
+// fallbacks for assigns that predate the flag.
+bool led_row_active_low(const json& row) {
+    const int flag = read_active_low_flag(row);
+    if (flag >= 0) return flag == 1;
+    if (upper_copy(row.value("pin", std::string())) == "PC13") return true;
+    if (is_cathode_terminal(row.value("device_pin", std::string()))) return true;
+    const auto desc = row.value("desc", std::string());
+    return contains_ci(desc, "低电平点亮") || contains_ci(desc, "低电平有效");
+}
+
+void normalize_led_assign(json& row) {
+    if (!assign_is_led_signal(row)) return;
+    const bool low = led_row_active_low(row);
+    row["active_low"] = low;
+    const auto role = row.value("device_pin", std::string());
+    if (low && (role.empty() || role == "-" || is_anode_terminal(role)))
+        row["device_pin"] = "K";
+    else if (!low && is_cathode_terminal(role))
+        row["device_pin"] = "A";
+    auto desc = row.value("desc", std::string());
+    if (low) {
+        if (desc.find("高电平点亮") != std::string::npos)
+            desc = replace_literal(desc, "高电平点亮", "低电平点亮");
+        if (desc.find("低电平点亮") == std::string::npos &&
+            desc.find("低电平有效") == std::string::npos) {
+            desc += desc.empty() ? "低电平点亮" : "；低电平点亮";
+        }
+    } else if (desc.find("低电平点亮") != std::string::npos ||
+               desc.find("低电平有效") != std::string::npos) {
+        desc = replace_literal(replace_literal(desc, "低电平有效", "高电平点亮"),
+                               "低电平点亮", "高电平点亮");
+    }
+    row["desc"] = desc;
+}
+
+bool led_signal_pin(const PinConn& p) {
+    if (p.type == "power" || p.type == "external") return false;
+    if (is_power_name(p.device_pin) || is_power_name(p.mcu_pin)) return false;
+    return true;
+}
+
+bool led_active_low(const Device& d) {
+    bool explicit_set = false;
+    bool explicit_low = false;
+    for (const auto& p : d.pins) {
+        if (!led_signal_pin(p)) continue;
+        if (p.active_low == 1) { explicit_set = true; explicit_low = true; }
+        else if (p.active_low == 0) explicit_set = true;
+    }
+    if (explicit_set) return explicit_low;
+    for (const auto& p : d.pins) {
+        if (!led_signal_pin(p)) continue;
+        if (upper_copy(p.mcu_pin) == "PC13" || is_cathode_terminal(p.device_pin)) return true;
+        if (contains_ci(p.desc, "低电平点亮") || contains_ci(p.desc, "低电平有效")) return true;
+    }
+    return false;
+}
+
 std::vector<Device> collect_devices(const json& assigns, const BoardInfo& board) {
     std::vector<Device> devs;
     std::map<std::string, size_t> index;
     if (!assigns.is_array()) return devs;
-    for (const auto& a : assigns) {
+    json rows = assigns;
+    for (auto& row : rows)
+        if (row.is_object()) normalize_led_assign(row);
+    for (const auto& a : rows) {
         if (!a.is_object()) continue;
         PinConn p;
         p.name = a.value("name", std::string("?"));
@@ -172,6 +285,7 @@ std::vector<Device> collect_devices(const json& assigns, const BoardInfo& board)
         p.desc = a.value("desc", std::string(""));
         p.voltage = a.value("voltage", board.voltage);
         p.type = a.value("type", std::string(""));
+        p.active_low = read_active_low_flag(a);
         if (p.device_pin.empty()) p.device_pin = "-";
         DevKind k = classify(p);
         std::string id = group_id(p, k);
@@ -220,7 +334,7 @@ std::vector<Device> collect_devices(const json& assigns, const BoardInfo& board)
         if (d.kind == DevKind::Uart || d.kind==DevKind::Analog) {
             if (!has_gnd) add_pwr("GND", "GND");
         } else if(d.kind==DevKind::Led) {
-            bool low=false;for(const auto& p:d.pins)if(contains_ci(p.desc,"低电平"))low=true;
+            const bool low = led_active_low(d);
             if(low && !has_vcc)add_pwr("VCC",d.voltage);
             if(!low && !has_gnd)add_pwr("GND","GND");
         } else {
@@ -239,14 +353,6 @@ std::vector<Device> collect_devices(const json& assigns, const BoardInfo& board)
         }
     }
     return devs;
-}
-
-bool led_active_low(const Device& d) {
-    for (const auto& p : d.pins)
-        if (contains_ci(p.desc, "低电平点亮") ||
-            contains_ci(p.desc, "低电平有效"))
-            return true;
-    return false;
 }
 
 enum class Pull { Up, Down };
@@ -665,8 +771,10 @@ json resolve_hardware_connections(const json& proposed, const json& codefiles,
             std::string desc="源码 GPIO 初始化："+unit.first;
             if(name=="buzzer")desc+="；经外部驱动级，不直接连接负载";
             if(name=="LED" && pin=="PC13")desc+="；Blue Pill板载LED假设，低电平点亮";
-            observed.push_back({{"name",name},{"pin",pin},{"device_pin",role},{"type",type},
-                {"voltage",voltage},{"load",name=="buzzer"?"high":"low"},{"desc",desc},{"source","code"}});
+            json row={{ "name",name},{"pin",pin},{"device_pin",role},{"type",type},
+                {"voltage",voltage},{"load",name=="buzzer"?"high":"low"},{"desc",desc},{"source","code"}};
+            if(name=="LED" && pin=="PC13") row["active_low"]=true;
+            observed.push_back(std::move(row));
         };
         struct Config {std::string pin,mode;};
         std::map<std::string,Config> variables;
@@ -721,6 +829,7 @@ json resolve_hardware_connections(const json& proposed, const json& codefiles,
                 actual["desc"]=text(item,"desc",text(actual,"desc"));
                 actual["voltage"]=text(item,"voltage",voltage);
                 actual["type"]=text(item,"type",text(actual,"type"));
+                if(item.contains("active_low")) actual["active_low"]=item["active_low"];
                 matched=true;break;
             }
         }
@@ -735,6 +844,7 @@ json resolve_hardware_connections(const json& proposed, const json& codefiles,
     }
     if(observed.empty() && !assigns.empty() && !units.empty())warn("源码使用库封装或动态初始化；图纸采用已分配连接，需核对驱动内部配置");
     if(assigns.empty())warn("没有可确认的静态引脚；未生成虚构的接线图，请提供明确引脚或静态GPIO配置");
+    for(auto& row:assigns) if(row.is_object()) normalize_led_assign(row);
     const auto devices=collect_devices(assigns,read_board(board));
     for(const auto& device:devices)for(const auto& pin:device.pins) {
         bool found=false;for(const auto& item:assigns)

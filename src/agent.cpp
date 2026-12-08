@@ -1200,23 +1200,26 @@ void Agent::understand(Task& task) {
     json assigns = json::array();
     auto add_assign = [&](const std::string& name, const std::string& pin,
                           const std::string& voltage, const std::string& load,
-                          const std::string& devpin, const std::string& desc) {
-        assigns.push_back({{"name", name}, {"pin", pin}, {"type", "digital"},
-                           {"voltage", voltage}, {"load", load},
-                           {"device_pin", devpin}, {"desc", desc}});
+                          const std::string& devpin, const std::string& desc,
+                          int active_low = -1) {
+        json row = {{"name", name}, {"pin", pin}, {"type", "digital"},
+                    {"voltage", voltage}, {"load", load},
+                    {"device_pin", devpin}, {"desc", desc}};
+        if (active_low >= 0) row["active_low"] = active_low == 1;
+        assigns.push_back(std::move(row));
     };
     if (task.platform == "arduino") {
-        if (has_led) add_assign("led", "D13", "5V", "low", "+", "板载 LED（高电平点亮）");
+        if (has_led) add_assign("led", "D13", "5V", "low", "+", "板载 LED（高电平点亮）", 0);
         if (has_dht) add_assign("DHT11", "D2", "5V", "low", "DATA", "DHT11 数据线（需 4.7k 上拉）");
         if (has_buzzer) add_assign("buzzer", "D3", "5V", "high", "SIG", "有源蜂鸣器（需三极管驱动）");
         if (has_key) add_assign("key", "D4", "5V", "low", "SIG", "按键（下拉，按下高电平）");
     } else if (task.platform == "esp32") {
-        if (has_led) add_assign("led", "GPIO2", "3.3V", "low", "+", "板载 LED（高电平点亮）");
+        if (has_led) add_assign("led", "GPIO2", "3.3V", "low", "+", "板载 LED（高电平点亮）", 0);
         if (has_dht) add_assign("DHT11", "GPIO4", "3.3V", "low", "DATA", "DHT11 数据线（需 4.7k 上拉）");
         if (has_buzzer) add_assign("buzzer", "GPIO5", "3.3V", "high", "SIG", "有源蜂鸣器（需三极管驱动）");
         if (has_key) add_assign("key", "GPIO18", "3.3V", "low", "SIG", "按键（下拉，按下高电平）");
     } else {
-        if (has_led) add_assign("led", "PC13", "3.3V", "low", "+", "板载 LED（低电平点亮）");
+        if (has_led) add_assign("led", "PC13", "3.3V", "low", "K", "板载 LED（低电平点亮）", 1);
         if (has_dht) add_assign("DHT11", "PB0", "3.3V", "low", "DATA", "DHT11 数据线（需 4.7k 上拉）");
         if (has_buzzer) add_assign("buzzer", "PB1", "3.3V", "high", "SIG", "有源蜂鸣器（需三极管驱动）");
         if (has_key) add_assign("key", "PB5", "3.3V", "low", "SIG", "按键（下拉，按下高电平）");

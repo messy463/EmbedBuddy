@@ -1591,9 +1591,19 @@ json assigns_from_spec(const ComponentSpec& spec) {
     json arr = json::array();
     Cfg c = resolve_cfg(spec);
     if (c.led) {
+        bool flag_present = false;
+        for (const auto& comp : spec.components)
+            if (comp.id == "gpio_out" && comp.params.is_object() && comp.params.contains("active_low"))
+                flag_present = true;
+        // Same rule as firmware: an explicit active_low flag wins; otherwise PC13
+        // is the Blue Pill onboard LED and lights on low.
+        const bool low = flag_present ? c.led_active_low : c.led_pin == "PC13";
         arr.push_back({{"name", "LED"}, {"pin", c.led_pin}, {"type", "digital"},
                        {"voltage", "3.3V"}, {"load", "low"},
-                       {"device_pin", "ANODE"}, {"desc", "LED 输出（限流电阻 220Ω~1kΩ）"}});
+                       {"active_low", low},
+                       {"device_pin", low ? "K" : "ANODE"},
+                       {"desc", std::string("LED 输出（限流电阻 220Ω~1kΩ，") +
+                                    (low ? "低电平点亮）" : "高电平点亮）")}});
     }
     if (c.key) {
         arr.push_back({{"name", "KEY"}, {"pin", c.key_pin}, {"type", "digital"},

@@ -178,8 +178,26 @@ int main() {
         auto* backend = find_platform("STM32F103C8T6");
         std::vector<PeriphIssue> issues;
         backend->assign(spec, issues);
-        check_diagrams("hold", assigns_from_spec(spec), codefiles_of(project), stm_board, "PC13");
-        check_diagrams("hold key", assigns_from_spec(spec), codefiles_of(project), stm_board, "PB5");
+        const auto led_assigns = assigns_from_spec(spec);
+        check_diagrams("hold", led_assigns, codefiles_of(project), stm_board, "PC13");
+        check_diagrams("hold key", led_assigns, codefiles_of(project), stm_board, "PB5");
+        const auto resolved = resolve_hardware_connections(led_assigns, codefiles_of(project), stm_board, json::object());
+        bool saw_pc13 = false;
+        for (const auto& a : resolved.value("assigns", json::array())) {
+            if (a.value("pin", "") != "PC13") continue;
+            const auto name = a.value("name", "");
+            if (name != "LED" && name != "led") continue;
+            saw_pc13 = true;
+            const auto desc = a.value("desc", "");
+            check(a.value("active_low", false) == true, "hold PC13 assign active_low");
+            check(a.value("device_pin", "") == "K", "hold PC13 wiring role is cathode");
+            check(desc.find("低电平点亮") != std::string::npos, "hold wiring.md text is active-low");
+            check(desc.find("高电平点亮") == std::string::npos, "hold wiring.md text is not high-active");
+        }
+        check(saw_pc13, "hold resolved a PC13 LED assign");
+        const auto circuit = generate_diagrams(resolved.value("assigns", json::array()), stm_board).second;
+        check(circuit.find("低电平点亮；K接GPIO") != std::string::npos, "hold circuit.svg draws active-low LED");
+        check(circuit.find("高电平点亮") == std::string::npos, "hold circuit.svg does not label the LED high-active");
     }
     {
         const std::string input = "按下点亮，再按熄灭";
