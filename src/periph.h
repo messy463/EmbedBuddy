@@ -132,7 +132,7 @@ GeneratedProject package_stm32_spl_sources(const std::map<std::string,std::strin
 // 从 spec JSON（spec.components/spec.logic/spec.params）还原组件组合
 ComponentSpec component_spec_from_json(const json& spec);
 
-// 组件 → 前端接线图数据（name/pin/device_pin/desc）
+// 组件 → 前端接线图数据（name/pin/device_pin/desc/active_low）
 json assigns_from_spec(const ComponentSpec& spec);
 
 // 供 /api/peripherals：某 MCU 的平台能力 + 组件库

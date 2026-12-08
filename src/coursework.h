@@ -243,17 +243,20 @@ inline json coursework_assigns(const CourseworkHit& hit) {
     const bool esp = hit.platform == "esp32";
     const std::string voltage = stm || esp ? "3.3V" : "5V";
     auto add = [&](const std::string& name, const std::string& pin, const std::string& load,
-                   const std::string& devpin, const std::string& desc) {
-        assigns.push_back({{"name", name}, {"pin", pin}, {"type", "digital"},
-                           {"voltage", voltage}, {"load", load},
-                           {"device_pin", devpin}, {"desc", desc}});
+                   const std::string& devpin, const std::string& desc, int active_low = -1) {
+        json row = {{"name", name}, {"pin", pin}, {"type", "digital"},
+                    {"voltage", voltage}, {"load", load},
+                    {"device_pin", devpin}, {"desc", desc}};
+        if (active_low >= 0) row["active_low"] = active_low == 1;
+        assigns.push_back(std::move(row));
     };
     const char* led = stm ? "PC13" : esp ? "GPIO2" : "D13";
     const char* key = stm ? "PB5" : esp ? "GPIO18" : "D4";
     const char* buz = stm ? "PB1" : esp ? "GPIO5" : "D3";
     const char* dht = stm ? "PB0" : esp ? "GPIO4" : "D2";
     if (hit.kind == CourseworkKind::KeyHold || hit.kind == CourseworkKind::KeyToggle) {
-        add("led", led, "low", "+", stm ? "板载 LED（低电平点亮）" : "板载 LED（高电平点亮）");
+        add("led", led, "low", stm ? "K" : "+",
+            stm ? "板载 LED（低电平点亮）" : "板载 LED（高电平点亮）", stm ? 1 : 0);
         add("key", key, "low", "SIG",
             hit.kind == CourseworkKind::KeyHold
                 ? "按键（下拉，按住高电平点亮，松开熄灭）"

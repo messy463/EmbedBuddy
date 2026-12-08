@@ -49,6 +49,8 @@ int main() {
               "LED 闪灯接线图含板卡/引脚/器件标签");
         check(has(c, "LED") && has(c, "D13") && has(c, "220") && has(c, "1k") && has(c, "GND"),
               "LED 闪灯电路图含引脚、限流电阻与 GND");
+        check(has(c, "高电平点亮；A经限流电阻接GPIO") && !has(c, "K接GPIO"),
+              "Arduino D13 仍为高电平点亮，阳极接 GPIO");
         check(!has(w, "{{") && !has(w, "}}") && !has(c, "{{") && !has(c, "}}"),
               "LED 闪灯 SVG 不含模板花括号");
         write_file(outdir / "led_blink" / "wiring.svg", w);
@@ -67,11 +69,13 @@ int main() {
         auto [w, c] = generate_diagrams(assigns, board_stm());
         check(!w.empty() && !c.empty(), "按键控 LED：两份 SVG 非空");
         check(has(w, "STM32F103C8T6") && has(w, "PC13") && has(w, "PA0") &&
-              has(w, "ANODE") && has(w, "SIG"),
-              "按键控 LED 接线图含 MCU 与两端引脚标签");
+              has(w, "→ K") && has(w, "SIG") && !has(w, "ANODE"),
+              "按键控 LED 接线图含 MCU 与两端引脚标签，PC13 接阴极");
         check(has(c, "LED") && has(c, "PC13") && has(c, "PA0") &&
               has(c, "下拉") && has(c, "220") && has(c, "VCC") && has(c, "GND"),
               "按键控 LED 电路图含按键下拉、限流电阻与电源");
+        check(has(c, "低电平点亮；K接GPIO") && !has(c, "高电平点亮"),
+              "PC13 电路图按低电平点亮绘制，阴极接 GPIO");
         write_file(outdir / "button_led" / "wiring.svg", w);
         write_file(outdir / "button_led" / "circuit.svg", c);
     }
@@ -122,6 +126,92 @@ int main() {
               "USART/PWM 电路图含对应标签");
         write_file(outdir / "usart_pwm" / "wiring.svg", w);
         write_file(outdir / "usart_pwm" / "circuit.svg", c);
+    }
+
+    // 6. LED 极性：结构化 active_low 决定电路，不依赖说明文字里的“低电平点亮”
+    {
+        auto circuit_of = [](const json& assigns, const json& board) {
+            return generate_diagrams(assigns, board).second;
+        };
+        auto wiring_of = [](const json& assigns, const json& board) {
+            return generate_diagrams(assigns, board).first;
+        };
+        const json pc13_unmarked = json::array({
+            {{"name", "LED"}, {"pin", "PC13"}, {"type", "digital"}, {"voltage", "3.3V"},
+             {"load", "low"}, {"device_pin", "ANODE"},
+             {"desc", "LED 输出（限流电阻 220Ω~1kΩ）"}}
+        });
+        const auto pc13 = circuit_of(pc13_unmarked, board_stm());
+        const auto pc13w = wiring_of(pc13_unmarked, board_stm());
+        check(has(pc13, "低电平点亮；K接GPIO") && has(pc13, "VCC") && !has(pc13, ">GND<") &&
+              !has(pc13, "高电平点亮"),
+              "PC13 无极性字段时电路仍为低边（VCC 经 LED，阴极接 GPIO）");
+        check(has(pc13w, "→ K") && !has(pc13w, "ANODE"),
+              "PC13 接线图把阳极标签改成阴极");
+
+        const json flagged_low = json::array({
+            {{"name", "LED"}, {"pin", "PA7"}, {"type", "digital"}, {"voltage", "3.3V"},
+             {"load", "low"}, {"device_pin", "ANODE"}, {"active_low", true},
+             {"desc", "外接 LED（高电平点亮）"}}
+        });
+        const auto low = circuit_of(flagged_low, board_stm());
+        const auto loww = wiring_of(flagged_low, board_stm());
+        check(has(low, "低电平点亮；K接GPIO") && has(low, "VCC") && !has(low, ">GND<") &&
+              !has(low, "高电平点亮"),
+              "active_low=true 覆盖说明文字，PA7 画成低电平点亮");
+        check(has(loww, "→ K") && !has(loww, "ANODE"),
+              "active_low=true 的接线图端子是阴极");
+
+        const json flagged_high = json::array({
+            {{"name", "LED"}, {"pin", "PA1"}, {"type", "digital"}, {"voltage", "3.3V"},
+             {"load", "low"}, {"device_pin", "K"}, {"active_low", false},
+             {"desc", "外接 LED（低电平点亮）"}}
+        });
+        const auto high = circuit_of(flagged_high, board_stm());
+        const auto highw = wiring_of(flagged_high, board_stm());
+        check(has(high, "高电平点亮；A经限流电阻接GPIO") && has(high, ">GND<") &&
+              !has(high, "K接GPIO"),
+              "active_low=false 的分立 LED 仍为高边，阳极接 GPIO、阴极接地");
+        check(has(highw, "→ A") && !has(highw, "→ K"),
+              "active_low=false 的接线图端子是阳极");
+
+        auto led_desc = [](const json& assigns, const std::string& pin) {
+            const auto resolved = resolve_hardware_connections(assigns, json::array(), board_stm(), json::object());
+            for (const auto& a : resolved.value("assigns", json::array())) {
+                const auto name = a.value("name", "");
+                if (a.value("pin", "") == pin &&
+                    (name == "LED" || name == "led"))
+                    return a.value("desc", "");
+            }
+            return std::string();
+        };
+        check(led_desc(pc13_unmarked, "PC13").find("低电平点亮") != std::string::npos &&
+              led_desc(pc13_unmarked, "PC13").find("高电平点亮") == std::string::npos,
+              "wiring.md 来源：PC13 说明补上低电平点亮");
+        check(led_desc(flagged_low, "PA7").find("低电平点亮") != std::string::npos &&
+              led_desc(flagged_low, "PA7").find("高电平点亮") == std::string::npos,
+              "wiring.md 来源：active_low=true 时改掉矛盾的高电平点亮");
+        check(led_desc(flagged_high, "PA1").find("高电平点亮") != std::string::npos &&
+              led_desc(flagged_high, "PA1").find("低电平点亮") == std::string::npos,
+              "wiring.md 来源：active_low=false 时改掉矛盾的低电平点亮");
+
+        const json phrase_only = json::array({
+            {{"name", "led"}, {"pin", "PB0"}, {"type", "digital"}, {"voltage", "3.3V"},
+             {"load", "low"}, {"device_pin", "+"}, {"desc", "板载 LED（低电平点亮）"}}
+        });
+        const auto phrase = circuit_of(phrase_only, board_stm());
+        check(has(phrase, "低电平点亮；K接GPIO") && !has(phrase, "高电平点亮；A经限流电阻接GPIO"),
+              "没有 active_low 字段时，说明中的低电平点亮仍然生效");
+
+        const json pc13_forced_high = json::array({
+            {{"name", "LED"}, {"pin", "PC13"}, {"type", "digital"}, {"voltage", "3.3V"},
+             {"load", "low"}, {"device_pin", "ANODE"}, {"active_low", false},
+             {"desc", "外接高边 LED"}}
+        });
+        const auto forced = circuit_of(pc13_forced_high, board_stm());
+        check(has(forced, "高电平点亮；A经限流电阻接GPIO") && has(forced, ">GND<") &&
+              !has(forced, "K接GPIO"),
+              "显式 active_low=false 优先于 PC13 板载默认");
     }
 
     std::cout << "结果：" << passed << " 通过，" << failed << " 失败\n";

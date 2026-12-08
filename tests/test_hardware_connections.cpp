@@ -76,5 +76,30 @@ void init(){GPIO_InitTypeDef g;g.GPIO_Pin=GPIO_Pin_3;GPIO_Init(PORT,&g);}
         json::array({source("main.ino","void setup(){pinMode(LED_BUILTIN,OUTPUT);}void loop(){}")}),
         {{"mcu","ATmega328P"},{"voltage","5V"}});
     assert(has(uno,"D13","A"));
-    std::cout<<"PASS empty-metadata recovery, macro aliases, comments/strings, conflict correction, all motor pins and external supply, UART crossover, I2C, Arduino, unresolved dynamic/conditional pins\n";
+    auto led=resolve_hardware_connections(json::array({
+        {{"name","LED"},{"pin","PC13"},{"device_pin","ANODE"},{"type","digital"},{"voltage","3.3V"},
+         {"desc","LED 输出（限流电阻 220Ω~1kΩ）"}}
+    }), json::array(), board);
+    assert(has(led,"PC13","K"));
+    bool pc13=false;
+    for(const auto& a:led["assigns"]) if(a.value("pin","")=="PC13" && a.value("device_pin","")=="K") {
+        assert(a.value("active_low", false)==true);
+        assert(a.value("desc","").find("低电平点亮")!=std::string::npos);
+        assert(a.value("desc","").find("高电平点亮")==std::string::npos);
+        pc13=true;
+    }
+    assert(pc13);
+    auto led_svg=generate_diagrams(led["assigns"], board);
+    assert(led_svg.second.find("低电平点亮；K接GPIO")!=std::string::npos);
+    assert(led_svg.second.find("高电平点亮")==std::string::npos);
+    assert(led_svg.second.find(">GND<")==std::string::npos);
+    auto high=resolve_hardware_connections(json::array({
+        {{"name","LED"},{"pin","PA1"},{"device_pin","ANODE"},{"type","digital"},{"voltage","3.3V"},
+         {"active_low", false},{"desc","外接 LED（高电平点亮）"}}
+    }), json::array(), board);
+    assert(has(high,"PA1","ANODE"));
+    auto high_svg=generate_diagrams(high["assigns"], board);
+    assert(high_svg.second.find("高电平点亮；A经限流电阻接GPIO")!=std::string::npos);
+    assert(high_svg.second.find("K接GPIO")==std::string::npos);
+    std::cout<<"PASS empty-metadata recovery, macro aliases, comments/strings, conflict correction, all motor pins and external supply, UART crossover, I2C, Arduino, unresolved dynamic/conditional pins, PC13 active-low circuit\n";
 }
