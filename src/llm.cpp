@@ -17,6 +17,7 @@ namespace mwb {
 
 namespace {
 thread_local json request_error = json::object();
+thread_local std::string truncated_content = std::string();
 thread_local std::weak_ptr<std::atomic<bool>> cancellation;
 
 // ---------- URL 解析 ----------
@@ -292,11 +293,13 @@ std::optional<std::string> LlmClient::chat_raw(const std::string& system, const 
 }
 
 json LlmClient::last_error() { return request_error; }
+std::string LlmClient::last_truncated_content() { return truncated_content; }
 void LlmClient::set_cancellation(const std::shared_ptr<std::atomic<bool>>& flag) { cancellation=flag; }
 
 std::optional<std::string> LlmClient::request_text(const std::string& system, const std::string& user,
                                                 int max_tokens, bool json_object, int timeout_ms) {
     request_error=json::object();
+    truncated_content.clear();
     json cfg = load_config();
     const json& llm = cfg["llm"];
     // 用户自带 Key 时，即使服务端没配 config 也允许调用
@@ -324,9 +327,18 @@ std::optional<std::string> LlmClient::request_text(const std::string& system, co
     if (json_object && base.find("deepseek.com")!=std::string::npos)
         body["response_format"]={{"type","json_object"}};
 
-    std::string resp = http_post(url, body.dump(), key, timeout_ms);
-    if (!request_error.empty()) return std::nullopt;
-    if (resp.empty()) { request_error={{"kind","empty"},{"message","模型服务返回空响应"}}; return std::nullopt; }
+    std::string resp;
+    for (int attempt=0; attempt<3; ++attempt) {
+        resp = http_post(url, body.dump(), key, timeout_ms);
+        const std::string kind = request_error.empty() ? std::string() : request_error.value("kind","");
+        if (kind.empty() && !resp.empty()) break;
+        const bool transient = kind=="network" || kind=="empty" || (kind.empty() && resp.empty());
+        if (!transient || attempt==2) {
+            if (kind.empty()) request_error={{"kind","empty"},{"message","模型服务返回空响应"}};
+            return std::nullopt;
+        }
+        Sleep(400 * (attempt + 1));  // transient connection failure: retry briefly
+    }
     json j;
     try { j = json::parse(resp); } catch (...) { request_error={{"kind","response_json"},{"message","模型服务响应不是有效JSON"}}; return std::nullopt; }
     if (j.contains("error")) { request_error={{"kind","provider"},{"message","模型服务报告错误，请检查模型、鉴权或账户状态"}}; return std::nullopt; }
@@ -336,12 +348,16 @@ std::optional<std::string> LlmClient::request_text(const std::string& system, co
     const auto& choice=j["choices"][0];
     const auto reason=choice.contains("finish_reason") && choice["finish_reason"].is_string()
         ? choice["finish_reason"].get<std::string>() : std::string();
-    if (reason=="length") { request_error={{"kind","truncated"},{"message","模型输出达到长度上限，内容已截断"}}; return std::nullopt; }
-    if (!j["choices"][0].contains("message") ||
+    if (!j["choices"][0].contains("message") || !j["choices"][0]["message"].is_object() ||
         !j["choices"][0]["message"].contains("content") || !j["choices"][0]["message"]["content"].is_string()) {
         request_error={{"kind","protocol"},{"message","模型没有返回文本content"}}; return std::nullopt;
     }
     auto content=j["choices"][0]["message"]["content"].get<std::string>();
+    if (reason=="length") {
+        // Keep the partial body so the caller can ask the model to continue where it stopped.
+        truncated_content=content;
+        request_error={{"kind","truncated"},{"message","模型输出达到长度上限，内容已截断"}}; return std::nullopt;
+    }
     if (content.find_first_not_of(" \t\r\n")==std::string::npos) {
         request_error={{"kind","empty"},{"message","模型返回空内容"}}; return std::nullopt;
     }
@@ -780,6 +796,19 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
         "有retry_feedback或spec.validation_feedback时必须纠正指出的问题，再返回完整规划。"
         "STM32平台使用SPL标准库，系统已提供provided_headers及board.c/mwb_config.h/stm32f10x_conf.h、"
         "Keil/CMSIS/SPL接入脚本；请勿规划这些文件或重复定义板级时钟/滴答。使用Core/Src/main.c调用Board_Init及业务模块。"
+        "STM32硬件规则：用硬件I2C时等待ADDR必须调用I2C_CheckEvent（不能只用I2C_GetFlagStatus，它不会清ADDR）；"
+        "用ADC时必须先RCC_ADCCLKConfig分频使ADCCLK≤14MHz（如RCC_PCLK2_Div6）；用软件I2C则自行实现SCL/SDA时序，选择在README说明。"
+        "使用任何GPIOx/外设前必须先使能对应RCC时钟；TIM3默认映射为CH1=PA6、CH2=PA7、CH3=PB0、CH4=PB1，输入捕获通道必须与引脚一致；"
+        "SSD1306用页地址命令(0xB0/0x00/0x10)时初始化须设页寻址(0x20,0x02)，用水平寻址(0x20,0x00)时须用0x21/0x22设窗口，不能混用；"
+        "ULN2003的IN1~IN4接MCU GPIO、OUT1~OUT4接电机四相，不要写反。"
+        "其他硬性规则：SSD1306字符显示必须内置5x7/6x8字库点阵表，不能把ASCII编号写入显存；"
+        "BMP280温度补偿严格采用Bosch官方整数公式（var1=(((adc_T>>3)-(dig_T1<<1))*dig_T2)>>11；"
+        "var2=((((adc_T>>4)-dig_T1)*((adc_T>>4)-dig_T1))>>12)*dig_T3>>14；T=(t_fine*5+128)>>8），不要改写缩放；"
+        "TIM_Period/TIM_Prescaler/比较值都是16位，不得超过65535；"
+        "ADC校准用ADC_GetResetCalibrationStatus()/ADC_GetCalibrationStatus()等待，不要用不存在的ADC_FLAG_RSTCAL/CAL或等EOC；"
+        "SPI1默认引脚PA5/PA6/PA7，用PB3/PB4/PB5必须先GPIO_PinRemapConfig(GPIO_Remap_SPI1, ENABLE)并关闭JTAG；"
+        "硬件I2C的BUSY标志空闲时为RESET，等待BUSY要用==SET而不是==RESET；"
+        "RC522寻卡REQA/WUPA必须是7位短帧（TxLastBits=7），防冲突帧带BCC校验，不要漏判TimerIRq。"
         "Arduino平台使用Arduino API与一个.ino入口(setup/loop)，独立.h/.cpp驱动，不使用STM32板级API。";
     auto plan=ask(manifest_prompt,ctx,4096);
     if (!plan) { progress("failed","",0,0); return std::nullopt; }
@@ -843,7 +872,19 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
                 "不要凭空使用NVIC_InitStruct等不存在的SPL函数。board.h中的Board_Init/Board_GetMs/Board_DelayMs/Board_DelayUs/Error_Handler由系统提供，"
                 "#if/#elif只允许纯整数条件，不能比较TIM3/GPIOA等外设指针或TIM_Channel_1等含类型转换的SPL常量；使用整数选择宏或普通C条件。"
                 "无需重复定义。驱动需要有超时和错误处理，应用必须调用驱动。Markdown文件输出纯Markdown正文。"
-                "每个静态辅助函数都应有实际调用方，不生成未使用的兼容函数。"
+                "每个静态辅助函数都应有实际调用方，不生成未使用的兼容函数，不保留未使用的占位标签或 goto。"
+                "STM32硬件规则：用硬件I2C时等待ADDR必须调用I2C_CheckEvent（它读SR1后再读SR2来清ADDR；I2C_GetFlagStatus不会清ADDR）；"
+                "用ADC时必须调用RCC_ADCCLKConfig把ADCCLK分频到≤14MHz（如RCC_PCLK2_Div6）；用软件I2C则自行实现SCL/SDA时序。"
+                "任何GPIOx/外设使用前必须先使能对应RCC时钟；TIM3默认映射CH1=PA6、CH2=PA7、CH3=PB0、CH4=PB1，捕获/比较大通道必须与引脚一致；"
+                "SSD1306页地址命令(0xB0/0x00/0x10)与水平寻址(0x20,0x00)不能混用；ULN2003的IN1~IN4接MCU GPIO、OUT1~OUT4接电机四相。"
+                "其他硬性规则：SSD1306字符显示必须内置5x7/6x8字库点阵表，不能把ASCII编号写入显存；"
+                "BMP280温度补偿严格采用Bosch官方整数公式（var1=(((adc_T>>3)-(dig_T1<<1))*dig_T2)>>11；"
+                "var2=((((adc_T>>4)-dig_T1)*((adc_T>>4)-dig_T1))>>12)*dig_T3>>14；T=(t_fine*5+128)>>8），不要改写缩放；"
+                "TIM_Period/TIM_Prescaler/比较值都是16位，不得超过65535；"
+                "ADC校准用ADC_GetResetCalibrationStatus()/ADC_GetCalibrationStatus()等待，不要用不存在的ADC_FLAG_RSTCAL/CAL或等EOC；"
+                "SPI1默认引脚PA5/PA6/PA7，用PB3/PB4/PB5必须先GPIO_PinRemapConfig(GPIO_Remap_SPI1, ENABLE)并关闭JTAG；"
+                "硬件I2C的BUSY标志空闲时为RESET，等待BUSY要用==SET而不是==RESET；"
+                "RC522寻卡REQA/WUPA必须是7位短帧（TxLastBits=7），防冲突帧带BCC校验，不要漏判TimerIRq。"
                 "Arduino平台使用Arduino API，.ino提供setup/loop，不使用STM32板级函数。"
                 "如果存在retry_feedback，按反馈修复当前文件并输出完整正文，保持已确定的接口。",
                 input.dump(2),attempt==0 ? 4096 : 8192,false,120000);
@@ -876,6 +917,73 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
             input["retry_feedback"]=request_error.value("message","请返回当前文件的完整正文");
             if (status==429 || status>=500 || request_error.value("kind","")=="network" || request_error.value("kind","")=="timeout")
                 Sleep(500);
+        }
+        if (!body && request_error.value("kind","")=="truncated") {
+            // The provider hit max_tokens. Ask it to continue from the cut-off point
+            // instead of re-generating the whole file (which truncates again for large files).
+            std::string combined=LlmClient::last_truncated_content();
+            auto utf8_tail=[](const std::string& s,size_t max_bytes) {
+                if (s.size()<=max_bytes) return s;
+                size_t start=s.size()-max_bytes;
+                while (start<s.size() && (static_cast<unsigned char>(s[start])&0xC0U)==0x80U) ++start;
+                return s.substr(start);
+            };
+            auto strip_continuation_fence=[](std::string s) {
+                const std::string fence(3,static_cast<char>(96));
+                const auto first=s.find_first_not_of(" \t\r\n");
+                if (first!=std::string::npos && s.compare(first,3,fence)==0) {
+                    const auto nl=s.find('\n',first);
+                    if (nl!=std::string::npos) s.erase(0,nl+1);
+                }
+                const auto last=s.rfind(fence);
+                if (last!=std::string::npos && s.find_first_not_of(" \t\r\n",last+3)==std::string::npos)
+                    s.erase(last);
+                return s;
+            };
+            const std::string continue_sys=
+                "你是嵌入式多文件工程开发助手。上一次输出在写当前文件时因长度上限被截断。"
+                "本轮只输出 current_file 指定文件从截断处开始的剩余内容：不要重复任何已经输出的内容，"
+                "不要重写文件开头，不要输出解释，不要输出```代码块标记。保持已输出部分的接口、命名和风格一致。"
+                "STM32 使用 SPL 标准库；Arduino 使用 Arduino API；Markdown 直接输出正文。";
+            for (int extra=0; extra<3 && !combined.empty() && combined.size()<=64*1024; ++extra) {
+                const auto flag=cancellation.lock();
+                if (flag && flag->load()) { request_error={{"kind","cancelled"},{"message","用户已取消生成"}}; break; }
+                json cinput=ctx;
+                cinput["module_plan"]=*plan;
+                cinput["current_file"]=file;
+                cinput["generated_headers"]=headers;
+                cinput["previous_file"]=utf8_tail(combined,12000);
+                cinput["continuation_note"]="上一次输出被截断。请紧接 previous_file 的最后一行继续输出剩余内容，只输出剩余部分。";
+                auto more=request_text(continue_sys, cinput.dump(2), 4096, false, 120000);
+                std::string piece;
+                bool was_truncated=false;
+                if (more) piece=*more;
+                else if (request_error.value("kind","")=="truncated") {
+                    piece=LlmClient::last_truncated_content(); was_truncated=true;
+                } else break;
+                piece=strip_continuation_fence(piece);
+                if (piece.empty()) break;
+                const size_t head_pos=combined.find_first_not_of(" \r\n\t");
+                const std::string head=head_pos==std::string::npos ? std::string()
+                    : combined.substr(head_pos,std::min<size_t>(40,combined.size()-head_pos));
+                if (head.size()>=16 && piece.size()>combined.size()/2 && piece.find(head)!=std::string::npos)
+                    combined=piece;  // provider restarted the whole file instead of continuing
+                else
+                    combined+=piece;
+                if (combined.size()>64*1024) break;
+                if (generation_body_error(path,combined,stm32,headers).empty()) { body=combined; break; }
+                if (!was_truncated && request_error.value("kind","")=="truncated") break;
+            }
+            if (body) {
+                request_error=json::object();
+            } else if (!combined.empty() && combined.size()<=64*1024) {
+                const std::string cont_error=generation_body_error(path,combined,stm32,headers);
+                if (cont_error.empty()) { body=combined; request_error=json::object(); }
+                else request_error={{"kind","truncated"},{"file",path},
+                    {"message","模型输出达到长度上限，续写后仍不完整："+cont_error}};
+            } else {
+                request_error={{"kind","truncated"},{"file",path},{"message","模型输出达到长度上限，内容已截断"}};
+            }
         }
         if (!body) {
             if (request_error.empty()) request_error={{"kind","file_protocol"},{"message","当前文件缺少完整正文"}};

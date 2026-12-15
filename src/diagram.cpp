@@ -105,6 +105,13 @@ BoardInfo read_board(const json& board) {
     return b;
 }
 
+// True only for a standalone "led" word/token (led, led1, led_red, status_led).
+// Substring matching would misclassify "oled"/"oled_ssd1306" as an LED.
+bool is_led_name(const std::string& name) {
+    const std::string l = lower_copy(name);
+    return std::regex_search(l, std::regex(R"((^|[^a-z0-9])led[0-9]*([^a-z0-9]|$))"));
+}
+
 DevKind classify(const PinConn& p) {
     std::string n = lower_copy(p.name);
     std::string t = lower_copy(p.type);
@@ -113,7 +120,7 @@ DevKind classify(const PinConn& p) {
     if (n.find("dht") != std::string::npos) return DevKind::Dht11;
     if (n.find("buzzer") != std::string::npos || d.find("蜂鸣") != std::string::npos)
         return DevKind::Buzzer;
-    if (n.find("led") != std::string::npos) return DevKind::Led;
+    if (is_led_name(n)) return DevKind::Led;
     if (n.find("key") != std::string::npos || n.find("button") != std::string::npos ||
         n.find("btn") != std::string::npos || d.find("按键") != std::string::npos)
         return DevKind::Button;
@@ -159,10 +166,6 @@ bool is_power_name(const std::string& s) {
     std::string l = lower_copy(s);
     return l == "vcc" || l == "vdd" || l == "5v" || l == "3.3v" || l == "3v3" ||
            l == "vin" || l == "gnd" || l == "vss" || l == "ground";
-}
-
-bool is_led_name(const std::string& name) {
-    return lower_copy(name).find("led") != std::string::npos;
 }
 
 bool is_cathode_terminal(const std::string& pin) {
@@ -703,6 +706,25 @@ json resolve_hardware_connections(const json& proposed, const json& codefiles,
     auto text=[](const json& j,const char* key,const std::string& fallback=std::string()) {
         return j.contains(key) && j[key].is_string()?j[key].get<std::string>():fallback;
     };
+    // A non-ground power terminal must not be reported as 0V; the plan may leave it blank/0.
+    auto sane_voltage=[&](const std::string& terminal, std::string v) {
+        const std::string t=lower_copy(terminal);
+        const std::string lv=lower_copy(v);
+        if(t.find("gnd")!=std::string::npos || t=="vss" || t=="ground") return std::string("0V");
+        if(lv=="0v" || lv=="0" || lv.empty()) return voltage;
+        return v;
+    };
+    // Classify a power terminal by meaning so "VCC（红）" and "VCC" / "GND（棕/黑）" and "GND" are treated as the same terminal.
+    auto terminal_class=[](const std::string& t) {
+        const std::string l=lower_copy(t);
+        if(l.find("gnd")!=std::string::npos || l.find("vss")!=std::string::npos ||
+           l.find("ground")!=std::string::npos || l.find("地")!=std::string::npos) return std::string("gnd");
+        if(l.find("vcc")!=std::string::npos || l.find("vdd")!=std::string::npos ||
+           l.find("3v3")!=std::string::npos || l.find("3.3v")!=std::string::npos ||
+           l.find("5v")!=std::string::npos || l.find("vin")!=std::string::npos ||
+           l.find("com")!=std::string::npos || l.find("vm")!=std::string::npos) return std::string("vcc");
+        return std::string();
+    };
     for (const auto& unit:units) {
         if (std::regex_search(unit.first,std::regex("\\.(h|hpp)$",std::regex::icase)))continue;
         auto macros=shared;
@@ -747,7 +769,8 @@ json resolve_hardware_connections(const json& proposed, const json& codefiles,
                 name="buzzer";role="SIG";
                 if(unit.second.find("TIM_OC")!=std::string::npos || unit.second.find("tone(")!=std::string::npos)type="pwm";
             } else if(base.find("dht")!=std::string::npos) {name=base.find("22")!=std::string::npos?"DHT22":"DHT11";role="DATA";}
-            else if(base.find("led")!=std::string::npos) {name="LED";role=pin=="PC13"?"K":"A";}
+            else if(base.find("oled")!=std::string::npos || base.find("ssd1306")!=std::string::npos) {name="OLED";}
+            else if(is_led_name(base)) {name="LED";role=pin=="PC13"?"K":"A";}
             else if(base.find("tb6612")!=std::string::npos)name="TB6612FNG";
             else if(base.find("i2c")!=std::string::npos) {
                 type="i2c";
@@ -812,33 +835,111 @@ json resolve_hardware_connections(const json& proposed, const json& codefiles,
                 add(value,(*it)[1].str(),(*it)[2].str());
             }
         }
+        // Helper-style pin configuration: e.g. KEY_INC_GPIO_PORT=GPIOB + KEY_INC_GPIO_PIN=GPIO_Pin_12 passed to Key_ConfigPin().
+        for (const auto& kv : definitions) {
+            const std::string& port_macro=kv.first;
+            if (port_macro.size()<=5 || port_macro.compare(port_macro.size()-5,5,"_PORT")!=0) continue;
+            const std::string pin_macro=port_macro.substr(0,port_macro.size()-5)+"_PIN";
+            const auto pit=definitions.find(pin_macro);
+            if (pit==definitions.end() || kv.second.size()!=1 || pit->second.size()!=1) continue;
+            const std::string port_expr=expand(*kv.second.begin());
+            const std::string pin_expr=expand(*pit->second.begin());
+            std::smatch pm, nm;
+            if (!std::regex_match(port_expr,pm,std::regex(R"(\s*GPIO([A-G])\s*)"))) continue;
+            const std::regex pin_re(R"(\bGPIO_(?:Pin|PIN)_([0-9]+)\b)");
+            if (!std::regex_search(pin_expr,nm,pin_re)) continue;
+            const int num=std::stoi(nm[1].str());
+            if (num<0 || num>15) continue;
+            if (unit.second.find(port_macro)==std::string::npos || unit.second.find(pin_macro)==std::string::npos) continue;
+            add("P"+pm[1].str()+std::to_string(num), pin_macro, "");
+        }
+    }
+    auto name_alias=[](const std::string& a,const std::string& b) {
+        auto norm=[](const std::string& s) {
+            std::string out;
+            for (char c : s) if (std::isalnum(static_cast<unsigned char>(c))) out+=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return out;
+        };
+        const std::string na=norm(a), nb=norm(b);
+        if (na.empty() || nb.empty()) return false;
+        if (na==nb) return true;
+        const std::string& shorter=na.size()<nb.size()?na:nb;
+        const std::string& longer=na.size()<nb.size()?nb:na;
+        return shorter.size()>=4 && longer.rfind(shorter,0)==0;
+    };
+    // I2C devices can share the same bus pins (e.g. MPU6050 + SSD1306 on PB6/PB7).
+    // Record which device names the plan expects on each pin/role so a shared pin does not overwrite the first device.
+    std::map<std::string,std::set<std::string>> planned_bus_names;
+    if(proposed.is_array()) for(const auto& item:proposed) {
+        if(!item.is_object())continue;
+        const std::string it_type=lower_copy(text(item,"type"));
+        if(it_type!="i2c")continue;
+        const auto it_pin=upper_copy(text(item,"pin")), it_role=upper_copy(text(item,"device_pin"));
+        planned_bus_names[it_pin+"|"+it_role].insert(lower_copy(text(item,"name")));
     }
     json assigns=observed;
     if(proposed.is_array())for(const auto& item:proposed) {
         if(!item.is_object())continue;
         const auto pin=upper_copy(text(item,"pin")), name=text(item,"name"), role=text(item,"device_pin");
-        if(name.empty() || role.empty() || !std::regex_match(pin,std::regex(R"(P[A-G](?:1[0-5]|[0-9])|[DA][0-9]{1,2}|GPIO[0-9]{1,2}|3\.3V|5V|GND|VCC|VM_EXT|MOTOR_[AB][12])")))continue;
-        bool conflict=false, matched=false;
+        if(name.empty() || role.empty() || !std::regex_match(pin,std::regex(R"(P[A-G](?:1[0-5]|[0-9])|[DA][0-9]{1,2}|GPIO[0-9]{1,2}|3\.3V|3V3|5V|GND|VCC|VM_EXT|MOTOR_[AB][12])")))continue;
+        const bool bus_item=lower_copy(text(item,"type"))=="i2c";
+        bool already=false;
+        for(const auto& actual:assigns)
+            if(lower_copy(text(actual,"name"))==lower_copy(name) && text(actual,"pin")==pin &&
+               lower_copy(text(actual,"device_pin"))==lower_copy(role)) { already=true; break; }
+        if(already)continue;
+        bool conflict=false, matched=false, shared_bus=false;
         for(auto& actual:assigns) {
             const bool same_device=lower_copy(text(actual,"name"))==lower_copy(name);
             if(same_device && text(actual,"device_pin")==role && text(actual,"pin")!=pin) {
                 warn(name+" "+role+"规划引脚"+pin+"与源码"+text(actual,"pin")+"不一致，图纸采用源码引脚");conflict=true;break;
             }
-            if(text(actual,"pin")==pin && (same_device || text(actual,"device_pin").rfind("SIG_",0)==0)) {
-                actual["name"]=name;actual["device_pin"]=role;
+            const bool role_matches = lower_copy(text(actual,"device_pin"))==lower_copy(role);
+            if (text(actual,"pin")==pin && role_matches && !same_device && bus_item) {
+                const auto pn=planned_bus_names.find(pin+"|"+upper_copy(role));
+                if (pn!=planned_bus_names.end() && pn->second.count(lower_copy(text(actual,"name")))) {
+                    shared_bus=true; continue;  // keep the other bus device and add this one as a separate row
+                }
+            }
+            const bool analog_pair = text(actual,"type")=="analog" && text(item,"type")=="analog";
+            if(text(actual,"pin")==pin && analog_pair && !same_device) {
+                // ADC/analog source: the plan gives the source a descriptive name; keep the code-derived terminal.
+                actual["name"]=name;
                 actual["desc"]=text(item,"desc",text(actual,"desc"));
-                actual["voltage"]=text(item,"voltage",voltage);
+                actual["voltage"]=sane_voltage(pin,text(item,"voltage",voltage));
+                matched=true;break;
+            }
+            if(text(actual,"pin")==pin && (same_device || role_matches || text(actual,"device_pin").rfind("SIG_",0)==0)) {
+                const std::string observed_name=lower_copy(text(actual,"name"));
+                const std::string proposed_name=lower_copy(name);
+                // Keep the code-derived device name when the plan only appends a signal suffix to a peripheral instance name
+                // (USART1 vs USART1_TX); filename-derived generic names (key vs KEY_INC) should adopt the plan's device name.
+                const bool interface_instance=std::regex_match(observed_name,std::regex("(?:usart|uart|i2c|spi|tim|timer|adc)[0-9]*"));
+                const bool suffix_only=!same_device && interface_instance && proposed_name.rfind(observed_name+"_",0)==0;
+                if(same_device || !suffix_only) actual["name"]=name;
+                actual["device_pin"]=role;
+                actual["desc"]=text(item,"desc",text(actual,"desc"));
+                actual["voltage"]=sane_voltage(pin,text(item,"voltage",voltage));
                 actual["type"]=text(item,"type",text(actual,"type"));
                 if(item.contains("active_low")) actual["active_low"]=item["active_low"];
                 matched=true;break;
             }
         }
         if(conflict || matched)continue;
-        if(observed.empty() || is_power_name(pin) || pin=="VM_EXT" || pin.rfind("MOTOR_",0)==0) {
-            auto value=item;value["pin"]=pin;value["source"]="assigned";
+        if(shared_bus || observed.empty() || is_power_name(pin) || pin=="VM_EXT" || pin.rfind("MOTOR_",0)==0) {
+            std::string row_name=name;
+            if (!shared_bus && (is_power_name(pin) || pin=="VM_EXT" || pin.rfind("MOTOR_",0)==0)) {
+                // Power rows of the same device sometimes use a different spelling (OLED vs OLED_SSD1306).
+                for (const auto& actual:assigns) {
+                    const std::string an=text(actual,"name");
+                    if (an!=name && name_alias(an,name)) { row_name=an; break; }
+                }
+            }
+            auto value=item;value["name"]=row_name;value["pin"]=pin;value["source"]="assigned";
             if(!value.contains("type") || !value["type"].is_string())value["type"]="digital";
             if(!value.contains("desc") || !value["desc"].is_string())value["desc"]="已分配连接";
             if(!value.contains("voltage") || !value["voltage"].is_string())value["voltage"]=voltage;
+            else value["voltage"]=sane_voltage(pin, value["voltage"].get<std::string>());
             assigns.push_back(value);
         } else warn("规划连接未在静态 GPIO 初始化中确认："+name+" "+role+"="+pin+"，未擅自绘制");
     }
@@ -847,10 +948,18 @@ json resolve_hardware_connections(const json& proposed, const json& codefiles,
     for(auto& row:assigns) if(row.is_object()) normalize_led_assign(row);
     const auto devices=collect_devices(assigns,read_board(board));
     for(const auto& device:devices)for(const auto& pin:device.pins) {
-        bool found=false;for(const auto& item:assigns)
-            if(text(item,"name")==pin.name && text(item,"device_pin")==pin.device_pin && text(item,"pin")==pin.mcu_pin)found=true;
+        bool found=false;
+        for(const auto& item:assigns) {
+            if(text(item,"name")!=pin.name) continue;
+            if(text(item,"device_pin")==pin.device_pin && text(item,"pin")==pin.mcu_pin) { found=true; break; }
+            // Do not append a conflicting reference row when this device already has the same power terminal (VCC/GND).
+            if(text(item,"type")=="power" && pin.type=="power") {
+                const std::string have_pin_class=terminal_class(text(item,"device_pin"));
+                if(!have_pin_class.empty() && have_pin_class==terminal_class(pin.device_pin)) { found=true; break; }
+            }
+        }
         if(!found)assigns.push_back({{"name",pin.name},{"pin",pin.mcu_pin},{"device_pin",pin.device_pin},
-            {"type",pin.type},{"voltage",pin.voltage},{"load","low"},{"desc",pin.desc+"（参考连接，核对模块额定值）"},{"source","reference"}});
+            {"type",pin.type},{"voltage",sane_voltage(pin.mcu_pin,pin.voltage)},{"load","low"},{"desc",pin.desc+"（参考连接，核对模块额定值）"},{"source","reference"}});
     }
     return {{"assigns",assigns},{"warnings",warnings},{"source",observed.empty()?"assigned":"code"}};
 }

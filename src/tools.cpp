@@ -655,6 +655,112 @@ private:
         if (platform=="stm32" && spec.value("mode","")=="custom" && !generated.count("README.md"))
             return reject("定制工程缺少README接线、依赖和使用说明");
         if (platform=="stm32") generated=package_stm32_spl_sources(generated).files;
+        if (platform=="stm32") {
+            // Deterministic SSD1306 addressing fix, line-scoped so font/bitmap rows are never touched.
+            const std::regex addr_pair("0x20[uU]?\\s*,\\s*0x00[uU]?\\b");
+            for (auto& kv : generated) {
+                if (!std::regex_search(kv.first,std::regex("\\.(c|h|cpp|hpp|ino)$",std::regex::icase))) continue;
+                std::string& text=kv.second;
+                const bool page_cmd = text.find("0xB0")!=std::string::npos || text.find("0xb0")!=std::string::npos;
+                const bool oled_init = text.find("0xAE")!=std::string::npos || text.find("0xae")!=std::string::npos ||
+                                       text.find("0xAF")!=std::string::npos || text.find("0xaf")!=std::string::npos;
+                if (!page_cmd || !oled_init) continue;
+                std::string out;
+                size_t pos=0;
+                while (pos<=text.size()) {
+                    const size_t nl=text.find('\n',pos);
+                    const std::string line=text.substr(pos,nl==std::string::npos?std::string::npos:nl-pos);
+                    const size_t first=line.find_first_not_of(" \t\r");
+                    const bool brace_row=first!=std::string::npos && line[first]=='{';
+                    out += (brace_row ? line : std::regex_replace(line,addr_pair,std::string("0x20, 0x02")));
+                    if (nl==std::string::npos) break;
+                    out.push_back('\n'); pos=nl+1;
+                }
+                text=out;
+            }
+        }
+        if (platform=="stm32" && spec.value("mode","")=="custom") {
+            auto has_in_sources=[&](const std::string& needle) {
+                for (const auto& kv : generated) {
+                    if (!std::regex_search(kv.first,std::regex("\\.(c|h|cpp|hpp|ino)$",std::regex::icase))) continue;
+                    if (kv.second.find(needle)!=std::string::npos) return true;
+                }
+                return false;
+            };
+            auto regex_in_sources=[&](const std::regex& re) {
+                for (const auto& kv : generated) {
+                    if (!std::regex_search(kv.first,std::regex("\\.(c|h|cpp|hpp|ino)$",std::regex::icase))) continue;
+                    if (std::regex_search(kv.second,re)) return true;
+                }
+                return false;
+            };
+            auto token_in_sources=[&](const std::string& tok) {
+                return regex_in_sources(std::regex("\\b"+tok+"\\b"));
+            };
+            if (has_in_sources("I2C_Send7bitAddress") && !has_in_sources("I2C_CheckEvent"))
+                return reject("硬件 I2C 等待 ADDR 后必须用 I2C_CheckEvent 清除 ADDR（它依次读 SR1/SR2；I2C_GetFlagStatus 不会清除 ADDR），否则发地址后 SCL 一直被拉低、传输必超时。请修正硬件 I2C 流程，或改用软件 I2C 实现");
+            if ((has_in_sources("ADC_Cmd") || has_in_sources("ADC_Init(")) && !has_in_sources("RCC_ADCCLKConfig"))
+                return reject("使用 ADC 时必须调用 RCC_ADCCLKConfig 把 ADCCLK 分频到 STM32F103 允许的 ≤14MHz（例如 RCC_ADCCLKConfig(RCC_PCLK2_Div6)），否则 RCC_DeInit 后默认 36MHz 超规格。请补充分频配置");
+            for (char port : {'A','B','C','D','E','F','G'}) {
+                const std::string gpio=std::string("GPIO")+port;
+                if (token_in_sources(gpio) && !has_in_sources("RCC_APB2Periph_"+gpio))
+                    return reject("源码使用了 "+gpio+" 但整个工程都没有使能它的时钟：请在使用前调用 RCC_APB2PeriphClockCmd(RCC_APB2Periph_"+gpio+", ENABLE)（在配置 GPIO 的函数开头开启）");
+            }
+            // TIM registers are 16-bit: an ARR/period macro above 65535 silently truncates (e.g. 71999 -> 6463).
+            for (const auto& kv : generated) {
+                if (!std::regex_search(kv.first,std::regex("\\.(c|h|cpp|hpp)$",std::regex::icase))) continue;
+                const std::regex arr_def("#\\s*define\\s+[A-Za-z0-9_]*(?:ARR|PERIOD)[A-Za-z0-9_]*\\s+([0-9]+)[uU]?\\b");
+                for (std::sregex_iterator it(kv.second.begin(),kv.second.end(),arr_def),end; it!=end; ++it) {
+                    long long val=0;
+                    try { val=std::stoll((*it)[1].str()); } catch (...) { continue; }
+                    if (val>65535)
+                        return reject("定时器周期/预分频寄存器是 16 位：源码中 "+(*it)[0].str()+" 超过 65535 会被静默截断（如 71999 变成 6463），PWM 频率与占空比会错乱。请改用合法组合（例如 1kHz: PSC=71, ARR=999）并同步比较值换算");
+                }
+            }
+            if (has_in_sources("ADC_ResetCalibration") &&
+                !(has_in_sources("ADC_GetResetCalibrationStatus") && has_in_sources("ADC_GetCalibrationStatus")))
+                return reject("ADC 校准状态必须用 ADC_GetResetCalibrationStatus() 与 ADC_GetCalibrationStatus() 等待；SPL 没有 ADC_FLAG_RSTCAL/ADC_FLAG_CAL，ADC_FLAG_EOC 也不代表校准完成。请修正校准等待逻辑");
+            if (has_in_sources("SPI_Init(") && token_in_sources("SPI1") &&
+                token_in_sources("GPIO_Pin_3") && token_in_sources("GPIO_Pin_4") && token_in_sources("GPIO_Pin_5") &&
+                !has_in_sources("GPIO_Remap_SPI1"))
+                return reject("使用 SPI1 的 PB3/PB4/PB5 引脚必须先调用 GPIO_PinRemapConfig(GPIO_Remap_SPI1, ENABLE) 并关闭 JTAG（board.c 已关闭 JTAG）；当前未开启 SPI1 重映射，SPI 引脚不会有输出。请补上重映射，或改用默认 SPI1 引脚 PA5/PA6/PA7");
+            if ((has_in_sources("SSD1306") || has_in_sources("ssd1306")) &&
+                (has_in_sources("DrawString") || has_in_sources("DrawChar")) &&
+                !regex_in_sources(std::regex("(font|Font|FONT)[A-Za-z0-9_]*\\s*\\[|\\[\\s*95\\s*\\]")))
+                return reject("OLED 字符显示必须包含字库点阵表（例如 static const uint8_t font6x8[95][6]），不能把 ASCII 码/字符编号直接写入显存；请补充 5x7 或 6x8 字库并逐列绘制");
+            // HC-SR04 style input capture: default STM32F103 TIM3 mapping is CH1=PA6, CH2=PA7, CH3=PB0, CH4=PB1.
+            if (has_in_sources("TIM3_IRQHandler") && has_in_sources("TIM_GetCapture")) {
+                int channel=0;
+                for (int n=1;n<=4;++n) {
+                    const std::regex used("(TIM_Channel_"+std::to_string(n)+"|TIM_GetCapture"+std::to_string(n)+"|TIM_IT_CC"+std::to_string(n)+")");
+                    if (regex_in_sources(used)) { if (channel==0 || channel==n) channel=n; else channel=-1; }
+                }
+                std::string echo_port, echo_pin;
+                for (const auto& kv : generated) {
+                    std::smatch m;
+                    if (std::regex_search(kv.second,m,std::regex("#\\s*define\\s+[A-Za-z0-9_]*ECHO[A-Za-z0-9_]*PORT\\s+(GPIO[A-G])"))) echo_port=m[1].str();
+                    if (std::regex_search(kv.second,m,std::regex("#\\s*define\\s+[A-Za-z0-9_]*ECHO[A-Za-z0-9_]*PIN\\s+GPIO_Pin_([0-9]+)"))) echo_pin=m[1].str();
+                }
+                if (channel>=1 && !echo_pin.empty() && !echo_port.empty()) {
+                    const char* expected[5]={"","PA6","PA7","PB0","PB1"};
+                    const std::string actual=echo_port+(echo_pin=="0"?"0":echo_pin);
+                    // Normalize PB01 -> PB1 style is unnecessary (GPIO_Pin_1 gives "1").
+                    if (actual!=expected[channel])
+                        return reject("TIM3 输入捕获通道与引脚不一致：ECHO 使用 "+actual+"，但 STM32F103 默认 TIM3_CH"+std::to_string(channel)+"="+expected[channel]+"。请按默认映射改用正确通道（PB1 对应 TIM3_CH4）或换引脚后重写，并同步 README");
+                }
+            }
+        }
+        if (platform=="stm32" && out->contains("connections") && (*out)["connections"].is_array()) {
+            for (const auto& c : (*out)["connections"]) {
+                if (!c.is_object()) continue;
+                std::string cn=c.value("name",""), dp=c.value("device_pin",""), cp=c.value("pin","");
+                std::transform(cn.begin(),cn.end(),cn.begin(),[](unsigned char x){return static_cast<char>(std::tolower(x));});
+                std::transform(dp.begin(),dp.end(),dp.begin(),[](unsigned char x){return static_cast<char>(std::tolower(x));});
+                if (cn.find("uln2003")!=std::string::npos && std::regex_search(dp,std::regex("^out[1-4]")) &&
+                    std::regex_search(cp,std::regex("^P[A-G](?:1[0-5]|[0-9])$")))
+                    return reject("ULN2003 的 OUT1~OUT4 是输出到步进电机四相，MCU 的 GPIO 必须接 IN1~IN4；请修正 connections（ULN2003 的 IN1..IN4 对应 PAx）并同步 README");
+            }
+        }
         why = check_requested_code(spec,generated,platform=="stm32");
         if (!why.empty()) return reject(why);
         if (platform=="stm32" && spec.value("mode","")=="custom" &&
@@ -2104,23 +2210,29 @@ public:
             add("TB6612FNG双路电机驱动模块","VCC=3.3V，VM按负载选型","模块",1,"待选型",
                 "电机独立供电并与主控共地，A/B通道按实际负载连接",
                 "https://toshiba.semicon-storage.com/info/TB6612FNG_datasheet_en_20141001.pdf?did=10660&prodName=TB6612FNG");
-        // 根据外设分配元件
+        // 根据外设分配元件（通信接口只按需补 USB-TTL，电源不单独列器件）
         std::set<std::string> listed_devices;
+        std::set<std::string> catalogued;
+        bool key_added=false, usb_ttl_added=false, oled_added=false, mpu_added=false;
         for (auto& a : assigns) {
             std::string n = a.value("name", "");
             std::transform(n.begin(),n.end(),n.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
             if(!listed_devices.insert(n).second)continue;
             if (n == "led") {
+                catalogued.insert(n);
                 add("发光二极管 LED", "5mm 红/绿", "直插", 1, "0.05", "指示",
                     "https://so.szlcsc.com/global.html?k=LED");
                 add("限流电阻", "220Ω", "直插", 1, "0.01", "串 LED",
                     "https://so.szlcsc.com/global.html?k=电阻");
-            } else if (n == "dht11") {
-                add("DHT11 温湿度模块", "3 脚 VCC/DATA/GND", "模块", 1, "5.00", "传感器",
+            } else if (n == "dht11" || n == "dht22") {
+                catalogued.insert(n);
+                add(n == "dht22" ? "DHT22 温湿度模块" : "DHT11 温湿度模块", "3 脚 VCC/DATA/GND", "模块", 1,
+                    n == "dht22" ? "12.00" : "5.00", "传感器",
                     "https://www.aosong.com/products-21.html");
                 add("上拉电阻", "4.7kΩ", "直插", 1, "0.01", "DATA 上拉",
                     "https://so.szlcsc.com/global.html?k=电阻");
             } else if (n == "buzzer") {
+                catalogued.insert(n);
                 add("有源蜂鸣器", "5V/3.3V", "直插", 1, "0.80", "报警",
                     "https://so.szlcsc.com/global.html?k=蜂鸣器");
                 add("三极管 S8050", "NPN", "TO-92", 1, "0.05", "驱动蜂鸣器",
@@ -2129,16 +2241,93 @@ public:
                     "https://so.szlcsc.com/global.html?k=电阻");
                 add("续流二极管 1N4148", "开关二极管", "DO-35", 1, "0.03", "反并蜂鸣器",
                     "https://so.szlcsc.com/global.html?k=1N4148");
-            } else if (n == "key") {
-                add("轻触按键", "6x6mm", "直插", 1, "0.10", "输入",
-                    "https://so.szlcsc.com/global.html?k=轻触按键");
-                add("下拉电阻", "10kΩ", "直插", 1, "0.01", "按键下拉",
-                    "https://so.szlcsc.com/global.html?k=电阻");
-            } else if (n.find("usart") != std::string::npos || n.find("uart") != std::string::npos) {
-                if (listed_devices.insert("usb-ttl").second)
+            } else if (n == "key" || n.find("button") != std::string::npos || n.find("key") != std::string::npos) {
+                catalogued.insert(n);
+                if (!key_added) {
+                    key_added=true;
+                    add("轻触按键", "6x6mm", "直插", 1, "0.10", "输入",
+                        "https://so.szlcsc.com/global.html?k=轻触按键");
+                    add("下拉/上拉电阻", "10kΩ", "直插", 1, "0.01", "按键上下拉",
+                        "https://so.szlcsc.com/global.html?k=电阻");
+                }
+            } else if (n.find("usart") != std::string::npos || n.find("uart") != std::string::npos ||
+                       n.find("usb-ttl") != std::string::npos || n.find("usb_ttl") != std::string::npos ||
+                       n.find("usb转ttl") != std::string::npos) {
+                catalogued.insert(n);
+                if (!usb_ttl_added) {
+                    usb_ttl_added=true;
                     add("USB转TTL模块", "电平与板卡一致", "模块", 1, "8.00", "TX/RX交叉，共地",
                         "https://so.szlcsc.com/global.html?k=USB%E8%BD%ACTTL");
+                }
+            } else if (n.find("oled") != std::string::npos || n.find("ssd1306") != std::string::npos) {
+                catalogued.insert(n);
+                if (!oled_added) {
+                    oled_added=true;
+                    add("OLED 显示模块", "SSD1306 128x64 I2C", "模块", 1, "10.00", "按模块丝印核对供电与 I2C 地址",
+                        "https://so.szlcsc.com/global.html?k=OLED");
+                }
+            } else if (n.find("mpu6050") != std::string::npos || n.find("mpu-6050") != std::string::npos ||
+                       n.find("mpu_6050") != std::string::npos) {
+                catalogued.insert(n);
+                if (!mpu_added) {
+                    mpu_added=true;
+                    add("MPU6050 六轴传感器模块", "GY-521 I2C 3.3V", "模块", 1, "6.00", "注意模块供电与电平",
+                        "https://so.szlcsc.com/global.html?k=MPU6050");
+                }
+            } else if (n.find("ds18b20") != std::string::npos) {
+                catalogued.insert(n);
+                add("DS18B20 数字温度传感器", "TO-92 单总线", "直插", 1, "3.00", "传感器",
+                    "https://so.szlcsc.com/global.html?k=DS18B20");
+                add("上拉电阻", "4.7kΩ", "直插", 1, "0.01", "DQ 上拉",
+                    "https://so.szlcsc.com/global.html?k=电阻");
+            } else if (n.find("hc-sr04") != std::string::npos || n.find("hc_sr04") != std::string::npos || n.find("hcsr04") != std::string::npos) {
+                catalogued.insert(n);
+                add("HC-SR04 超声波测距模块", "5V Trig/Echo", "模块", 1, "5.00", "Echo 回波电平较高，按板卡做电平处理",
+                    "https://so.szlcsc.com/global.html?k=HC-SR04");
+            } else if (n.find("sg90") != std::string::npos || n.find("servo") != std::string::npos || n.find("舵机") != std::string::npos) {
+                catalogued.insert(n);
+                add("SG90 舵机", "5V PWM 50Hz", "模块", 1, "6.00", "大电流时建议外部 5V 供电并与主控共地",
+                    "https://so.szlcsc.com/global.html?k=SG90");
+            } else if (n.find("at24c02") != std::string::npos) {
+                catalogued.insert(n);
+                add("AT24C02 EEPROM 模块", "I2C 2Kbit 3.3V", "模块", 1, "2.50", "注意上拉与模块电平",
+                    "https://so.szlcsc.com/global.html?k=AT24C02");
+            } else if (n.find("w25q64") != std::string::npos) {
+                catalogued.insert(n);
+                add("W25Q64 SPI Flash 模块", "8MB 3.3V", "模块", 1, "4.00", "CS 上拉、电平 3.3V",
+                    "https://so.szlcsc.com/global.html?k=W25Q64");
+            } else if (n.find("uln2003") != std::string::npos || n.find("28byj") != std::string::npos || n.find("步进") != std::string::npos) {
+                catalogued.insert(n);
+                catalogued.insert("uln2003"); catalogued.insert("28byj-48");
+                if (listed_devices.insert("stepper-kit-listed").second) {
+                    add("ULN2003 步进电机驱动板", "配 28BYJ-48 5V", "模块", 1, "4.00", "板上含驱动三极管",
+                        "https://so.szlcsc.com/global.html?k=ULN2003");
+                    add("28BYJ-48 步进电机", "5V 四相五线减速步进", "电机", 1, "8.00", "外接电机电源",
+                        "https://so.szlcsc.com/global.html?k=28BYJ-48");
+                }
+            } else if (n.find("电位器") != std::string::npos || n.find("potentiometer") != std::string::npos ||
+                       n.find("信号源") != std::string::npos || n.find("模拟") != std::string::npos ||
+                       n.find("被测电压") != std::string::npos) {
+                catalogued.insert(n);
+                add("10kΩ 电位器 / 被测电压源", "模拟量输入 0~3.3V", "直插", 1, "0.50", "按实际被测信号准备，与主控共地",
+                    "https://so.szlcsc.com/global.html?k=电位器");
+            } else if (n.find("lcd1602") != std::string::npos || n.find("1602") != std::string::npos) {
+                catalogued.insert(n);
+                add("LCD1602 字符液晶", "16x2 5V", "模块", 1, "8.00", "注意 5V 供电与电平",
+                    "https://so.szlcsc.com/global.html?k=LCD1602");
             }
+        }
+        // 其它出现在连接清单里但未进目录的器件：补通用条目，避免 BOM 漏掉关键器件
+        for (auto& a : assigns) {
+            std::string n = a.value("name", "");
+            std::string key = n;
+            std::transform(key.begin(),key.end(),key.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
+            if (key.empty() || catalogued.count(key) || listed_devices.count(key) == 0) continue;
+            if (std::regex_search(key,std::regex("(usart|uart|usb-ttl|usb|i2c|spi|swd|adc|gpio|tim[0-9]|timer|pwm|can|gnd|vcc|3v3|3\\.3v|5v)"))) {
+                catalogued.insert(key); continue;
+            }
+            catalogued.insert(key);
+            add(n, "按模块规格", "模块", 1, "待选型", "依据连接清单补充，采购前核对型号与电平");
         }
         add("面包板", "MB-102", "830 孔", 1, "5.00", "可选",
             "https://so.szlcsc.com/global.html?k=面包板");

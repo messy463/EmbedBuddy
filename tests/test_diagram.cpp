@@ -214,6 +214,90 @@ int main() {
               "显式 active_low=false 优先于 PC13 板载默认");
     }
 
+    // OLED (SSD1306 I2C) must not be classified as an LED just because "oled" contains "led".
+    {
+        const json oled_code = json::array({
+            {{"name", "Core/Src/oled.c"}, {"content",
+              "#include \"oled.h\"\n"
+              "#define OLED_SCL_PIN GPIO_Pin_6\n"
+              "#define OLED_SDA_PIN GPIO_Pin_7\n"
+              "static void oled_gpio_init(void) {\n"
+              "    GPIO_InitTypeDef g;\n"
+              "    g.GPIO_Pin = OLED_SCL_PIN | OLED_SDA_PIN;\n"
+              "    g.GPIO_Mode = GPIO_Mode_Out_OD;\n"
+              "    GPIO_Init(GPIOB, &g);\n"
+              "}\n"}}
+        });
+        const json oled_proposed = json::array({
+            {{"name", "OLED SSD1306"}, {"device_pin", "SCL"}, {"pin", "PB6"},
+             {"type", "i2c"}, {"voltage", "3.3V"}, {"desc", "软件 I2C 时钟"}},
+            {{"name", "OLED SSD1306"}, {"device_pin", "SDA"}, {"pin", "PB7"},
+             {"type", "i2c"}, {"voltage", "3.3V"}, {"desc", "软件 I2C 数据"}}
+        });
+        const auto resolved = resolve_hardware_connections(oled_proposed, oled_code, board_stm(), json::object());
+        bool oled_scl = false, oled_sda = false, led_misclassified = false;
+        for (const auto& row : resolved["assigns"]) {
+            if (row.value("pin", "") == "PB6" && row.value("name", "") == "OLED SSD1306" &&
+                row.value("device_pin", "") == "SCL") oled_scl = true;
+            if (row.value("pin", "") == "PB7" && row.value("name", "") == "OLED SSD1306" &&
+                row.value("device_pin", "") == "SDA") oled_sda = true;
+            if (row.value("name", "") == "LED") led_misclassified = true;
+        }
+        check(!led_misclassified, "OLED 源码不被误判成 LED（文件名 oled 含 led 子串）");
+        check(oled_scl && oled_sda, "OLED 规划连接的 SCL/SDA 与源码 PB6/PB7 正确合并");
+        check(resolved.value("warnings", json::array()).empty(), "OLED 连接确认后不再产生‘未确认’警告");
+        const auto [oled_wiring, oled_circuit] = generate_diagrams(resolved["assigns"], board_stm());
+        check(has(oled_wiring, "OLED") && has(oled_wiring, "PB6") && has(oled_wiring, "PB7") &&
+              !has(oled_wiring, "LED（含限流电阻）"), "OLED 接线图按 OLED 器件绘制且不含 LED 限流电阻图例");
+        check(!oled_circuit.empty(), "OLED 电路图非空");
+    }
+
+    // Shared I2C bus: MPU6050 + SSD1306 use the same PB6/PB7 pins; both must stay in the connection list.
+    {
+        const json shared = json::array({
+            {{"name", "MPU6050"}, {"device_pin", "SCL"}, {"pin", "PB6"}, {"type", "i2c"}, {"voltage", "3.3V"}, {"desc", "MPU SCL"}},
+            {{"name", "MPU6050"}, {"device_pin", "SDA"}, {"pin", "PB7"}, {"type", "i2c"}, {"voltage", "3.3V"}, {"desc", "MPU SDA"}},
+            {{"name", "SSD1306"}, {"device_pin", "SCL"}, {"pin", "PB6"}, {"type", "i2c"}, {"voltage", "3.3V"}, {"desc", "OLED SCL"}},
+            {{"name", "SSD1306"}, {"device_pin", "SDA"}, {"pin", "PB7"}, {"type", "i2c"}, {"voltage", "3.3V"}, {"desc", "OLED SDA"}}
+        });
+        const json shared_code = json::array({
+            {{"name", "Core/Src/soft_i2c.c"}, {"content",
+              "#include \"soft_i2c.h\"\n"
+              "#define SOFT_I2C_SCL_PIN GPIO_Pin_6\n"
+              "#define SOFT_I2C_SDA_PIN GPIO_Pin_7\n"
+              "static void i2c_init(void) { GPIO_InitTypeDef g; "
+              "g.GPIO_Pin = SOFT_I2C_SCL_PIN | SOFT_I2C_SDA_PIN; g.GPIO_Mode = GPIO_Mode_Out_OD; GPIO_Init(GPIOB, &g); }\n"}}
+        });
+        const auto shared_res = resolve_hardware_connections(shared, shared_code, board_stm(), json::object());
+        bool mpu_row = false, ssd_row = false;
+        for (const auto& row : shared_res["assigns"]) {
+            if (row.value("name", "") == "MPU6050" && row.value("pin", "") == "PB6") mpu_row = true;
+            if (row.value("name", "") == "SSD1306" && row.value("pin", "") == "PB6") ssd_row = true;
+        }
+        check(mpu_row && ssd_row, "共享 I2C 总线的 MPU6050 与 SSD1306 同时保留在连接表");
+    }
+
+    // Helper-function GPIO init using a PORT/PIN macro pair (KEY_INC_GPIO_PORT / KEY_INC_GPIO_PIN).
+    {
+        const json key_code = json::array({
+            {{"name", "Core/Src/key.c"}, {"content",
+              "#define KEY_INC_GPIO_PORT GPIOB\n"
+              "#define KEY_INC_GPIO_PIN GPIO_Pin_12\n"
+              "static void Key_ConfigPin(GPIO_TypeDef *port, uint16_t pin) { GPIO_InitTypeDef g; "
+              "g.GPIO_Pin = pin; g.GPIO_Mode = GPIO_Mode_IPU; GPIO_Init(port, &g); }\n"
+              "void Key_Init(void) { Key_ConfigPin(KEY_INC_GPIO_PORT, KEY_INC_GPIO_PIN); }\n"}}
+        });
+        const json key_prop = json::array({
+            {{"name", "KEY_INC"}, {"device_pin", "KEY"}, {"pin", "PB12"}, {"type", "digital"}, {"voltage", "3.3V"}, {"desc", "按键"}}
+        });
+        const auto key_res = resolve_hardware_connections(key_prop, key_code, board_stm(), json::object());
+        bool key_pin = false;
+        for (const auto& row : key_res["assigns"])
+            if (row.value("name", "") == "KEY_INC" && row.value("pin", "") == "PB12" &&
+                row.value("device_pin", "") == "KEY") key_pin = true;
+        check(key_pin, "辅助函数+PORT/PIN宏的按键引脚可被解析并合并（KEY_INC=PB12）");
+    }
+
     std::cout << "结果：" << passed << " 通过，" << failed << " 失败\n";
     return failed ? 1 : 0;
 }
