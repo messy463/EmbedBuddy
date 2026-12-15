@@ -145,11 +145,11 @@
 cd "C:\Users\ZYC\Desktop\C++大作业"
 ```
 
-如果你是从 Gitee 克隆：
+如果你是从 GitHub 克隆：
 
 ```bash
-git clone https://gitee.com/zhuyuchen922124/qianrushigongchengfuzhuagen.git
-cd qianrushigongchengfuzhuagen
+git clone https://github.com/messy463/EmbedBuddy.git
+cd EmbedBuddy
 ```
 
 ### 4.3 配置（可选但推荐）

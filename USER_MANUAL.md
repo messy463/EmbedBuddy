@@ -3,7 +3,7 @@
 > 面向第一次接触这个产品的使用者。  
 > 目标：**拿到压缩包后，知道每一步点哪里、输入什么、结果在哪里、失败时怎么办。**
 >
-> 项目主页与源码：https://gitee.com/zhuyuchen922124/qianrushigongchengfuzhuagen  
+> 项目主页与源码：https://github.com/messy463/EmbedBuddy  
 > 技术说明：[README.md](README.md) · 接口：[API.md](API.md) · 验收：[ROBUSTNESS_REPORT.md](ROBUSTNESS_REPORT.md)
 
 ---
@@ -71,7 +71,7 @@
 | 你手里有 | 是否需要编译 | 怎么做 |
 |---|---|---|
 | **交付压缩包** `MiniEmbedBuddy-Studio-v1.0.1-win64.zip` | ❌ 不需要，已带 `minibuddy.exe` | 解压 → 双击 `start.bat` |
-| **Gitee 源码仓库** | ✅ 需要 MinGW g++ | 安装 g++ → `bash build.sh` → `start.bat` |
+| **GitHub 源码仓库** | ✅ 需要 MinGW g++ | 安装 g++ → `bash build.sh` → `start.bat` |
 
 > 如果你只是要使用/答辩，**用交付压缩包**，不要折腾源码。
 

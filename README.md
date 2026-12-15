@@ -6,7 +6,6 @@
 
 **开源仓库（源码、测试与文档全部公开，欢迎查看与复现）：**
 - GitHub：https://github.com/messy463/EmbedBuddy
-- Gitee 镜像：https://gitee.com/zhuyuchen922124/qianrushigongchengfuzhuagen
 
 `C++17` · `Windows 本地单文件服务` · `无第三方框架依赖（内置 cpp-httplib / nlohmann-json）` · `Monaco 前端工作台`
 
@@ -108,7 +107,7 @@ cp config.example.json config.json   # 可选：不填 Key 也能使用规则/�
 - **技术深度**：自研 C++ Agent 内核、DAG 调度、真实编译器在环、跨文件最小补丁、事件溯源。
 - **工程规范**：严格成功判定、安全边界（ZIP/路径/工作区）、原子落盘与回滚、可复现测试。
 - **创新与差异**：不止“生成代码”，而是“生成 + 编译验证 + 自动修复 + 文档/图纸/BOM + 已有工程改造”的完整开发助手。
-- **真实可复现**：公开 GitHub/Gitee 仓库；多套 C++ 单测、Python 集成/验收测试、浏览器 E2E 测试；常见 STM32 驱动与多模块工程均做过真实生成与编译回归。
+- **真实可复现**：公开 GitHub 仓库；多套 C++ 单测、Python 集成/验收测试、浏览器 E2E 测试；常见 STM32 驱动与多模块工程均做过真实生成与编译回归。
 
 ## 八、诚实的边界
 
@@ -128,4 +127,3 @@ cp config.example.json config.json   # 可选：不填 Key 也能使用规则/�
 
 **源码开源地址：**
 - GitHub：https://github.com/messy463/EmbedBuddy
-- Gitee：https://gitee.com/zhuyuchen922124/qianrushigongchengfuzhuagen

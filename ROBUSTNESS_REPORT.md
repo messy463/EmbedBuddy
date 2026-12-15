@@ -1,7 +1,7 @@
 # MiniEmbedBuddy 可靠性与安全修复报告
 
 > 本轮：**缺陷修复 + 自动化测试扩充 + 真实 STM32 构建验证**  
-> 仓库：https://gitee.com/zhuyuchen922124/qianrushigongchengfuzhuagen  
+> 仓库：https://github.com/messy463/EmbedBuddy  
 > 环境：Windows 11 / MinGW g++ 15.2.0 / Arm GNU Toolchain 13.3.1 / STM32CubeF1 V1.8.7 / DeepSeek `deepseek-chat`
 
 ---
