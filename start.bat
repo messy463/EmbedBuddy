@@ -17,7 +17,10 @@ powershell -NoProfile -Command "try { $r = Invoke-RestMethod ('http://127.0.0.1:
 if not errorlevel 1 (
   echo [INFO] 嵌入式单片机工程辅助Agent is already running on port %PORT%.
   echo [INFO] Opening browser: http://127.0.0.1:%PORT%
+  echo [INFO] Reusing the existing instance. This window will close in 5 seconds.
+  echo [INFO] To restart, close the old minibuddy.exe window first.
   start "" "http://127.0.0.1:%PORT%"
+  ping -n 6 127.0.0.1 >nul
   exit /b 0
 )
 
