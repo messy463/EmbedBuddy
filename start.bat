@@ -42,14 +42,14 @@ if not exist "minibuddy.exe" (
   )
   echo [INFO] Compiling minibuddy.exe with g++ ... this may take 1-3 minutes.
   echo [INFO] Please keep this window open. Progress is printed every 10 seconds.
-  powershell -NoProfile -ExecutionPolicy Bypass -Command "$src = '-std=c++17 -O2 -static -Iinclude src\main.cpp src\agent.cpp src\tools.cpp src\diagram.cpp src\llm.cpp src\library.cpp src\memory.cpp src\build.cpp src\periph.cpp src\project.cpp src\task_eval.cpp src\diagnostic.cpp src\fsapi.cpp -o minibuddy.exe -lws2_32 -lwinhttp'; $p = Start-Process -FilePath (Get-Command g++).Source -ArgumentList $src.Split(' ') -NoNewWindow -PassThru; $sw = [Diagnostics.Stopwatch]::StartNew(); while (-not $p.HasExited) { Start-Sleep -Seconds 10; if (-not $p.HasExited) { Write-Host ('[INFO] Still compiling ... ' + [int]$sw.Elapsed.TotalSeconds + 's elapsed, please wait.') } }; exit $p.ExitCode"
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "$src = '-std=c++17 -O2 -static -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -Iinclude src\main.cpp src\agent.cpp src\tools.cpp src\diagram.cpp src\llm.cpp src\library.cpp src\memory.cpp src\build.cpp src\periph.cpp src\project.cpp src\task_eval.cpp src\diagnostic.cpp src\fsapi.cpp -o minibuddy.exe -lws2_32 -lwinhttp'; $psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = (Get-Command g++).Source; $psi.Arguments = $src; $psi.UseShellExecute = $false; $p = [System.Diagnostics.Process]::Start($psi); $sw = [Diagnostics.Stopwatch]::StartNew(); while (-not $p.HasExited) { Start-Sleep -Seconds 10; if (-not $p.HasExited) { Write-Host ('[INFO] Still compiling ... ' + [int]$sw.Elapsed.TotalSeconds + 's elapsed, please wait.') } }; $p.WaitForExit(); exit $p.ExitCode"
   if errorlevel 1 (
     echo [ERROR] Build failed. Check the compiler output above.
     pause
     exit /b 1
   )
   if not exist "minibuddy.exe" (
-    echo [ERROR] Build succeeded but minibuddy.exe is still missing.
+    echo [ERROR] minibuddy.exe was not created. Check the compiler output above.
     pause
     exit /b 1
   )
