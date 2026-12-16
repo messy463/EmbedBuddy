@@ -23,7 +23,9 @@ if not errorlevel 1 (
 
 if not exist "frontend\index.html" (
   echo [ERROR] frontend\index.html not found.
-  echo Please run start.bat from the complete project directory: frontend, config.example.json, src ...
+  echo Current directory: %CD%
+  echo Please EXTRACT the whole zip to a folder first, then double-click start.bat in that folder.
+  echo Do not double-click start.bat directly inside the zip preview window.
   pause
   exit /b 1
 )
