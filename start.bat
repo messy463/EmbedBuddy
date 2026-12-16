@@ -21,19 +21,36 @@ if not errorlevel 1 (
   exit /b 0
 )
 
-if not exist "minibuddy.exe" (
-  echo [ERROR] minibuddy.exe not found in:
-  echo %CD%
-  echo Run: bash build.sh
+if not exist "frontend\index.html" (
+  echo [ERROR] frontend\index.html not found.
+  echo Please run start.bat from the complete project directory: frontend, config.example.json, src ...
   pause
   exit /b 1
 )
 
-if not exist "frontend\index.html" (
-  echo [ERROR] frontend\index.html not found.
-  echo Please run start.bat from the complete project directory (frontend, config.example.json, src...).
-  pause
-  exit /b 1
+if not exist "minibuddy.exe" (
+  echo [INFO] minibuddy.exe not found. Building from source with g++ ...
+  where g++ >nul 2>nul
+  if errorlevel 1 (
+    echo [ERROR] MinGW-w64 g++ was not found in PATH.
+    echo Install MinGW-w64, add its bin directory to PATH, then double-click start.bat again.
+    echo Or run in Git Bash: bash build.sh
+    pause
+    exit /b 1
+  )
+  echo [INFO] Compiling minibuddy.exe with g++ ... this may take 1-3 minutes.
+  g++ -std=c++17 -O2 -static -Iinclude src\main.cpp src\agent.cpp src\tools.cpp src\diagram.cpp src\llm.cpp src\library.cpp src\memory.cpp src\build.cpp src\periph.cpp src\project.cpp src\task_eval.cpp src\diagnostic.cpp src\fsapi.cpp -o minibuddy.exe -lws2_32 -lwinhttp
+  if errorlevel 1 (
+    echo [ERROR] Build failed. Check the compiler output above.
+    pause
+    exit /b 1
+  )
+  if not exist "minibuddy.exe" (
+    echo [ERROR] Build succeeded but minibuddy.exe is still missing.
+    pause
+    exit /b 1
+  )
+  echo [INFO] Build succeeded: minibuddy.exe
 )
 
 echo Starting 嵌入式单片机工程辅助Agent from %CD% on port %PORT% ...
