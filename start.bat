@@ -41,7 +41,8 @@ if not exist "minibuddy.exe" (
     exit /b 1
   )
   echo [INFO] Compiling minibuddy.exe with g++ ... this may take 1-3 minutes.
-  g++ -std=c++17 -O2 -static -Iinclude src\main.cpp src\agent.cpp src\tools.cpp src\diagram.cpp src\llm.cpp src\library.cpp src\memory.cpp src\build.cpp src\periph.cpp src\project.cpp src\task_eval.cpp src\diagnostic.cpp src\fsapi.cpp -o minibuddy.exe -lws2_32 -lwinhttp
+  echo [INFO] Please keep this window open. Progress is printed every 10 seconds.
+  powershell -NoProfile -ExecutionPolicy Bypass -Command "$src = '-std=c++17 -O2 -static -Iinclude src\main.cpp src\agent.cpp src\tools.cpp src\diagram.cpp src\llm.cpp src\library.cpp src\memory.cpp src\build.cpp src\periph.cpp src\project.cpp src\task_eval.cpp src\diagnostic.cpp src\fsapi.cpp -o minibuddy.exe -lws2_32 -lwinhttp'; $p = Start-Process -FilePath (Get-Command g++).Source -ArgumentList $src.Split(' ') -NoNewWindow -PassThru; $sw = [Diagnostics.Stopwatch]::StartNew(); while (-not $p.HasExited) { Start-Sleep -Seconds 10; if (-not $p.HasExited) { Write-Host ('[INFO] Still compiling ... ' + [int]$sw.Elapsed.TotalSeconds + 's elapsed, please wait.') } }; exit $p.ExitCode"
   if errorlevel 1 (
     echo [ERROR] Build failed. Check the compiler output above.
     pause
@@ -57,7 +58,7 @@ if not exist "minibuddy.exe" (
 
 echo Starting 嵌入式单片机工程辅助Agent from %CD% on port %PORT% ...
 echo Keep the 嵌入式单片机工程辅助Agent server window open while using the web interface.
-start "嵌入式单片机工程辅助Agent" /D "%~dp0" cmd /k minibuddy.exe
+start "嵌入式单片机工程辅助Agent" /D "%~dp0" minibuddy.exe
 timeout /t 2 /nobreak >nul
 start "" "http://127.0.0.1:%PORT%"
 echo Browser opened at http://127.0.0.1:%PORT%
