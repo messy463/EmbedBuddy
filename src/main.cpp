@@ -68,13 +68,21 @@ static json read_json_file(const std::string& path) {
 // 调用 Python 脚本提取 PDF 文本
 static std::string extract_pdf_text(const std::string& path) {
     std::string cmd = "python extract_pdf.py \"" + path + "\"";
+#ifdef _WIN32
     FILE* f = _popen(cmd.c_str(), "rb");
+#else
+    FILE* f = popen(cmd.c_str(), "r");
+#endif
     if (!f) return "";
     std::string out;
     char buf[8192];
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+#ifdef _WIN32
     _pclose(f);
+#else
+    pclose(f);
+#endif
     return out;
 }
 
@@ -108,6 +116,18 @@ static std::string find_python_exe() {
     if (n > 0 && n < 4096) {
         std::wstring ws(buf, n);
         return std::string(ws.begin(), ws.end());
+    }
+#endif
+#ifndef _WIN32
+    if (FILE* pipe = popen("command -v python3 || command -v python", "r")) {
+        char buf[512] = {};
+        if (fgets(buf, sizeof(buf), pipe)) {
+            pclose(pipe);
+            std::string path = trim_copy(buf);
+            if (!path.empty()) return path;
+        } else {
+            pclose(pipe);
+        }
     }
 #endif
     return "";

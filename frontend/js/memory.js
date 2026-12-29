@@ -8,7 +8,7 @@ const MemoryDesk = {
       JSON.stringify(draft()) === JSON.stringify(fields(current));
     const leave = () => !saving && (clean() || window.confirm('要放弃尚未保存的记忆修改吗？'));
     const fields = item => ({ input: item.input, mcu: item.mcu, features: item.features, enabled: item.enabled });
-    const labels = {STM32F103C8T6: 'STM32F103C8T6 · Blue Pill', ATmega328P: 'ATmega328P · Arduino Uno', ESP32: 'ESP32 · DevKit'};
+    const labels = {STM32F103C8T6: 'STM32F103C8T6 · Blue Pill', ATmega328P: 'ATmega328P · Arduino Uno', 'Arduino Nano': 'Arduino Nano · ATmega328P', ATmega2560: 'ATmega2560 · Arduino Mega 2560', ESP32: 'ESP32 · DevKit'};
     function draft() {
       return {
         input: $('#mem-input', pane).value, mcu: $('#mem-board', pane).value,
