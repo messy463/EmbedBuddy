@@ -1,8 +1,14 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#endif
 #include "llm.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include "httplib.h"
+#endif
 #include <fstream>
 #include <string>
 #include <vector>
@@ -12,6 +18,10 @@
 #include <regex>
 #include <algorithm>
 #include <set>
+#ifndef _WIN32
+#include <chrono>
+#include <thread>
+#endif
 
 namespace mwb {
 
@@ -19,6 +29,14 @@ namespace {
 thread_local json request_error = json::object();
 thread_local std::string truncated_content = std::string();
 thread_local std::weak_ptr<std::atomic<bool>> cancellation;
+
+void sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep(static_cast<DWORD>(ms));
+#else
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+#endif
+}
 
 // ---------- URL 解析 ----------
 struct UrlParts { std::string host; std::string path; int port; bool https; };
@@ -44,6 +62,7 @@ static UrlParts parse_url(const std::string& url) {
     return u;
 }
 
+#ifdef _WIN32
 static std::wstring to_wide(const std::string& s) {
     if (s.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
@@ -51,12 +70,39 @@ static std::wstring to_wide(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
     return w;
 }
+#endif
 
-// ---------- WinHTTP POST（支持 HTTPS） ----------
+// ---------- HTTP POST（Windows WinHTTP / 其他平台 cpp-httplib） ----------
 static std::string http_post(const std::string& url, const std::string& body,
                              const std::string& api_key, int timeout_ms = 60000) {
     request_error = json::object();
     UrlParts u = parse_url(url);
+#ifndef _WIN32
+    const std::string scheme = u.https ? "https://" : "http://";
+    httplib::Client cli(scheme + u.host + ":" + std::to_string(u.port));
+    cli.set_connection_timeout(10, 0);
+    cli.set_read_timeout(timeout_ms / 1000, (timeout_ms % 1000) * 1000);
+    cli.set_write_timeout(30, 0);
+    httplib::Headers headers = {{"Content-Type", "application/json"}};
+    if (!api_key.empty()) headers.emplace("Authorization", "Bearer " + api_key);
+    auto res = cli.Post(u.path.c_str(), headers, body, "application/json");
+    if (!res) {
+        request_error = {{"kind", "network"}, {"message", "模型网络请求失败"}};
+        return "";
+    }
+    if (res->status < 200 || res->status >= 300) {
+        std::string detail = res->status == 401 || res->status == 403 ? "模型鉴权失败，请检查API Key与权限" :
+            res->status == 402 ? "模型账户余额不足" : res->status == 429 ? "模型请求受限，请稍后重试" :
+            res->status >= 500 ? "模型服务暂时不可用" : "模型请求参数或服务地址错误";
+        request_error = {{"kind", "http"}, {"http_status", res->status},
+                         {"message", detail + "（HTTP " + std::to_string(res->status) + "）"}};
+    }
+    if (res->body.size() > 16 * 1024 * 1024) {
+        request_error = {{"kind", "response_size"}, {"message", "模型响应超过16MB"}};
+        return "";
+    }
+    return res->body;
+#else
     std::string result;
 
     HINTERNET hSession = WinHttpOpen(L"MiniEmbedBuddy/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -118,6 +164,7 @@ static std::string http_post(const std::string& url, const std::string& body,
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return result;
+#endif
 }
 
 const char* kParsePrompt = R"(你是单片机工程需求解析器。从用户输入提取字段，只输出一个 JSON 对象，不要多余文字。
@@ -337,7 +384,7 @@ std::optional<std::string> LlmClient::request_text(const std::string& system, co
             if (kind.empty()) request_error={{"kind","empty"},{"message","模型服务返回空响应"}};
             return std::nullopt;
         }
-        Sleep(400 * (attempt + 1));  // transient connection failure: retry briefly
+        sleep_ms(400 * (attempt + 1));  // transient connection failure: retry briefly
     }
     json j;
     try { j = json::parse(resp); } catch (...) { request_error={{"kind","response_json"},{"message","模型服务响应不是有效JSON"}}; return std::nullopt; }
@@ -772,7 +819,7 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
             if (kind=="http" && status!=429 && status<500) return std::nullopt;
             input["retry_feedback"]=request_error.value("message","请返回完整JSON");
             if (kind=="truncated") budget=8192;
-            if (kind=="network" || kind=="timeout" || status==429 || status>=500) Sleep(500);
+            if (kind=="network" || kind=="timeout" || status==429 || status>=500) sleep_ms(500);
         }
         return std::nullopt;
     };
@@ -916,7 +963,7 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
             if (status && status!=429 && status<500) break;
             input["retry_feedback"]=request_error.value("message","请返回当前文件的完整正文");
             if (status==429 || status>=500 || request_error.value("kind","")=="network" || request_error.value("kind","")=="timeout")
-                Sleep(500);
+                sleep_ms(500);
         }
         if (!body && request_error.value("kind","")=="truncated") {
             // The provider hit max_tokens. Ask it to continue from the cut-off point

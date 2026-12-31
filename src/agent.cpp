@@ -805,7 +805,7 @@ void Agent::understand(Task& task) {
     std::string low = to_lower(s);
     low = std::regex_replace(low,std::regex("tb\\s*-?\\s*6612(?:fng)?"),"tb6612");
 
-    json history = memory_.context();
+    json history = context_.assemble_for_understand();
     const auto conversation = task.spec.value("conversation", json::array());
 
     task.platform = "stm32";
@@ -1903,6 +1903,8 @@ void Agent::summarize(Task& task) {
 
     if (!memory_.remember(task))
         emit(task, "memory_warning", -1, "源码已交付，会话记忆保存失败，请检查任务目录权限");
+    else
+        context_.maybe_compact();
 }
 
 } // namespace mwb

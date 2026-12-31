@@ -6,12 +6,24 @@
 //  - 编译诊断解析（文件/行号/类型/上下文）
 //  - 编译失败 → AI 补丁 → 重新编译（有限轮次）→ 失败回滚
 // ============================================================
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#endif
 #include "build.h"
 #include "llm.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +47,7 @@ namespace mwb {
 // （实测项目路径 C++大作业 会被转成 ???? 后报
 //  "Cannot create temporary file in ...: No such file or directory"），
 // 所以不能直接用项目下的构建目录做 TMP/TEMP。
+#ifdef _WIN32
 static std::wstring pick_ascii_temp_dir() {
     auto ascii_only = [](const std::wstring& s) {
         for (const wchar_t c : s) if (c > 127) return false;
@@ -69,6 +82,7 @@ static std::wstring pick_ascii_temp_dir() {
     for (const auto& c : cands) if (writable(c)) return c;   // 没有纯 ASCII 的再退而求其次
     return std::wstring();
 }
+#endif
 
 
 namespace fs = std::filesystem;
@@ -157,6 +171,7 @@ bool safe_rel_name(const std::string& name) {
     return true;
 }
 
+#ifdef _WIN32
 std::wstring widen(const std::string& s) {
     if (s.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -191,6 +206,7 @@ std::wstring quote_arg(const std::wstring& arg) {
     out += L'"';
     return out;
 }
+#endif
 
 std::string format_cmd(const std::string& exe, const std::vector<std::string>& args) {
     std::string s = "\"" + exe + "\"";
@@ -277,6 +293,90 @@ ProcResult run_process(const std::string& exe,
     auto t0 = now_ms();
     if (exe.empty()) { r.error = "可执行文件路径为空"; return r; }
 
+#ifndef _WIN32
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        r.error = "创建管道失败";
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+        return r;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        r.error = "无法启动进程: " + exe;
+        r.duration_ms = now_ms() - t0;
+        return r;
+    }
+    if (pid == 0) {
+        if (!workdir.empty() && chdir(workdir.c_str()) != 0) _exit(127);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>(exe.c_str()));
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        execvp(exe.c_str(), argv.data());
+        _exit(127);
+    }
+    r.started = true;
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
+    auto drain = [&](int fd, std::string* sink, bool& open) {
+        char buf[8192];
+        for (;;) {
+            const ssize_t n = read(fd, buf, sizeof(buf));
+            if (n > 0) {
+                if (sink->size() < max_output_bytes) {
+                    const size_t take = std::min(static_cast<size_t>(n), max_output_bytes - sink->size());
+                    sink->append(buf, take);
+                    if (take < static_cast<size_t>(n)) r.truncated = true;
+                } else {
+                    r.truncated = true;
+                }
+                continue;
+            }
+            if (n == 0) { open = false; close(fd); }
+            break;
+        }
+    };
+    bool out_open = true, err_open = true;
+    const long long deadline = t0 + timeout_ms;
+    int status = 0;
+    while (out_open || err_open) {
+        if (now_ms() >= deadline) {
+            r.timed_out = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        pollfd fds[2];
+        int nfds = 0;
+        if (out_open) { fds[nfds].fd = out_pipe[0]; fds[nfds].events = POLLIN; ++nfds; }
+        if (err_open) { fds[nfds].fd = err_pipe[0]; fds[nfds].events = POLLIN; ++nfds; }
+        poll(fds, nfds, 50);
+        if (out_open) drain(out_pipe[0], &r.stdout_text, out_open);
+        if (err_open) drain(err_pipe[0], &r.stderr_text, err_open);
+        const pid_t waited = waitpid(pid, &status, WNOHANG);
+        if (waited == pid && !out_open && !err_open) break;
+    }
+    if (out_open) { drain(out_pipe[0], &r.stdout_text, out_open); if (out_open) close(out_pipe[0]); }
+    if (err_open) { drain(err_pipe[0], &r.stderr_text, err_open); if (err_open) close(err_pipe[0]); }
+    if (waitpid(pid, &status, 0) < 0 && !r.timed_out) {
+        r.error = "等待进程结束失败";
+    }
+    if (WIFEXITED(status)) r.exit_code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) r.exit_code = 128 + WTERMSIG(status);
+    r.stdout_text = utf8_sanitize(r.stdout_text);
+    r.stderr_text = utf8_sanitize(r.stderr_text);
+    r.duration_ms = now_ms() - t0;
+    if (r.timed_out) r.error = "进程执行超时（" + std::to_string(timeout_ms) + " ms）";
+    return r;
+#else
     std::wstring wexe = widen(exe);
     std::wstring cmdline = quote_arg(wexe);
     for (const auto& a : args) {
@@ -441,6 +541,7 @@ ProcResult run_process(const std::string& exe,
     r.duration_ms = now_ms() - t0;
     if (r.timed_out) r.error = "进程执行超时（" + std::to_string(timeout_ms) + " ms）";
     return r;
+#endif
 }
 
 // ============================================================
@@ -457,6 +558,7 @@ std::string find_exe_in_dir(const std::string& dir, const std::string& name) {
 }
 
 std::string find_on_path(const std::string& name) {
+#ifdef _WIN32
     wchar_t buf[4096];
     std::wstring wname = widen(name + ".exe");
     DWORD n = SearchPathW(nullptr, wname.c_str(), nullptr, 4096, buf, nullptr);
@@ -465,6 +567,20 @@ std::string find_on_path(const std::string& name) {
     n = SearchPathW(nullptr, widen(name).c_str(), nullptr, 4096, buf, nullptr);
     if (n > 0 && n < 4096) return narrow(std::wstring(buf, n));
     return "";
+#else
+    const char* path = std::getenv("PATH");
+    if (!path) return "";
+    std::stringstream ss(path);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+        if (dir.empty()) continue;
+        fs::path cand = fs::path(dir) / name;
+        std::error_code ec;
+        if (fs::exists(cand, ec) && !fs::is_directory(cand, ec) && access(cand.c_str(), X_OK) == 0)
+            return cand.generic_string();
+    }
+    return "";
+#endif
 }
 
 std::string probe_version(const std::string& exe) {
@@ -516,7 +632,11 @@ std::vector<std::string> arm_dir_candidates() {
 }
 
 std::string find_side_exe(const std::string& gcc, const std::string& name) {
+#ifdef _WIN32
     fs::path cand = fs::path(gcc).parent_path() / (name + ".exe");
+#else
+    fs::path cand = fs::path(gcc).parent_path() / name;
+#endif
     std::error_code ec;
     if (fs::exists(cand, ec)) return cand.generic_string();
     return find_on_path(name);
@@ -553,7 +673,13 @@ Toolchain detect_toolchain(const std::string& override_dir) {
     }
     for (const auto& d : dirs) {
         std::string gcc = d.empty() ? find_on_path("arm-none-eabi-gcc")
-                                    : find_exe_in_dir(d, "arm-none-eabi-gcc.exe");
+                                    : find_exe_in_dir(d,
+#ifdef _WIN32
+                                                      "arm-none-eabi-gcc.exe"
+#else
+                                                      "arm-none-eabi-gcc"
+#endif
+                                      );
         if (gcc.empty()) continue;
         tc.dir = d;
         tc.arm_gcc = gcc;
@@ -2081,7 +2207,13 @@ OneBuild build_external(const std::string& strategy, const Toolchain& tc,
         exe = pick_make_exe(tc);
         args = {"CC=" + tc.arm_gcc, "CXX=" + tc.arm_gcc,
                 "AR=" + (tc.dir.empty() ? std::string("arm-none-eabi-ar") :
-                         (fs::path(tc.dir) / "arm-none-eabi-ar.exe").generic_string()),
+                         (fs::path(tc.dir) /
+#ifdef _WIN32
+                          "arm-none-eabi-ar.exe"
+#else
+                          "arm-none-eabi-ar"
+#endif
+                          ).generic_string()),
                 "-j4"};
         log += "\n[make] " + format_cmd(exe, args) + "\n";
         ProcResult pr = run_process(exe, args, wd.generic_string(), 180000, opt.max_output_bytes);

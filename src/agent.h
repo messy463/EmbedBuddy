@@ -1,6 +1,7 @@
 #pragma once
 #include "common.h"
 #include "memory.h"
+#include "context_manager.h"
 #include <mutex>
 #include <map>
 #include <atomic>
@@ -77,6 +78,7 @@ private:
     std::map<std::string, json> projects_;   // project_id -> 工程元信息
     std::atomic<int> proj_seq_{0};
     SessionMemory memory_;
+    ContextManager context_;
     std::atomic<int> seq_{0};
     std::mutex id_mtx_;          // 任务/工程 ID 分配串行化，避免多实例 ID 冲突
     std::mutex queue_mtx_;

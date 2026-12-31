@@ -1,4 +1,21 @@
-.modal:has(.mem-desk) { width: min(900px, 94vw); }
+.modal:has(.mem-desk) { width: min(1040px, 96vw); max-height: 92vh; }
+.modal:has(.mem-desk) .modal-body { max-height: calc(92vh - 110px); overflow: auto; }
+.mem-overview { display: grid; gap: 12px; margin-bottom: 16px; }
+.mem-budget, .mem-summary-card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.mem-summary-card .mem-text { max-height: 150px; overflow: auto; }
+.mem-budget-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; margin-bottom: 8px; }
+.mem-budget-head span { color: var(--text-3); font-size: 12px; }
+.mem-budget-bar { height: 8px; background: var(--panel-3); border-radius: 99px; overflow: hidden; margin-bottom: 10px; }
+.mem-budget-bar i { display: block; height: 100%; background: var(--accent); }
+.mem-budget-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px 16px; margin: 0; }
+.mem-budget-grid dt { color: var(--text-3); font-size: 11px; }
+.mem-budget-grid dd { margin: 2px 0 0; }
+.mem-tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+.mem-tag { display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--text); font-size: 12px; }
+.mem-tag.pin { background: var(--amber-soft); }
+.mem-tag.err { background: var(--red-soft); }
+.mem-history-item { margin: 8px 0; }
+.mem-history-item pre { white-space: pre-wrap; }
 .mem-desk { display: grid; grid-template-columns: minmax(170px, .8fr) minmax(240px, 1.6fr); gap: 20px; }
 .mem-desk aside { min-width: 0; border-right: 1px solid var(--border); padding-right: 14px; }
 .mem-desk input[type=search] { width: 100%; padding: 8px; background: var(--bg-2); color: var(--text); border: 1px solid var(--border-2); border-radius: 6px; }
@@ -26,4 +43,5 @@
   .mem-desk { grid-template-columns: minmax(0,1fr); gap: 8px; }
   .mem-desk aside { padding-right: 0; border-right: 0; border-bottom: 1px solid var(--border); }
   .mem-desk nav { max-height: 20vh; }
+  .mem-budget-head { flex-direction: column; }
 }

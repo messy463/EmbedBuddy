@@ -1,4 +1,5 @@
 #include "agent.h"
+#include "context_manager.h"
 #include "diagnostic.h"
 #include "fsapi.h"
 #include "studio_records.h"
@@ -68,13 +69,21 @@ static json read_json_file(const std::string& path) {
 // 调用 Python 脚本提取 PDF 文本
 static std::string extract_pdf_text(const std::string& path) {
     std::string cmd = "python extract_pdf.py \"" + path + "\"";
+#ifdef _WIN32
     FILE* f = _popen(cmd.c_str(), "rb");
+#else
+    FILE* f = popen(cmd.c_str(), "r");
+#endif
     if (!f) return "";
     std::string out;
     char buf[8192];
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+#ifdef _WIN32
     _pclose(f);
+#else
+    pclose(f);
+#endif
     return out;
 }
 
@@ -86,6 +95,10 @@ static void use_executable_directory() {
         std::error_code ec;
         fs::current_path(fs::path(std::wstring(path, len)).parent_path(), ec);
     }
+#else
+    std::error_code ec;
+    auto exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) fs::current_path(exe.parent_path(), ec);
 #endif
 }
 
@@ -108,6 +121,14 @@ static std::string find_python_exe() {
     if (n > 0 && n < 4096) {
         std::wstring ws(buf, n);
         return std::string(ws.begin(), ws.end());
+    }
+#else
+    if (FILE* pipe = popen("command -v python3 || command -v python", "r")) {
+        char buf[4096] = {};
+        std::string path;
+        if (fgets(buf, sizeof(buf), pipe)) path = trim_copy(buf);
+        pclose(pipe);
+        if (!path.empty()) return path;
     }
 #endif
     return "";
@@ -422,6 +443,28 @@ int main() {
         res.set_content(agent.memory().dump(), "application/json; charset=utf-8");
     });
     SessionMemory session_memory;
+    ContextManager context_manager;
+    svr.Get("/api/memory/context", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(context_manager.status().dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/summary", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try { result = context_manager.update_summary(json::parse(req.body), status); }
+        catch (const json::exception&) { status = 400; result = {{"error", "滚动摘要数据格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法保存滚动摘要，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/summary/rollback", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try { result = context_manager.rollback_summary(json::parse(req.body), status); }
+        catch (const json::exception&) { status = 400; result = {{"error", "滚动摘要数据格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法回滚滚动摘要，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
     svr.Get(R"(/api/memory/(task_[0-9]+))", [&](const httplib::Request& req, httplib::Response& res) {
         int status = 200;
         auto result = session_memory.detail(req.matches[1], status);
