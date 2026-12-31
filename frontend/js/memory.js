@@ -4,6 +4,7 @@ const MemoryDesk = {
   open() {
     let rows = [], current = null, editing = false, saving = false, loadEpoch = 0;
     let host, list, pane, query, state, budgetBox, summaryBox, contextState = null;
+    let longTermBox, longTermState = null, activeTab = 'session';
     const clean = () => !editing || !current ||
       JSON.stringify(draft()) === JSON.stringify(fields(current));
     const leave = () => !saving && (clean() || window.confirm('要放弃尚未保存的记忆修改吗？'));
@@ -65,6 +66,138 @@ const MemoryDesk = {
       }
       renderBudget();
       renderSummary();
+    }
+    function itemCard(item, kind) {
+      return `<article class="mem-lt-item" data-id="${esc(item.id)}" data-kind="${kind}">
+        <div class="mem-budget-head"><strong>${esc(item.title || '未命名条目')}</strong>
+          <span>${item.enabled ? '已启用' : '已停用'}</span></div>
+        <div class="mem-text">${esc(item.content || '')}</div>
+        <div class="mem-actions">
+          <button type="button" class="btn ghost" data-act="edit">编辑</button>
+          <button type="button" class="btn ghost" data-act="toggle">${item.enabled ? '停用' : '启用'}</button>
+          <button type="button" class="btn ghost" data-act="delete">删除</button>
+        </div></article>`;
+    }
+    function renderLongTerm() {
+      if (!longTermBox) return;
+      const merge = (longTermState && longTermState.merge) || {};
+      const prefs = (longTermState && longTermState.preferences) || [];
+      const exps = (longTermState && longTermState.experiences) || [];
+      const last = merge.last_merged_at ? new Date(merge.last_merged_at).toLocaleString() : '尚未整理';
+      longTermBox.innerHTML = `<section class="mem-lt">
+        <div class="mem-budget">
+          <div class="mem-budget-head"><strong>自动归并状态</strong>
+            <button type="button" class="btn" id="mem-consolidate">立即整理 / 压缩</button></div>
+          <dl class="mem-budget-grid">
+            <div><dt>归并周期</dt><dd>每 ${merge.interval || 5} 个新任务</dd></div>
+            <div><dt>已归并任务</dt><dd>${merge.merged_count || 0} 个</dd></div>
+            <div><dt>下次自动归并</dt><dd>还剩 ${merge.tasks_until_next ?? (merge.interval || 5)} 个任务</dd></div>
+            <div><dt>上次整理</dt><dd>${esc(last)} · ${esc(merge.mode || '未执行')}</dd></div>
+          </dl>
+        </div>
+        <h4>硬件与开发偏好</h4>
+        <div class="mem-lt-list">${prefs.map(x => itemCard(x, 'preference')).join('') || '<div class="muted">尚未提炼偏好。完成若干任务或点击立即整理后会出现。</div>'}</div>
+        <h4>排错与编译经验</h4>
+        <div class="mem-lt-list">${exps.map(x => itemCard(x, 'experience')).join('') || '<div class="muted">尚未提炼排错经验。</div>'}</div>
+        <div class="mem-actions"><button type="button" class="btn ghost" id="mem-lt-history">查看 / 回滚长期记忆历史</button></div>
+      </section>`;
+      $('#mem-consolidate', longTermBox).onclick = consolidateNow;
+      $('#mem-lt-history', longTermBox).onclick = showLongTermHistory;
+      longTermBox.querySelectorAll('.mem-lt-item').forEach(card => {
+        card.querySelectorAll('button[data-act]').forEach(btn => {
+          btn.onclick = () => mutateLongTerm(card.dataset.kind, card.dataset.id, btn.dataset.act, card);
+        });
+      });
+    }
+    async function refreshLongTerm() {
+      try { longTermState = await API.get('/api/memory/long_term'); }
+      catch (e) { longTermState = null; }
+      renderLongTerm();
+    }
+    async function consolidateNow() {
+      try {
+        await API.post('/api/memory/consolidate', {});
+        await refreshContext();
+        await refreshLongTerm();
+        toast('已完成记忆整理与压缩', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    async function mutateLongTerm(kind, id, act, card) {
+      if (!longTermState) return;
+      try {
+        if (act === 'edit') {
+          const title = card.querySelector('strong').textContent;
+          const content = card.querySelector('.mem-text').textContent;
+          openModal({
+            title: '编辑长期记忆',
+            body: `<form class="mem-form" id="mem-lt-form">
+              <label>标题</label><input id="mem-lt-title" type="text">
+              <label>内容</label><textarea id="mem-lt-content" rows="6"></textarea>
+              <div class="mem-error" role="alert"></div>
+              <div class="mem-actions"><button class="btn" type="submit">保存</button></div></form>`,
+            onMount(mask) {
+              $('#mem-lt-title', mask).value = title;
+              $('#mem-lt-content', mask).value = content;
+              $('#mem-lt-form', mask).onsubmit = async e => {
+                e.preventDefault();
+                try {
+                  longTermState = await API.post('/api/memory/long_term', {
+                    revision: longTermState.revision, action: 'update', kind, id,
+                    title: $('#mem-lt-title', mask).value, content: $('#mem-lt-content', mask).value
+                  });
+                  closeModal();
+                  MemoryDesk.open();
+                  toast('长期记忆已保存', 'ok');
+                } catch (err) { $('.mem-error', mask).textContent = err.message; }
+              };
+            }
+          });
+          return;
+        }
+        longTermState = await API.post('/api/memory/long_term', {
+          revision: longTermState.revision, action: act, kind, id
+        });
+        renderLongTerm();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    function showLongTermHistory() {
+      const history = (longTermState && longTermState.history) || [];
+      openModal({
+        title: '长期记忆历史版本',
+        body: history.length ? history.map(v => `<details class="mem-history-item">
+            <summary>版本 ${esc(String(v.revision))}</summary>
+            <pre>${esc(JSON.stringify({preferences: v.preferences, experiences: v.experiences}, null, 2))}</pre>
+            <button type="button" class="btn" data-rev="${esc(String(v.revision))}">回滚到此版本</button>
+          </details>`).join('') : '尚无修改历史',
+        onMount(mask) {
+          mask.querySelectorAll('button[data-rev]').forEach(btn => {
+            btn.onclick = async () => {
+              try {
+                await API.post('/api/memory/long_term/rollback', {
+                  revision: longTermState.revision, target_revision: Number(btn.dataset.rev)
+                });
+                closeModal();
+                MemoryDesk.open();
+                toast('已回滚长期记忆', 'ok');
+              } catch (err) { toast(err.message, 'err'); }
+            };
+          });
+        }
+      });
+    }
+    function switchTab(tab) {
+      activeTab = tab;
+      const session = tab === 'session';
+      if (budgetBox) budgetBox.parentElement.style.display = session ? '' : 'none';
+      if (host) host.style.display = session ? '' : 'none';
+      if (longTermBox) {
+        longTermBox.hidden = session;
+        longTermBox.style.display = session ? 'none' : '';
+      }
+      document.querySelectorAll('.mem-tab').forEach(btn => {
+        btn.setAttribute('aria-selected', btn.dataset.tab === tab ? 'true' : 'false');
+      });
+      if (!session) refreshLongTerm();
     }
     function editSummary() {
       const summary = contextState && contextState.summary;
@@ -265,10 +398,15 @@ const MemoryDesk = {
     }
     openModal({
       title: '会话记忆', beforeClose: leave,
-      body: `<section class="mem-overview"><div class="mem-budget"></div><div class="mem-summary"></div></section>
+      body: `<div class="mem-tabs" role="tablist">
+          <button type="button" class="mem-tab" data-tab="session" aria-selected="true">会话与滚动摘要</button>
+          <button type="button" class="mem-tab" data-tab="longterm" aria-selected="false">长期记忆</button>
+        </div>
+        <section class="mem-overview"><div class="mem-budget"></div><div class="mem-summary"></div></section>
         <section class="mem-desk"><aside><input type="search" aria-label="搜索记忆" placeholder="搜索需求、芯片或外设">
         <div class="mem-count muted" role="status"></div><nav aria-label="记忆列表"></nav></aside>
-        <article aria-label="记忆详情">正在读取记忆…</article></section>`,
+        <article aria-label="记忆详情">正在读取记忆…</article></section>
+        <section class="mem-longterm" hidden></section>`,
       onMount(mask) {
         const sessions = document.createElement('button');
         sessions.className = 'btn'; sessions.textContent = '查看完整聊天历史';
@@ -277,7 +415,9 @@ const MemoryDesk = {
         host = $('.mem-desk', mask); list = $('nav', host); pane = $('article', host);
         state = $('.mem-count', host); query = $('input[type=search]', host);
         budgetBox = $('.mem-budget', mask); summaryBox = $('.mem-summary', mask);
+        longTermBox = $('.mem-longterm', mask);
         query.oninput = showList;
+        mask.querySelectorAll('.mem-tab').forEach(btn => btn.onclick = () => switchTab(btn.dataset.tab));
         load();
       }
     });

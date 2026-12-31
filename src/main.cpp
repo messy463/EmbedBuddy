@@ -465,6 +465,38 @@ int main() {
         res.status = status;
         res.set_content(result.dump(), "application/json; charset=utf-8");
     });
+    svr.Get("/api/memory/long_term", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(context_manager.long_term().status().dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/long_term", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try { result = context_manager.long_term().update(json::parse(req.body), status); }
+        catch (const json::exception&) { status = 400; result = {{"error", "长期记忆数据格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法保存长期记忆，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/long_term/rollback", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try { result = context_manager.long_term().rollback(json::parse(req.body), status); }
+        catch (const json::exception&) { status = 400; result = {{"error", "长期记忆数据格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法回滚长期记忆，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/consolidate", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try {
+            json body = req.body.empty() ? json::object() : json::parse(req.body);
+            result = context_manager.consolidate(body, status);
+        } catch (const json::exception&) { status = 400; result = {{"error", "整理请求格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法整理记忆，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
     svr.Get(R"(/api/memory/(task_[0-9]+))", [&](const httplib::Request& req, httplib::Response& res) {
         int status = 200;
         auto result = session_memory.detail(req.matches[1], status);

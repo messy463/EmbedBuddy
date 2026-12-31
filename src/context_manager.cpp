@@ -198,13 +198,40 @@ json ContextEntities::to_json() const {
     return {{"mcus", mcus}, {"pins", pins}, {"peripherals", peripherals}, {"errors", errors}};
 }
 
+bool is_summary_meta_text(const std::string& text) {
+    return text.find("【滚动摘要】") != std::string::npos ||
+           text.find("已压缩") != std::string::npos ||
+           text.find("原文仍完整保存") != std::string::npos ||
+           text.find("【关键约束保留】") != std::string::npos ||
+           text.find("任务要点") != std::string::npos;
+}
+
+bool is_real_error_text(const std::string& text) {
+    if (text.empty() || is_summary_meta_text(text)) return false;
+    std::string low = text;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return low.find("error") != std::string::npos ||
+           low.find("fail") != std::string::npos ||
+           text.find("失败") != std::string::npos ||
+           text.find("报错") != std::string::npos ||
+           text.find("错误") != std::string::npos ||
+           text.find("冲突") != std::string::npos ||
+           text.find("HardFault") != std::string::npos ||
+           low.find("undefined reference") != std::string::npos;
+}
+
 ContextEntities ContextEntities::from_json(const json& j) {
     ContextEntities e;
     if (!j.is_object()) return e;
     if (j.contains("mcus") && j["mcus"].is_array()) e.mcus = j["mcus"];
     if (j.contains("pins") && j["pins"].is_array()) e.pins = j["pins"];
     if (j.contains("peripherals") && j["peripherals"].is_array()) e.peripherals = j["peripherals"];
-    if (j.contains("errors") && j["errors"].is_array()) e.errors = j["errors"];
+    if (j.contains("errors") && j["errors"].is_array()) {
+        for (const auto& item : j["errors"])
+            if (item.is_string() && is_real_error_text(item.get<std::string>()))
+                add_unique(e.errors, item.get<std::string>());
+    }
     return e;
 }
 
@@ -212,7 +239,9 @@ void ContextEntities::merge(const ContextEntities& other) {
     for (const auto& v : other.mcus) if (v.is_string()) add_unique(mcus, v.get<std::string>());
     for (const auto& v : other.pins) if (v.is_string()) add_unique(pins, v.get<std::string>());
     for (const auto& v : other.peripherals) if (v.is_string()) add_unique(peripherals, v.get<std::string>());
-    for (const auto& v : other.errors) if (v.is_string()) add_unique(errors, v.get<std::string>());
+    for (const auto& v : other.errors)
+        if (v.is_string() && is_real_error_text(v.get<std::string>()))
+            add_unique(errors, v.get<std::string>());
 }
 
 bool ContextEntities::contains_all(const ContextEntities& required) const {
@@ -253,10 +282,14 @@ ContextEntities ContextEntities::extract(const json& records) {
         const auto text = record_text(row);
         collect_regex(text, mcu_re, e.mcus, false);
         collect_regex(text, pin_re, e.pins, true);
-        collect_regex(text, err_re, e.errors, false);
+        json extracted_errors = json::array();
+        collect_regex(text, err_re, extracted_errors, false);
+        for (const auto& item : extracted_errors)
+            if (item.is_string() && is_real_error_text(item.get<std::string>()))
+                add_unique(e.errors, utf8_clean(item.get<std::string>()));
         if (row.contains("summary") && row["summary"].is_string()) {
             const auto& summary = row["summary"].get_ref<const std::string&>();
-            if (summary.find("失败") != std::string::npos || summary.find("error") != std::string::npos)
+            if (is_real_error_text(summary) && summary.size() <= 120)
                 add_unique(e.errors, utf8_clean(utf8_prefix(summary, 80)));
         }
     }
@@ -313,7 +346,7 @@ std::string ContextManager::rule_compress(const json& records, const ContextEnti
 }
 
 ContextManager::ContextManager(std::filesystem::path root)
-    : root_(std::move(root)), memory_(root_) {}
+    : root_(root), memory_(root), long_term_(std::move(root)) {}
 
 void ContextManager::set_compressor_for_test(Compressor compressor) {
     compressor_ = std::move(compressor);
@@ -434,6 +467,9 @@ json ContextManager::assemble_locked(bool compact) {
     auto enabled = load_enabled();
     json summary = compact ? compact_locked(enabled, budget) : load_summary();
     json history = json::array();
+    auto digest = long_term_.enabled_digest(std::max<size_t>(400, budget.byte_limit / 4));
+    if (digest.is_object() && digest.contains("input"))
+        history.push_back(std::move(digest));
     std::set<std::string> covered;
     if (summary.is_object() && summary.contains("covered_task_ids") && summary["covered_task_ids"].is_array()) {
         for (const auto& id : summary["covered_task_ids"])
@@ -463,9 +499,19 @@ json ContextManager::assemble_locked(bool compact) {
         recent.push_back(std::move(item));
     }
     // 与旧 context() 一样：未压缩时最多取最近 10 条，且最旧在前、最新在后。
-    if (history.empty() && recent.size() > 10)
+    const bool only_long_term = history.size() == 1 && history.front().value("kind", "") == "long_term";
+    if ((history.empty() || only_long_term) && recent.size() > 10)
         recent.erase(recent.begin(), recent.end() - 10);
     for (auto& item : recent) history.push_back(std::move(item));
+    while (history.size() > 1 &&
+           (history.dump().size() > budget.byte_limit ||
+            estimate_tokens(history.dump()) > budget.token_limit)) {
+        // 优先丢掉较早的未压缩原文，保留长期记忆与滚动摘要。
+        auto it = history.begin();
+        if (it->value("kind", "") == "long_term" || it->value("kind", "") == "rolling_summary") ++it;
+        if (it != history.end() && it + 1 != history.end()) history.erase(it);
+        else break;
+    }
     return history;
 }
 
@@ -504,7 +550,12 @@ json ContextManager::status() {
             {"over_budget", static_cast<int>(enabled.size()) > budget.round_limit ||
                             bytes > budget.byte_limit || tokens > budget.token_limit}
         }},
-        {"summary", summary.is_object() ? summary : json(nullptr)},
+        {"summary", [&] {
+            if (!summary.is_object()) return json(nullptr);
+            auto cleaned = summary;
+            cleaned["entities"] = ContextEntities::from_json(summary.value("entities", json::object())).to_json();
+            return cleaned;
+        }()},
         {"assembled", assembled}
     };
 }
@@ -526,7 +577,30 @@ bool ContextManager::maybe_compact() {
     SummaryLock lock(root_);
     if (!lock.acquired) return false;
     compact_locked(load_enabled(), load_budget());
+    long_term_.maybe_auto_merge();
     return true;
+}
+
+json ContextManager::consolidate(const json& body, int& status) {
+    (void)body;
+    SummaryLock lock(root_);
+    if (!lock.acquired) return failure(500, status, "无法锁定上下文文件");
+    auto enabled = load_enabled();
+    auto budget = load_budget();
+    // 手动整理时即使尚未超限，也把较早记忆压进滚动摘要，便于界面立即看到压缩结果。
+    ContextBudget forced = budget;
+    if (static_cast<int>(enabled.size()) > forced.keep_recent)
+        forced.round_limit = std::min(forced.round_limit, std::max(1, forced.keep_recent));
+    auto summary = compact_locked(enabled, forced);
+    int merge_status = 200;
+    auto merged = long_term_.consolidate(true, merge_status);
+    if (merge_status != 200) {
+        status = merge_status;
+        return merged;
+    }
+    status = 200;
+    return {{"ok", true}, {"summary", summary.is_object() ? summary : json(nullptr)},
+            {"long_term", merged}};
 }
 
 json ContextManager::update_summary(const json& body, int& status) {

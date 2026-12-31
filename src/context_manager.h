@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "memory.h"
+#include "long_term_memory.h"
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -40,18 +41,21 @@ public:
     static std::string rule_compress(const json& records, const ContextEntities& entities);
 
     json status();                                   // 预算、摘要、覆盖范围
-    json assemble_for_understand();                  // 滚动摘要 + 最近未压缩原文
+    json assemble_for_understand();                  // 长期记忆 + 滚动摘要 + 最近未压缩原文
     json assemble_for_codegen();                     // 后续阶段：代码生成上下文
     json assemble_for_repair();                      // 后续阶段：编译修复上下文
     json update_summary(const json& body, int& status);
     json rollback_summary(const json& body, int& status);
+    json consolidate(const json& body, int& status); // 手动整理滚动摘要与长期记忆
     bool maybe_compact();
 
     void set_compressor_for_test(Compressor compressor);
+    LongTermMemory& long_term() { return long_term_; }
 
 private:
     std::filesystem::path root_;
     SessionMemory memory_;
+    LongTermMemory long_term_;
     Compressor compressor_;
 
     json load_enabled() const;

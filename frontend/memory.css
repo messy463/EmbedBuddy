@@ -14,6 +14,11 @@
 .mem-tag { display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--text); font-size: 12px; }
 .mem-tag.pin { background: var(--amber-soft); }
 .mem-tag.err { background: var(--red-soft); }
+.mem-tabs { display: flex; gap: 8px; margin: 0 0 12px; }
+.mem-tab { padding: 6px 12px; border: 1px solid var(--border-2); background: var(--panel-2); color: var(--text-2); border-radius: 999px; cursor: pointer; }
+.mem-tab[aria-selected=true] { border-color: var(--accent); color: var(--text); background: var(--accent-soft); }
+.mem-lt-list { display: grid; gap: 10px; margin: 8px 0 16px; }
+.mem-lt-item { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
 .mem-history-item { margin: 8px 0; }
 .mem-history-item pre { white-space: pre-wrap; }
 .mem-desk { display: grid; grid-template-columns: minmax(170px, .8fr) minmax(240px, 1.6fr); gap: 20px; }

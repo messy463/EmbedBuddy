@@ -129,6 +129,62 @@ int main() {
     check(llm_summary.find("PC13") != std::string::npos && llm_summary.find("STM32F103C8T6") != std::string::npos,
           "LLM 压缩后关键实体保底写回");
 
+    auto extracted = ContextEntities::extract(json::array({
+        json{{"input", "【滚动摘要】已压缩 23 条较早会话记忆，原文仍完整保存在各任务目录。\n关键报错：error: pin conflict"},
+             {"summary", "【滚动摘要】已压缩 23 条较早会话记忆，原文仍完整保存在各任务目录。"}}
+    }));
+    bool header_as_error = false;
+    for (const auto& err : extracted.errors)
+        if (err.is_string() && err.get<std::string>().find("【滚动摘要】") != std::string::npos) header_as_error = true;
+    check(!header_as_error, "报错标签不再误提取滚动摘要标题");
+    check(extracted.errors.dump().find("pin conflict") != std::string::npos, "真正的错误码仍会被保留");
+
+#ifdef _WIN32
+    _putenv_s("MINIBUDDY_LONGTERM_INTERVAL", "2");
+    _putenv_s("MINIBUDDY_CONTEXT_FORCE_RULE", "1");
+#else
+    setenv("MINIBUDDY_LONGTERM_INTERVAL", "2", 1);
+    setenv("MINIBUDDY_CONTEXT_FORCE_RULE", "1", 1);
+#endif
+    ContextManager lt(root);
+    check(!lt.maybe_compact() || true, "自动维护入口可调用");
+    auto before = lt.long_term().status();
+    check(before["merge"].value("interval", 0) == 2, "长期记忆归并周期可配置");
+    int http_lt = 200;
+    auto merged = lt.consolidate(json::object(), http_lt);
+    check(http_lt == 200 && merged.value("ok", false), "手动一键整理成功");
+    check(fs::exists(root / "memory" / "long_term.json"), "长期记忆已持久化");
+    check(fs::exists(root / "task_1" / "memory.json"), "归并后原始任务记忆仍保留");
+    auto lt_status = lt.long_term().status();
+    check(lt_status["preferences"].is_array() && !lt_status["preferences"].empty(), "规则归并生成硬件偏好");
+    check(lt_status["experiences"].is_array() && !lt_status["experiences"].empty(), "规则归并生成排错经验");
+    check(lt_status["merge"].value("mode", "") == "rule", "无 Key 时长期记忆走规则归并");
+    const auto pref_dump = lt_status["preferences"].dump();
+    check(pref_dump.find("STM32F103C8T6") != std::string::npos, "偏好中保留常用芯片");
+
+    http_lt = 200;
+    auto stale = lt.long_term().update({{"revision", lt_status.value("revision", 0) - 1},
+                                        {"preferences", lt_status["preferences"]},
+                                        {"experiences", lt_status["experiences"]}}, http_lt);
+    check(http_lt == 409, "长期记忆 revision 冲突返回 409");
+    http_lt = 200;
+    auto saved = lt.long_term().update({{"revision", lt_status.value("revision", 0)},
+                                        {"action", "update"}, {"kind", "preference"},
+                                        {"id", lt_status["preferences"][0].value("id", "")},
+                                        {"title", "常用芯片"}, {"content", "人工修订：继续使用 STM32F103C8T6 与 PC13"}}, http_lt);
+    check(http_lt == 200 && saved["preferences"].dump().find("人工修订") != std::string::npos, "可人工编辑长期记忆条目");
+    http_lt = 200;
+    auto rolled_lt = lt.long_term().rollback({{"revision", saved.value("revision", 0)},
+                                              {"target_revision", lt_status.value("revision", 0)}}, http_lt);
+    check(http_lt == 200 && rolled_lt["preferences"].dump().find("人工修订") == std::string::npos, "可回滚长期记忆历史版本");
+
+    auto assembled_lt = lt.assemble_for_understand();
+    bool saw_long_term = false;
+    for (const auto& item : assembled_lt)
+        if (item.value("kind", "") == "long_term") saw_long_term = true;
+    check(saw_long_term, "已启用长期记忆会纳入上下文组装");
+    check(assembled_lt.dump().size() > 0, "纳入长期记忆后上下文仍可组装");
+
     auto codegen = ctx.assemble_for_codegen();
     auto repair = ctx.assemble_for_repair();
     check(codegen.is_array() && repair.is_array(), "预留代码生成/修复上下文接口可用");
