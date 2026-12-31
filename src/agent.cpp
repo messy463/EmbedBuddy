@@ -805,7 +805,7 @@ void Agent::understand(Task& task) {
     std::string low = to_lower(s);
     low = std::regex_replace(low,std::regex("tb\\s*-?\\s*6612(?:fng)?"),"tb6612");
 
-    json history = context_.assemble_for_understand();
+    json history = context_.assemble_for_understand({{"input", task.input}});
     const auto conversation = task.spec.value("conversation", json::array());
 
     task.platform = "stm32";
@@ -826,8 +826,16 @@ void Agent::understand(Task& task) {
     }
     // 多轮上下文记忆：未显式指定平台时，复用上次任务的平台/MCU
     if (!explicit_platform && !history.empty()) {
-        task.platform = history.back().value("platform", task.platform);
-        task.mcu = history.back().value("mcu", task.mcu);
+        for (auto it = history.rbegin(); it != history.rend(); ++it) {
+            if (!it->is_object()) continue;
+            const auto kind = it->value("kind", "");
+            if (!kind.empty() && kind != "task") continue;
+            if (it->contains("mcu") && (*it)["mcu"].is_string() && !(*it)["mcu"].get<std::string>().empty()) {
+                task.platform = it->value("platform", task.platform);
+                task.mcu = it->value("mcu", task.mcu);
+                break;
+            }
+        }
     }
 
     json features = json::array();
@@ -1578,8 +1586,20 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
     } else if (step.tool == "firmware_codegen") {
         step.args["platform"] = task.platform;
         step.args["mcu"] = task.mcu;
+        json query = {{"input", task.input}, {"platform", task.platform}, {"mcu", task.mcu},
+                      {"features", task.spec.value("features", json::array())}, {"purpose", "codegen"}};
+        auto recalled = context_.recall(query);
+        task.spec["recalled_memory"] = recalled.value("assembled", json::array());
+        task.spec["recalled_preferences"] = recalled.value("preferences", json::array());
         step.args["spec"] = task.spec;
         step.args["spec"]["_task_id"] = task.id;
+        try {
+            std::ofstream rf("output/" + task.id + "/recall_codegen.json", std::ios::binary);
+            rf << recalled.dump(2);
+        } catch (...) {}
+        emit(task, "memory_recall", step.id, "代码生成已召回相关长期记忆与历史任务",
+             {{"tasks", recalled.value("tasks", json::array()).size()},
+              {"preferences", recalled.value("preferences", json::array()).size()}});
     } else if (step.tool == "hardware_doc_generator") {
         step.args["mcu"] = task.mcu;
         step.args["assigns"] = task.spec["assigns"];
@@ -1594,6 +1614,16 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
         step.args["mcu"] = task.mcu;
         step.args["task_id"] = task.id;
         step.args["source_export"] = !task.project_mode && task.spec.value("delivery", "") == "source_export";
+        json repair_query = {{"input", task.input}, {"platform", task.platform}, {"mcu", task.mcu},
+                             {"features", task.spec.value("features", json::array())}, {"purpose", "repair"}};
+        auto repair_recall = context_.recall(repair_query);
+        step.args["repair_memory"] = repair_recall;
+        try {
+            std::ofstream rf("output/" + task.id + "/recall_repair.json", std::ios::binary);
+            rf << repair_recall.dump(2);
+        } catch (...) {}
+        emit(task, "memory_recall", step.id, "编译修复已召回相关排错经验",
+             {{"experiences", repair_recall.value("experiences", json::array()).size()}});
         if (task.project_mode) {
             // 编译修改后的工作副本，使用受控 arm-direct 构建
             std::map<std::string, std::string> files =

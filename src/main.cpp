@@ -486,6 +486,13 @@ int main() {
         res.status = status;
         res.set_content(result.dump(), "application/json; charset=utf-8");
     });
+    svr.Post("/api/memory/recall", [&](const httplib::Request& req, httplib::Response& res) {
+        json result;
+        try { result = context_manager.recall(req.body.empty() ? json::object() : json::parse(req.body)); }
+        catch (const json::exception&) { res.status = 400; result = {{"error", "召回请求格式不正确"}}; }
+        catch (const std::exception&) { res.status = 500; result = {{"error", "无法执行相关性召回"}}; }
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
     svr.Post("/api/memory/consolidate", [&](const httplib::Request& req, httplib::Response& res) {
         int status = 200;
         json result;

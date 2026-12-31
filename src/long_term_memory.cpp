@@ -2,6 +2,7 @@
 #include "context_manager.h"
 #include "llm.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <fstream>
 #include <map>
@@ -108,6 +109,12 @@ bool atomic_write(const fs::path& path, const json& record) {
 std::string upper_copy(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return s;
+}
+
+std::string lower_copy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
 
@@ -261,6 +268,7 @@ json LongTermMemory::load_records() const {
     auto rows = memory_.list();
     if (!rows.is_array()) return records;
     for (const auto& row : rows) {
+        if (!row.value("enabled", false)) continue;
         int status = 200;
         auto detail = memory_.detail(row.value("id", ""), status);
         records.push_back(status == 200 ? detail : row);
@@ -295,13 +303,28 @@ json LongTermMemory::rule_merge(const json& records, const json& current) const 
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             return s;
         }();
-        std::string role;
-        if (low.find("led") != std::string::npos || blob.find("灯") != std::string::npos) role = "LED";
-        else if (low.find("key") != std::string::npos || blob.find("按键") != std::string::npos) role = "按键";
-        else if (low.find("usart") != std::string::npos || low.find("uart") != std::string::npos || blob.find("串口") != std::string::npos)
-            role = "串口";
-        for (std::sregex_iterator it(blob.begin(), blob.end(), pin_re), end; it != end; ++it)
-            pin_roles[role.empty() ? "常用引脚" : role].insert(upper_copy(it->str()));
+        for (std::sregex_iterator it(blob.begin(), blob.end(), pin_re), end; it != end; ++it) {
+            const auto pin = upper_copy(it->str());
+            const auto begin = it->position() > 12 ? static_cast<size_t>(it->position() - 12) : 0;
+            const auto window = lower_copy(blob.substr(begin, 28));
+            std::string role = "常用引脚";
+            const bool analog = pin.size() >= 2 && pin[0] == 'A' && std::isdigit(static_cast<unsigned char>(pin[1]));
+            const bool serial_pin = pin == "PA9" || pin == "PA10" || pin == "PA2" || pin == "PA3" ||
+                                    pin == "PB10" || pin == "PB11" || pin == "D0" || pin == "D1";
+            if (analog && window.find("usart") == std::string::npos && window.find("uart") == std::string::npos &&
+                window.find("串口") == std::string::npos && window.find("tx") == std::string::npos)
+                role = "模拟";
+            else if (serial_pin || window.find("usart") != std::string::npos || window.find("uart") != std::string::npos ||
+                     window.find("串口") != std::string::npos || window.find("tx") != std::string::npos ||
+                     window.find("rx") != std::string::npos)
+                role = "串口";
+            else if (window.find("led") != std::string::npos || blob.find("灯") != std::string::npos ||
+                     pin == "PC13" || pin == "D13" || pin == "GPIO2")
+                role = "LED";
+            else if (window.find("key") != std::string::npos || window.find("按键") != std::string::npos || pin == "PB5")
+                role = "按键";
+            pin_roles[role].insert(pin);
+        }
         for (std::sregex_iterator it(blob.begin(), blob.end(), baud_re), end; it != end; ++it) {
             auto value = it->str(1).empty() ? it->str(2) : it->str(1);
             if (!value.empty()) baud_count[value]++;
@@ -309,7 +332,8 @@ json LongTermMemory::rule_merge(const json& records, const json& current) const 
         const auto summary = row.value("summary", "");
         if (summary.find("失败") != std::string::npos || low.find("error") != std::string::npos ||
             blob.find("冲突") != std::string::npos || blob.find("失败原因") != std::string::npos) {
-            failures.push_back(row.value("id", "") + "：" + (summary.empty() ? utf8_prefix(row.value("input", ""), 60) : summary));
+            std::string reason = summary.empty() ? utf8_prefix(row.value("input", ""), 60) : summary;
+            failures.push_back(row.value("id", "") + "\t" + reason);
         }
     }
 
@@ -356,12 +380,26 @@ json LongTermMemory::rule_merge(const json& records, const json& current) const 
              "生成工程时优先沿用已验证的芯片、默认引脚和模块化驱动写法，避免无故改板型。",
              json::object());
 
-    int exp_n = 0;
+    std::map<std::string, std::pair<std::string, std::vector<std::string>>> grouped;
     for (const auto& failure_text : failures) {
-        std::string key = "fail:" + upper_copy(utf8_prefix(failure_text, 40));
-        add_exp(exps, key, "排错经验",
-                failure_text + "。后续遇到同类问题先核对其芯片、引脚冲突和失败原因，再改代码。",
-                json::object());
+        auto tab = failure_text.find('\t');
+        std::string id = tab == std::string::npos ? "" : failure_text.substr(0, tab);
+        std::string reason = tab == std::string::npos ? failure_text : failure_text.substr(tab + 1);
+        std::string key = "fail:" + upper_copy(reason);
+        grouped[key].first = reason;
+        if (!id.empty()) grouped[key].second.push_back(id);
+    }
+    int exp_n = 0;
+    for (const auto& kv : grouped) {
+        std::string sources;
+        for (const auto& id : kv.second.second) {
+            if (!sources.empty()) sources += "、";
+            sources += id;
+        }
+        add_exp(exps, kv.first, "排错经验",
+                kv.second.first + "。来源任务：" + (sources.empty() ? "未知" : sources) +
+                    "。后续遇到同类问题先核对其芯片、引脚冲突和失败原因，再改代码。",
+                {{"sources", kv.second.second}});
         if (++exp_n >= 12) break;
     }
     if (failures.empty()) {

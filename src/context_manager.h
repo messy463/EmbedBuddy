@@ -41,9 +41,10 @@ public:
     static std::string rule_compress(const json& records, const ContextEntities& entities);
 
     json status();                                   // 预算、摘要、覆盖范围
-    json assemble_for_understand();                  // 长期记忆 + 滚动摘要 + 最近未压缩原文
-    json assemble_for_codegen();                     // 后续阶段：代码生成上下文
-    json assemble_for_repair();                      // 后续阶段：编译修复上下文
+    json assemble_for_understand(const json& query = json::object());
+    json assemble_for_codegen(const json& query = json::object());
+    json assemble_for_repair(const json& query = json::object());
+    json recall(const json& query);                  // 相关性召回明细，供演示与日志
     json update_summary(const json& body, int& status);
     json rollback_summary(const json& body, int& status);
     json consolidate(const json& body, int& status); // 手动整理滚动摘要与长期记忆
@@ -62,7 +63,9 @@ private:
     json load_summary() const;
     bool save_summary(const json& record);
     json compact_locked(const json& enabled, const ContextBudget& budget);
-    json assemble_locked(bool compact);
+    json assemble_locked(bool compact, const json& query = json::object(),
+                         const std::string& purpose = "understand");
+    json recall_locked(const json& query, const std::string& purpose);
 };
 
 } // namespace mwb

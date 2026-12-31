@@ -462,14 +462,177 @@ json ContextManager::compact_locked(const json& enabled, const ContextBudget& bu
     return next;
 }
 
-json ContextManager::assemble_locked(bool compact) {
+namespace {
+std::string lower_copy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string query_blob(const json& query) {
+    std::ostringstream os;
+    os << query.value("input", "") << " " << query.value("platform", "") << " "
+       << query.value("mcu", "");
+    if (query.contains("features") && query["features"].is_array())
+        for (const auto& f : query["features"])
+            if (f.is_string()) os << " " << f.get<std::string>();
+    return os.str();
+}
+
+int relevance_score(const std::string& blob, const json& query) {
+    if (query.empty() || !query.is_object()) return 0;
+    const auto text = lower_copy(blob);
+    const auto q = lower_copy(query_blob(query));
+    int score = 0;
+    const auto mcu = lower_copy(query.value("mcu", ""));
+    const auto platform = lower_copy(query.value("platform", ""));
+    if (!mcu.empty() && text.find(mcu) != std::string::npos) score += 50;
+    if (!platform.empty() && text.find(platform) != std::string::npos) score += 18;
+    if (query.contains("features") && query["features"].is_array()) {
+        for (const auto& f : query["features"]) {
+            if (!f.is_string()) continue;
+            if (text.find(lower_copy(f.get<std::string>())) != std::string::npos) score += 14;
+        }
+    }
+    static const std::regex pin_re(R"(\b(p[a-e][0-9]{1,2}|gpio[0-9]{1,2}|[da][0-9]{1,2})\b)", std::regex::icase);
+    std::set<std::string> qpins;
+    for (std::sregex_iterator it(q.begin(), q.end(), pin_re), end; it != end; ++it) qpins.insert(it->str());
+    for (const auto& pin : qpins)
+        if (text.find(pin) != std::string::npos) score += 12;
+    for (const auto* word : {"led", "key", "usart", "uart", "pwm", "dht11", "buzzer", "motor", "adc"})
+        if (q.find(word) != std::string::npos && text.find(word) != std::string::npos) score += 6;
+    if (q.find("串口") != std::string::npos && (text.find("usart") != std::string::npos || text.find("串口") != std::string::npos))
+        score += 6;
+    if (q.find("按键") != std::string::npos && (text.find("key") != std::string::npos || text.find("按键") != std::string::npos))
+        score += 6;
+    return score;
+}
+
+json task_item(const json& row, int score) {
+    json item;
+    item["kind"] = "task";
+    item["id"] = row.value("id", "");
+    item["input"] = row.value("input", "");
+    item["platform"] = row.value("platform", "");
+    item["mcu"] = row.value("mcu", "");
+    item["features"] = row.value("features", json::array());
+    item["score"] = score;
+    return item;
+}
+} // namespace
+
+json ContextManager::recall_locked(const json& query, const std::string& purpose) {
+    const auto budget = load_budget();
+    auto enabled = load_enabled();
+    json summary = load_summary();
+    auto store = long_term_.snapshot();
+    json prefs = json::array();
+    json exps = json::array();
+    json tasks = json::array();
+
+    auto consider_lt = [&](const json& items, json& dest, const char* kind) {
+        for (const auto& item : items) {
+            if (!item.is_object() || !item.value("enabled", true)) continue;
+            const auto blob = item.value("title", "") + " " + item.value("content", "") + " " + item.dump();
+            int score = relevance_score(blob, query);
+            if (purpose == "codegen" && std::string(kind) == "preference") score += 8;
+            if (purpose == "repair" && std::string(kind) == "experience") score += 10;
+            if (!query.empty() && score <= 0) continue;
+            json row = item;
+            row["kind"] = kind;
+            row["score"] = score;
+            dest.push_back(std::move(row));
+        }
+        std::sort(dest.begin(), dest.end(), [](const json& a, const json& b) {
+            return a.value("score", 0) > b.value("score", 0);
+        });
+        if (dest.size() > 6) dest.erase(dest.begin() + 6, dest.end());
+    };
+    consider_lt(store.value("preferences", json::array()), prefs, "preference");
+    consider_lt(store.value("experiences", json::array()), exps, "experience");
+
+    for (const auto& row : enabled) {
+        const auto blob = row.value("input", "") + " " + row.value("mcu", "") + " " +
+                          row.value("platform", "") + " " + row.value("summary", "");
+        int score = relevance_score(blob, query);
+        if (!query.empty() && score <= 0) continue;
+        tasks.push_back(task_item(row, score));
+    }
+    std::sort(tasks.begin(), tasks.end(), [](const json& a, const json& b) {
+        if (a.value("score", 0) != b.value("score", 0)) return a.value("score", 0) > b.value("score", 0);
+        return a.value("id", "") > b.value("id", "");
+    });
+    if (tasks.size() > 8) tasks.erase(tasks.begin() + 8, tasks.end());
+
+    json assembled = assemble_locked(false, query, purpose);
+    return {
+        {"query", query},
+        {"purpose", purpose},
+        {"preferences", prefs},
+        {"experiences", exps},
+        {"tasks", tasks},
+        {"summary", summary.is_object() ? summary : json(nullptr)},
+        {"assembled", assembled},
+        {"budget", {
+            {"byte_limit", budget.byte_limit},
+            {"token_limit", budget.token_limit},
+            {"assembled_bytes", assembled.dump().size()},
+            {"assembled_tokens", estimate_tokens(assembled.dump())}
+        }}
+    };
+}
+
+json ContextManager::assemble_locked(bool compact, const json& query, const std::string& purpose) {
     const auto budget = load_budget();
     auto enabled = load_enabled();
     json summary = compact ? compact_locked(enabled, budget) : load_summary();
     json history = json::array();
-    auto digest = long_term_.enabled_digest(std::max<size_t>(400, budget.byte_limit / 4));
-    if (digest.is_object() && digest.contains("input"))
-        history.push_back(std::move(digest));
+    const bool ranked = query.is_object() && !query.empty();
+
+    auto store = long_term_.snapshot();
+    json lt_items = json::array();
+    auto push_lt = [&](const json& items, const char* kind) {
+        std::vector<json> scored;
+        for (const auto& item : items) {
+            if (!item.is_object() || !item.value("enabled", true)) continue;
+            const auto blob = item.value("title", "") + " " + item.value("content", "");
+            int score = ranked ? relevance_score(blob + " " + item.dump(), query) : 1;
+            if (purpose == "codegen" && std::string(kind) == "preference") score += 8;
+            if (purpose == "repair" && std::string(kind) == "experience") score += 10;
+            if (ranked && score <= 0) continue;
+            json row = {{"kind", kind}, {"role", "memory"}, {"input", item.value("title", "") + "：" + item.value("content", "")},
+                        {"platform", ""}, {"mcu", item.value("mcu", "")}, {"features", json::array()}, {"score", score}};
+            scored.push_back(std::move(row));
+        }
+        std::sort(scored.begin(), scored.end(), [](const json& a, const json& b) {
+            return a.value("score", 0) > b.value("score", 0);
+        });
+        for (size_t i = 0; i < scored.size() && i < 4; ++i) lt_items.push_back(scored[i]);
+    };
+    if (purpose != "repair") push_lt(store.value("preferences", json::array()), "preference");
+    push_lt(store.value("experiences", json::array()), "experience");
+    if (purpose == "repair") push_lt(store.value("preferences", json::array()), "preference");
+    for (auto& item : lt_items) history.push_back(std::move(item));
+
+    std::set<std::string> used;
+    if (ranked) {
+        std::vector<json> scored;
+        for (const auto& row : enabled) {
+            const auto blob = row.value("input", "") + " " + row.value("mcu", "") + " " +
+                              row.value("platform", "") + " " + row.value("summary", "");
+            int score = relevance_score(blob, query);
+            if (score <= 0) continue;
+            scored.push_back(task_item(row, score));
+        }
+        std::sort(scored.begin(), scored.end(), [](const json& a, const json& b) {
+            return a.value("score", 0) > b.value("score", 0);
+        });
+        for (size_t i = 0; i < scored.size() && i < 6; ++i) {
+            used.insert(scored[i].value("id", ""));
+            history.push_back(scored[i]);
+        }
+    }
+
     std::set<std::string> covered;
     if (summary.is_object() && summary.contains("covered_task_ids") && summary["covered_task_ids"].is_array()) {
         for (const auto& id : summary["covered_task_ids"])
@@ -487,30 +650,53 @@ json ContextManager::assemble_locked(bool compact) {
             item["mcu"] = entities.mcus.back();
         history.push_back(std::move(item));
     }
+
     json recent = json::array();
     for (const auto& row : enabled) {
         const auto id = row.value("id", "");
-        if (covered.count(id)) continue;
-        json item;
-        item["input"] = row.value("input", "");
-        item["platform"] = row.value("platform", "");
-        item["mcu"] = row.value("mcu", "");
-        item["features"] = row.value("features", json::array());
-        recent.push_back(std::move(item));
+        if (covered.count(id) || used.count(id)) continue;
+        recent.push_back(task_item(row, 0));
     }
-    // 与旧 context() 一样：未压缩时最多取最近 10 条，且最旧在前、最新在后。
-    const bool only_long_term = history.size() == 1 && history.front().value("kind", "") == "long_term";
-    if ((history.empty() || only_long_term) && recent.size() > 10)
-        recent.erase(recent.begin(), recent.end() - 10);
+    if (!ranked) {
+        if (history.empty() && recent.size() > 10)
+            recent.erase(recent.begin(), recent.end() - 10);
+        else if (recent.size() > static_cast<size_t>(budget.keep_recent + 2))
+            recent.erase(recent.begin(), recent.end() - (budget.keep_recent + 2));
+    } else if (recent.size() > static_cast<size_t>(budget.keep_recent)) {
+        recent.erase(recent.begin(), recent.end() - budget.keep_recent);
+    }
     for (auto& item : recent) history.push_back(std::move(item));
-    while (history.size() > 1 &&
-           (history.dump().size() > budget.byte_limit ||
-            estimate_tokens(history.dump()) > budget.token_limit)) {
-        // 优先丢掉较早的未压缩原文，保留长期记忆与滚动摘要。
-        auto it = history.begin();
-        if (it->value("kind", "") == "long_term" || it->value("kind", "") == "rolling_summary") ++it;
-        if (it != history.end() && it + 1 != history.end()) history.erase(it);
-        else break;
+
+    auto over = [&] {
+        return history.dump().size() > budget.byte_limit ||
+               estimate_tokens(history.dump()) > budget.token_limit;
+    };
+    while (history.size() > 1 && over()) {
+        auto drop = history.end();
+        int worst = 100000;
+        for (auto it = history.begin(); it != history.end(); ++it) {
+            const auto kind = it->value("kind", "");
+            if (kind == "rolling_summary") continue;
+            if (it + 1 == history.end() && (kind == "task" || kind.empty())) continue;
+            int score = it->value("score", 0);
+            if (kind == "preference" || kind == "experience") score += 20;
+            if (score < worst) { worst = score; drop = it; }
+        }
+        if (drop == history.end()) {
+            for (auto it = history.begin(); it != history.end(); ++it) {
+                if (it->value("kind", "") == "rolling_summary" && it->contains("input") && it->at("input").is_string()) {
+                    auto text = it->at("input").get<std::string>();
+                    if (text.size() > 240) {
+                        (*it)["input"] = utf8_prefix(text, text.size() / 2);
+                        drop = history.end();
+                        break;
+                    }
+                }
+            }
+            if (drop == history.end()) break;
+            continue;
+        }
+        history.erase(drop);
     }
     return history;
 }
@@ -560,17 +746,25 @@ json ContextManager::status() {
     };
 }
 
-json ContextManager::assemble_for_understand() {
+json ContextManager::assemble_for_understand(const json& query) {
     SummaryLock lock(root_);
-    return assemble_locked(true);
+    return assemble_locked(true, query, "understand");
 }
 
-json ContextManager::assemble_for_codegen() {
-    return assemble_for_understand();
+json ContextManager::assemble_for_codegen(const json& query) {
+    SummaryLock lock(root_);
+    return assemble_locked(true, query, "codegen");
 }
 
-json ContextManager::assemble_for_repair() {
-    return assemble_for_understand();
+json ContextManager::assemble_for_repair(const json& query) {
+    SummaryLock lock(root_);
+    return assemble_locked(true, query, "repair");
+}
+
+json ContextManager::recall(const json& query) {
+    SummaryLock lock(root_);
+    compact_locked(load_enabled(), load_budget());
+    return recall_locked(query, query.value("purpose", "understand"));
 }
 
 bool ContextManager::maybe_compact() {

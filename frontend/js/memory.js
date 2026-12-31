@@ -402,7 +402,11 @@ const MemoryDesk = {
           <button type="button" class="mem-tab" data-tab="session" aria-selected="true">会话与滚动摘要</button>
           <button type="button" class="mem-tab" data-tab="longterm" aria-selected="false">长期记忆</button>
         </div>
-        <section class="mem-overview"><div class="mem-budget"></div><div class="mem-summary"></div></section>
+        <section class="mem-overview"><div class="mem-budget"></div><div class="mem-summary"></div>
+          <div class="mem-recall"><div class="mem-budget-head"><strong>相关性召回</strong><span>按当前需求的芯片、外设和引脚匹配，而不是只取最近几条</span></div>
+          <div class="mem-actions"><input id="mem-recall-input" type="text" placeholder="例如：STM32F103C8T6 LED 接 PC13">
+          <button type="button" class="btn" id="mem-recall-run">召回相关记忆</button></div>
+          <div class="mem-recall-result muted">输入当前需求后可查看召回结果。</div></div></section>
         <section class="mem-desk"><aside><input type="search" aria-label="搜索记忆" placeholder="搜索需求、芯片或外设">
         <div class="mem-count muted" role="status"></div><nav aria-label="记忆列表"></nav></aside>
         <article aria-label="记忆详情">正在读取记忆…</article></section>
@@ -418,6 +422,23 @@ const MemoryDesk = {
         longTermBox = $('.mem-longterm', mask);
         query.oninput = showList;
         mask.querySelectorAll('.mem-tab').forEach(btn => btn.onclick = () => switchTab(btn.dataset.tab));
+        $('#mem-recall-run', mask).onclick = async () => {
+          const box = $('.mem-recall-result', mask);
+          box.textContent = '正在召回…';
+          try {
+            const result = await API.post('/api/memory/recall', {
+              input: $('#mem-recall-input', mask).value,
+              purpose: 'codegen'
+            });
+            const tasks = (result.tasks || []).map(t => `${t.id || ''} · ${t.mcu || ''} · 得分 ${t.score || 0} · ${t.input || ''}`);
+            const prefs = (result.preferences || []).map(t => `${t.title || ''}：${t.content || ''}`);
+            const exps = (result.experiences || []).map(t => `${t.title || ''}：${t.content || ''}`);
+            box.innerHTML = `<div><strong>相关历史任务</strong><pre>${esc(tasks.join('\n') || '无')}</pre></div>
+              <div><strong>相关偏好</strong><pre>${esc(prefs.join('\n') || '无')}</pre></div>
+              <div><strong>相关排错经验</strong><pre>${esc(exps.join('\n') || '无')}</pre></div>
+              <div class="muted">组装后约 ${result.budget?.assembled_tokens || 0} / ${result.budget?.token_limit || 0} token</div>`;
+          } catch (e) { box.textContent = e.message; }
+        };
         load();
       }
     });

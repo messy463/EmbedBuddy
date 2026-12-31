@@ -1232,10 +1232,14 @@ bool source_like(const std::string& name) {
 
 } // namespace
 
+thread_local std::string g_repair_context;
+
 bool llm_repair(SourceFiles& files, const std::vector<Diagnostic>& diags,
                 int round, std::string& summary) {
     if (!LlmClient::enabled()) {
         summary = "大模型未启用，跳过自动修复";
+        if (!g_repair_context.empty())
+            summary += "；本次已召回相关排错经验，详见任务 recall_repair.json";
         return false;
     }
     if (diags.empty()) {
@@ -1263,6 +1267,8 @@ bool llm_repair(SourceFiles& files, const std::vector<Diagnostic>& diags,
     for (const auto& d : diags) dj.push_back(d.to_json());
 
     std::string info = "第 " + std::to_string(round) + " 轮自动修复（STM32 交叉编译失败）";
+    if (!g_repair_context.empty())
+        info += "\n相关历史排错经验：\n" + g_repair_context;
     auto resp = LlmClient::repair_build(fj, dj, info);
     std::string analysis;
     if (resp) {
@@ -2332,9 +2338,12 @@ BuildEngine::BuildEngine() {
 }
 
 BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt) {
+    g_repair_context = opt.repair_context;
     BuildResult br;
     auto t0 = now_ms();
     br.target = opt.mcu + " / Cortex-M3";
+    if (!opt.repair_context.empty())
+        br.log += "[memory] 已召回相关排错经验，供编译修复参考\n";
     if (!safe_task_id(opt.task_id)) {
         br.error = "非法任务 ID（只允许字母、数字和下划线）";
         return br;

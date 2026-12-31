@@ -88,7 +88,7 @@ def main(executable):
             status, ctx = request("memory/context")
             assert status == 200
             kinds = [item.get("kind") for item in ctx.get("assembled", [])]
-            assert "long_term" in kinds, kinds
+            assert "preference" in kinds or "experience" in kinds or "long_term" in kinds, kinds
             print("PASS long-term merge, rule dedup, original files, revision conflict, edit/rollback, context injection")
         finally:
             proc.terminate()

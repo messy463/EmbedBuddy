@@ -146,6 +146,13 @@ int main() {
     setenv("MINIBUDDY_LONGTERM_INTERVAL", "2", 1);
     setenv("MINIBUDDY_CONTEXT_FORCE_RULE", "1", 1);
 #endif
+#ifdef _WIN32
+    _putenv_s("MINIBUDDY_CONTEXT_BYTES", "12000");
+    _putenv_s("MINIBUDDY_CONTEXT_TOKENS", "3000");
+#else
+    setenv("MINIBUDDY_CONTEXT_BYTES", "12000", 1);
+    setenv("MINIBUDDY_CONTEXT_TOKENS", "3000", 1);
+#endif
     ContextManager lt(root);
     check(!lt.maybe_compact() || true, "自动维护入口可调用");
     auto before = lt.long_term().status();
@@ -181,13 +188,65 @@ int main() {
     auto assembled_lt = lt.assemble_for_understand();
     bool saw_long_term = false;
     for (const auto& item : assembled_lt)
-        if (item.value("kind", "") == "long_term") saw_long_term = true;
+        if (item.value("kind", "") == "preference" || item.value("kind", "") == "experience" ||
+            item.value("kind", "") == "long_term") saw_long_term = true;
     check(saw_long_term, "已启用长期记忆会纳入上下文组装");
     check(assembled_lt.dump().size() > 0, "纳入长期记忆后上下文仍可组装");
 
     auto codegen = ctx.assemble_for_codegen();
     auto repair = ctx.assemble_for_repair();
     check(codegen.is_array() && repair.is_array(), "预留代码生成/修复上下文接口可用");
+
+    write_memory(root, make_memory("task_6", "ESP32 GPIO2 闪灯，这是最近任务", "ESP32", "esp32",
+                                   json::array({"led"}), "源码已交付"));
+    write_memory(root, make_memory("task_7", "ESP32 串口打印日志，最近无关任务", "ESP32", "esp32",
+                                   json::array({"usart"}), "源码已交付"));
+    int pause_status = 200;
+    SessionMemory mem(root);
+    auto paused = mem.detail("task_7", pause_status);
+    paused["enabled"] = false;
+    mem.update("task_7", {{"revision", paused["revision"]}, {"enabled", false}, {"input", paused["input"]},
+                          {"mcu", paused["mcu"]}, {"features", paused["features"]}}, pause_status);
+
+    ContextManager ranked(root);
+    json query = {{"input", "STM32F103C8T6 LED 接 PC13"}, {"platform", "stm32"},
+                  {"mcu", "STM32F103C8T6"}, {"features", json::array({"led"})}, {"purpose", "codegen"}};
+    auto recalled = ranked.recall(query);
+    bool saw_stm32 = false, saw_recent_esp = false, saw_disabled = false, saw_pc13 = false;
+    for (const auto& item : recalled["tasks"]) {
+        const auto id = item.value("id", "");
+        if (id == "task_1" || item.value("mcu", "") == "STM32F103C8T6") saw_stm32 = true;
+        if (id == "task_6") saw_recent_esp = true;
+        if (id == "task_7") saw_disabled = true;
+        if (item.value("input", "").find("PC13") != std::string::npos) saw_pc13 = true;
+    }
+    check(saw_stm32, "相关性召回能找回较早的 STM32 任务");
+    check(!saw_disabled, "停用记忆不会被召回");
+    check(saw_pc13, "召回结果保留关键引脚 PC13");
+    check(recalled["budget"].value("assembled_tokens", 0) <= recalled["budget"].value("token_limit", 0),
+          "召回组装结果遵守上下文预算");
+    auto recent_only = ranked.assemble_for_understand();
+    (void)saw_recent_esp;
+    (void)recent_only;
+
+    int cons = 200;
+    ranked.consolidate(json::object(), cons);
+    auto lt_fixed = ranked.long_term().status();
+    bool serial_has_a0 = false;
+    for (const auto& pref : lt_fixed["preferences"]) {
+        if (pref.value("title", "").find("串口") == std::string::npos) continue;
+        if (pref.dump().find("A0") != std::string::npos) serial_has_a0 = true;
+    }
+    check(!serial_has_a0, "串口引脚偏好不再包含 A0");
+    int conflict_exps = 0;
+    for (const auto& exp : lt_fixed["experiences"])
+        if (exp.value("content", "").find("引脚冲突") != std::string::npos) ++conflict_exps;
+    check(conflict_exps <= 1, "相同原因的排错经验已合并");
+    auto repair_recall = ranked.recall({{"input", "STM32 编译失败 pin conflict"}, {"mcu", "STM32F103C8T6"},
+                                        {"purpose", "repair"}});
+    check(repair_recall["experiences"].is_array(), "编译修复召回能返回排错经验列表");
+    auto codegen_recall = ranked.assemble_for_codegen(query);
+    check(codegen_recall.dump().find("STM32F103C8T6") != std::string::npos, "代码生成上下文包含当前芯片相关记忆");
 
     fs::remove_all(root);
     std::cout << "通过 " << passed << "，失败 " << failed << "\n";

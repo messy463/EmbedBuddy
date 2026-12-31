@@ -770,6 +770,10 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
         {"original_request", original},
         {"required_devices", devices}
     };
+    if (spec.contains("recalled_memory"))
+        ctx["recalled_memory"] = spec["recalled_memory"];
+    if (spec.contains("recalled_preferences"))
+        ctx["recalled_preferences"] = spec["recalled_preferences"];
     if (spec.value("mode","")!="custom")
         return chat(kGenProjectPrompt, "需求与已分配引脚：\n" + ctx.dump(2));
 

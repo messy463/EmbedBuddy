@@ -127,6 +127,7 @@ struct BuildOptions {
     bool allow_syntax_fallback = true;      // 无真实工具链时是否还做主机语法检查
     bool require_real_build = true;         // STM32 必须有真实交叉编译结果
     std::string strategy_override;          // 测试用：强制指定策略
+    std::string repair_context;             // 召回的排错经验，供自动修复提示使用
 };
 
 using SourceFiles = std::map<std::string, std::string>;
