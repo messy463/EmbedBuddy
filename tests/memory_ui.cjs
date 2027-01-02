@@ -17,7 +17,9 @@ async function run() {
       const req = JSON.parse(options.body);
       if (row.revision !== req.revision) { status = 409; data = {error: '版本冲突'}; }
       else { row = { ...row, ...req, revision: row.revision + 1 }; data = row; }
-    } else data = url.endsWith('/memory') ? [row] : row;
+    } else if (String(url).includes('/memory/context')) data = {budget:{enabled_count:1,compressed_count:0,uncompressed_count:1,bytes:20,tokens:8,byte_limit:12000,token_limit:3000,round_limit:8,keep_recent:4,over_budget:false},summary:null};
+    else if (String(url).includes('/memory/long_term')) data = {revision:1,preferences:[],experiences:[],merge:{interval:5,merged_count:0,tasks_until_next:5,mode:''},history:[]};
+    else data = url.endsWith('/memory') ? [row] : row;
     return {ok: status === 200, status, async text() { return JSON.stringify(data); }};
   };
   w.confirm = () => false;

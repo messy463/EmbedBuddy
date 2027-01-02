@@ -1,4 +1,5 @@
 #include "agent.h"
+#include "context_manager.h"
 #include "diagnostic.h"
 #include "fsapi.h"
 #include "studio_records.h"
@@ -94,6 +95,10 @@ static void use_executable_directory() {
         std::error_code ec;
         fs::current_path(fs::path(std::wstring(path, len)).parent_path(), ec);
     }
+#else
+    std::error_code ec;
+    auto exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) fs::current_path(exe.parent_path(), ec);
 #endif
 }
 
@@ -117,17 +122,13 @@ static std::string find_python_exe() {
         std::wstring ws(buf, n);
         return std::string(ws.begin(), ws.end());
     }
-#endif
-#ifndef _WIN32
+#else
     if (FILE* pipe = popen("command -v python3 || command -v python", "r")) {
-        char buf[512] = {};
-        if (fgets(buf, sizeof(buf), pipe)) {
-            pclose(pipe);
-            std::string path = trim_copy(buf);
-            if (!path.empty()) return path;
-        } else {
-            pclose(pipe);
-        }
+        char buf[4096] = {};
+        std::string path;
+        if (fgets(buf, sizeof(buf), pipe)) path = trim_copy(buf);
+        pclose(pipe);
+        if (!path.empty()) return path;
     }
 #endif
     return "";
@@ -442,6 +443,67 @@ int main() {
         res.set_content(agent.memory().dump(), "application/json; charset=utf-8");
     });
     SessionMemory session_memory;
+    ContextManager context_manager;
+    svr.Get("/api/memory/context", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(context_manager.status().dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/summary", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try { result = context_manager.update_summary(json::parse(req.body), status); }
+        catch (const json::exception&) { status = 400; result = {{"error", "滚动摘要数据格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法保存滚动摘要，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/summary/rollback", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try { result = context_manager.rollback_summary(json::parse(req.body), status); }
+        catch (const json::exception&) { status = 400; result = {{"error", "滚动摘要数据格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法回滚滚动摘要，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Get("/api/memory/long_term", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(context_manager.long_term().status().dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/long_term", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try { result = context_manager.long_term().update(json::parse(req.body), status); }
+        catch (const json::exception&) { status = 400; result = {{"error", "长期记忆数据格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法保存长期记忆，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/long_term/rollback", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try { result = context_manager.long_term().rollback(json::parse(req.body), status); }
+        catch (const json::exception&) { status = 400; result = {{"error", "长期记忆数据格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法回滚长期记忆，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/recall", [&](const httplib::Request& req, httplib::Response& res) {
+        json result;
+        try { result = context_manager.recall(req.body.empty() ? json::object() : json::parse(req.body)); }
+        catch (const json::exception&) { res.status = 400; result = {{"error", "召回请求格式不正确"}}; }
+        catch (const std::exception&) { res.status = 500; result = {{"error", "无法执行相关性召回"}}; }
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
+    svr.Post("/api/memory/consolidate", [&](const httplib::Request& req, httplib::Response& res) {
+        int status = 200;
+        json result;
+        try {
+            json body = req.body.empty() ? json::object() : json::parse(req.body);
+            result = context_manager.consolidate(body, status);
+        } catch (const json::exception&) { status = 400; result = {{"error", "整理请求格式不正确"}}; }
+        catch (const std::exception&) { status = 500; result = {{"error", "无法整理记忆，请检查本地任务目录"}}; }
+        res.status = status;
+        res.set_content(result.dump(), "application/json; charset=utf-8");
+    });
     svr.Get(R"(/api/memory/(task_[0-9]+))", [&](const httplib::Request& req, httplib::Response& res) {
         int status = 200;
         auto result = session_memory.detail(req.matches[1], status);

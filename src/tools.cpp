@@ -547,6 +547,17 @@ public:
             r.data["llm_fallback"] = why;
             r.output = "【已回退到内置模板】" + why + "\n" + r.output;
         }
+        if (spec.contains("recalled_memory") && spec["recalled_memory"].is_array() && !spec["recalled_memory"].empty()) {
+            r.data["recalled_memory"] = spec["recalled_memory"];
+            r.output += "\n【相关性召回】已带上与当前芯片/外设相关的长期偏好和历史任务，模板引脚保持原分配，未凭空改脚。";
+            for (const auto& item : spec["recalled_memory"]) {
+                if (!item.is_object()) continue;
+                const auto text = item.value("input", "");
+                if (text.find("PC13") != std::string::npos || text.find("PA9") != std::string::npos ||
+                    text.find("PB5") != std::string::npos || text.find("D13") != std::string::npos)
+                    r.output += "\n- 召回引脚线索：" + utf8_prefix(text, 80);
+            }
+        }
         inject_fault(r);
         return r;
     }
@@ -1880,6 +1891,8 @@ public:
         // 导入工程走受控 arm-direct 构建（工程自带的启动文件/链接脚本会被优先使用）
         if (args.contains("strategy") && args["strategy"].is_string())
             opt.strategy_override = args["strategy"].get<std::string>();
+        if (args.contains("repair_memory"))
+            opt.repair_context = args["repair_memory"].dump();
         if (const char* e = std::getenv("MINIBUDDY_ARM_TOOLCHAIN"))
             if (*e) opt.toolchain_dir = e;
         if (const char* e = std::getenv("MINIBUDDY_CUBE_FW_F1"))
@@ -1895,6 +1908,12 @@ public:
         r.output = render_output(br);
         for (const auto& kv : br.files) r.files.emplace_back(kv.first, kv.second);
         r.data = br.to_json();
+        if (args.contains("repair_memory")) {
+            r.data["repair_memory"] = args["repair_memory"];
+            r.output += "\n【相关性召回】编译修复上下文已写入 recall_repair.json";
+            if (!LlmClient::enabled())
+                r.output += "；当前无可用大模型 Key，自动修复保持跳过，但排错经验已记录。";
+        }
 
         // 工程脚手架（启动文件 / 链接脚本 / HAL 配置 / 构建说明），随成品一起交付
         json scaffold = json::array();

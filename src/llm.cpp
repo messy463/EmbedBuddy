@@ -8,8 +8,6 @@
 #include <winhttp.h>
 #else
 #include "httplib.h"
-#include <chrono>
-#include <thread>
 #endif
 #include <fstream>
 #include <string>
@@ -20,6 +18,10 @@
 #include <regex>
 #include <algorithm>
 #include <set>
+#ifndef _WIN32
+#include <chrono>
+#include <thread>
+#endif
 
 namespace mwb {
 
@@ -27,6 +29,14 @@ namespace {
 thread_local json request_error = json::object();
 thread_local std::string truncated_content = std::string();
 thread_local std::weak_ptr<std::atomic<bool>> cancellation;
+
+void sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep(static_cast<DWORD>(ms));
+#else
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+#endif
+}
 
 // ---------- URL 解析 ----------
 struct UrlParts { std::string host; std::string path; int port; bool https; };
@@ -62,15 +72,7 @@ static std::wstring to_wide(const std::string& s) {
 }
 #endif
 
-// ---------- WinHTTP POST（支持 HTTPS） ----------
-static void llm_sleep_ms(int ms) {
-#ifdef _WIN32
-    Sleep(ms);
-#else
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-#endif
-}
-
+// ---------- HTTP POST（Windows WinHTTP / 其他平台 cpp-httplib） ----------
 static std::string http_post(const std::string& url, const std::string& body,
                              const std::string& api_key, int timeout_ms = 60000) {
     request_error = json::object();
@@ -382,7 +384,7 @@ std::optional<std::string> LlmClient::request_text(const std::string& system, co
             if (kind.empty()) request_error={{"kind","empty"},{"message","模型服务返回空响应"}};
             return std::nullopt;
         }
-        llm_sleep_ms(400 * (attempt + 1));  // transient connection failure: retry briefly
+        sleep_ms(400 * (attempt + 1));  // transient connection failure: retry briefly
     }
     json j;
     try { j = json::parse(resp); } catch (...) { request_error={{"kind","response_json"},{"message","模型服务响应不是有效JSON"}}; return std::nullopt; }
@@ -771,6 +773,10 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
         {"original_request", original},
         {"required_devices", devices}
     };
+    if (spec.contains("recalled_memory"))
+        ctx["recalled_memory"] = spec["recalled_memory"];
+    if (spec.contains("recalled_preferences"))
+        ctx["recalled_preferences"] = spec["recalled_preferences"];
     if (spec.value("mode","")!="custom")
         return chat(kGenProjectPrompt, "需求与已分配引脚：\n" + ctx.dump(2));
 
@@ -820,7 +826,7 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
             if (kind=="http" && status!=429 && status<500) return std::nullopt;
             input["retry_feedback"]=request_error.value("message","请返回完整JSON");
             if (kind=="truncated") budget=8192;
-            if (kind=="network" || kind=="timeout" || status==429 || status>=500) llm_sleep_ms(500);
+            if (kind=="network" || kind=="timeout" || status==429 || status>=500) sleep_ms(500);
         }
         return std::nullopt;
     };
@@ -967,7 +973,7 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
             if (status && status!=429 && status<500) break;
             input["retry_feedback"]=request_error.value("message","请返回当前文件的完整正文");
             if (status==429 || status>=500 || request_error.value("kind","")=="network" || request_error.value("kind","")=="timeout")
-                llm_sleep_ms(500);
+                sleep_ms(500);
         }
         if (!body && request_error.value("kind","")=="truncated") {
             // The provider hit max_tokens. Ask it to continue from the cut-off point

@@ -674,7 +674,7 @@ Toolchain detect_toolchain(const std::string& override_dir) {
     }
     for (const auto& d : dirs) {
         std::string gcc = d.empty() ? find_on_path("arm-none-eabi-gcc")
-                                    : find_exe_in_dir(d, 
+                                    : find_exe_in_dir(d,
 #ifdef _WIN32
                                                       "arm-none-eabi-gcc.exe"
 #else
@@ -1233,10 +1233,14 @@ bool source_like(const std::string& name) {
 
 } // namespace
 
+thread_local std::string g_repair_context;
+
 bool llm_repair(SourceFiles& files, const std::vector<Diagnostic>& diags,
                 int round, std::string& summary) {
     if (!LlmClient::enabled()) {
         summary = "大模型未启用，跳过自动修复";
+        if (!g_repair_context.empty())
+            summary += "；本次已召回相关排错经验，详见任务 recall_repair.json";
         return false;
     }
     if (diags.empty()) {
@@ -1264,6 +1268,8 @@ bool llm_repair(SourceFiles& files, const std::vector<Diagnostic>& diags,
     for (const auto& d : diags) dj.push_back(d.to_json());
 
     std::string info = "第 " + std::to_string(round) + " 轮自动修复（STM32 交叉编译失败）";
+    if (!g_repair_context.empty())
+        info += "\n相关历史排错经验：\n" + g_repair_context;
     auto resp = LlmClient::repair_build(fj, dj, info);
     std::string analysis;
     if (resp) {
@@ -2332,7 +2338,13 @@ OneBuild build_external(const std::string& strategy, const Toolchain& tc,
         exe = pick_make_exe(tc);
         args = {"CC=" + tc.arm_gcc, "CXX=" + tc.arm_gcc,
                 "AR=" + (tc.dir.empty() ? std::string("arm-none-eabi-ar") :
-                         (fs::path(tc.dir) / "arm-none-eabi-ar.exe").generic_string()),
+                         (fs::path(tc.dir) /
+#ifdef _WIN32
+                          "arm-none-eabi-ar.exe"
+#else
+                          "arm-none-eabi-ar"
+#endif
+                          ).generic_string()),
                 "-j4"};
         log += "\n[make] " + format_cmd(exe, args) + "\n";
         ProcResult pr = run_process(exe, args, wd.generic_string(), 180000, opt.max_output_bytes);
@@ -2461,11 +2473,14 @@ BuildEngine::BuildEngine() {
 }
 
 BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt) {
+    g_repair_context = opt.repair_context;
     BuildResult br;
     auto t0 = now_ms();
     br.target = (opt.platform == "arduino" || opt.platform == "esp32")
                     ? (opt.mcu + " / Arduino")
                     : (opt.mcu + " / Cortex-M3");
+    if (!opt.repair_context.empty())
+        br.log += "[memory] 已召回相关排错经验，供编译修复参考\n";
     if (!safe_task_id(opt.task_id)) {
         br.error = "非法任务 ID（只允许字母、数字和下划线）";
         return br;
