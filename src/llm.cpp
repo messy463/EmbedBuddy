@@ -1,8 +1,16 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#endif
 #include "llm.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <winhttp.h>
+#else
+#include "httplib.h"
+#include <chrono>
+#include <thread>
+#endif
 #include <fstream>
 #include <string>
 #include <vector>
@@ -44,6 +52,7 @@ static UrlParts parse_url(const std::string& url) {
     return u;
 }
 
+#ifdef _WIN32
 static std::wstring to_wide(const std::string& s) {
     if (s.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
@@ -51,12 +60,47 @@ static std::wstring to_wide(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
     return w;
 }
+#endif
 
 // ---------- WinHTTP POST（支持 HTTPS） ----------
+static void llm_sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+#endif
+}
+
 static std::string http_post(const std::string& url, const std::string& body,
                              const std::string& api_key, int timeout_ms = 60000) {
     request_error = json::object();
     UrlParts u = parse_url(url);
+#ifndef _WIN32
+    const std::string scheme = u.https ? "https://" : "http://";
+    httplib::Client cli(scheme + u.host, u.port);
+    cli.set_connection_timeout(10, 0);
+    cli.set_read_timeout(timeout_ms / 1000, (timeout_ms % 1000) * 1000);
+    cli.set_write_timeout(30, 0);
+    httplib::Headers headers = {{"Content-Type", "application/json"}};
+    if (!api_key.empty()) headers.emplace("Authorization", "Bearer " + api_key);
+    auto res = cli.Post(u.path.c_str(), headers, body, "application/json");
+    if (!res) {
+        request_error = {{"kind", "network"}, {"message", "模型网络请求失败"}};
+        return "";
+    }
+    if (res->status < 200 || res->status >= 300) {
+        std::string detail = res->status == 401 || res->status == 403 ? "模型鉴权失败，请检查API Key与权限" :
+            res->status == 402 ? "模型账户余额不足" : res->status == 429 ? "模型请求受限，请稍后重试" :
+            res->status >= 500 ? "模型服务暂时不可用" : "模型请求参数或服务地址错误";
+        request_error = {{"kind", "http"}, {"http_status", res->status},
+                         {"message", detail + "（HTTP " + std::to_string(res->status) + "）"}};
+    }
+    if (res->body.size() > 16 * 1024 * 1024) {
+        request_error = {{"kind", "response_size"}, {"message", "模型响应超过16MB"}};
+        return "";
+    }
+    return res->body;
+#else
     std::string result;
 
     HINTERNET hSession = WinHttpOpen(L"MiniEmbedBuddy/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -118,12 +162,13 @@ static std::string http_post(const std::string& url, const std::string& body,
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return result;
+#endif
 }
 
 const char* kParsePrompt = R"(你是单片机工程需求解析器。从用户输入提取字段，只输出一个 JSON 对象，不要多余文字。
 字段：
 - platform: 平台，arduino / stm32 / esp32，默认 stm32
-- mcu: 具体型号，如 STM32F103C8T6 / ATmega328P，默认 STM32F103C8T6
+- mcu: 具体型号，如 STM32F103C8T6 / ATmega328P / Arduino Nano / ATmega2560，默认 STM32F103C8T6
 - features: 数组，外设/传感器，含 led / key / usart / timer / pwm / dht11 / buzzer / motor，其他器件用真实型号。TB6612属于motor，必须保留用户明确的器件和全部功能，不得改成LED或删掉复杂功能。
   * led=LED 输出，key=按键，usart=串口，timer=基础定时器，pwm=PWM 输出
   * 完整保留组合外设，dht11/buzzer 可以与 usart/timer/pwm 组合，不得删减功能
@@ -337,7 +382,7 @@ std::optional<std::string> LlmClient::request_text(const std::string& system, co
             if (kind.empty()) request_error={{"kind","empty"},{"message","模型服务返回空响应"}};
             return std::nullopt;
         }
-        Sleep(400 * (attempt + 1));  // transient connection failure: retry briefly
+        llm_sleep_ms(400 * (attempt + 1));  // transient connection failure: retry briefly
     }
     json j;
     try { j = json::parse(resp); } catch (...) { request_error={{"kind","response_json"},{"message","模型服务响应不是有效JSON"}}; return std::nullopt; }
@@ -576,7 +621,10 @@ const char* kGenProjectPrompt = R"(你是嵌入式工程脚手架生成器。根
    资源分配与冲突检查。有已分配引脚时必须使用，不得用其他外设模板代替。
 6. 校验输入并限制等待超时，中断仅收集事件。main必须实际调用所需驱动，提供完整业务实现，禁止空函数或TODO代替需求。
    Error_Handler、SysTick_Handler、Board_Init和时钟函数分别只能有一个定义，避免多文件链接冲突。
-7. Arduino 平台：输出 src/main.ino，用 pinMode/digitalWrite 等 Arduino API，不要写 main()；
+7. Arduino 平台：输出 src/main.ino，用 pinMode/digitalWrite/analogRead/analogWrite 等 Arduino API，不要写 main()；
+   按板型使用真实引脚：Uno/Nano 的 I2C 为 A4(SDA)/A5(SCL)，Mega 2560 为 D20(SDA)/D21(SCL)；
+   PWM 只能落在该板 PWM 脚；模拟量使用 A0-A5（Nano 另有 A6/A7，Mega 为 A0-A15）。
+   需要独立驱动时同时输出 src/*.h 与 src/*.cpp，.ino 只保留 setup/loop 并调用驱动。
 8. 注释用中文，代码风格保持简洁可读。)";
 
 namespace {
@@ -772,7 +820,7 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
             if (kind=="http" && status!=429 && status<500) return std::nullopt;
             input["retry_feedback"]=request_error.value("message","请返回完整JSON");
             if (kind=="truncated") budget=8192;
-            if (kind=="network" || kind=="timeout" || status==429 || status>=500) Sleep(500);
+            if (kind=="network" || kind=="timeout" || status==429 || status>=500) llm_sleep_ms(500);
         }
         return std::nullopt;
     };
@@ -809,7 +857,9 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
         "SPI1默认引脚PA5/PA6/PA7，用PB3/PB4/PB5必须先GPIO_PinRemapConfig(GPIO_Remap_SPI1, ENABLE)并关闭JTAG；"
         "硬件I2C的BUSY标志空闲时为RESET，等待BUSY要用==SET而不是==RESET；"
         "RC522寻卡REQA/WUPA必须是7位短帧（TxLastBits=7），防冲突帧带BCC校验，不要漏判TimerIRq。"
-        "Arduino平台使用Arduino API与一个.ino入口(setup/loop)，独立.h/.cpp驱动，不使用STM32板级API。";
+        "Arduino平台使用Arduino API与一个.ino入口(setup/loop)，独立.h/.cpp驱动，不使用STM32板级API。"
+        "按目标板卡使用真实引脚：Arduino Uno/Nano 的 I2C 为 A4/A5，Mega 2560 为 D20/D21；"
+        "PWM、模拟口、UART 必须来自该板引脚表。connections 中的 pin 使用 D13/A0 这类板级名称。";
     auto plan=ask(manifest_prompt,ctx,4096);
     if (!plan) { progress("failed","",0,0); return std::nullopt; }
     if (!plan->is_object() || !plan->contains("files") || !(*plan)["files"].is_array()) {
@@ -886,6 +936,7 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
                 "硬件I2C的BUSY标志空闲时为RESET，等待BUSY要用==SET而不是==RESET；"
                 "RC522寻卡REQA/WUPA必须是7位短帧（TxLastBits=7），防冲突帧带BCC校验，不要漏判TimerIRq。"
                 "Arduino平台使用Arduino API，.ino提供setup/loop，不使用STM32板级函数。"
+                "按板型使用合法数字口、模拟口、PWM 与 I2C 引脚；多文件时 .cpp 实现驱动，.ino 只做初始化与业务循环。"
                 "如果存在retry_feedback，按反馈修复当前文件并输出完整正文，保持已确定的接口。",
                 input.dump(2),attempt==0 ? 4096 : 8192,false,120000);
             if (raw) {
@@ -916,7 +967,7 @@ std::optional<json> LlmClient::generate_project(const json& spec, const std::str
             if (status && status!=429 && status<500) break;
             input["retry_feedback"]=request_error.value("message","请返回当前文件的完整正文");
             if (status==429 || status>=500 || request_error.value("kind","")=="network" || request_error.value("kind","")=="timeout")
-                Sleep(500);
+                llm_sleep_ms(500);
         }
         if (!body && request_error.value("kind","")=="truncated") {
             // The provider hit max_tokens. Ask it to continue from the cut-off point

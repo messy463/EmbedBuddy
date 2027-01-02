@@ -93,12 +93,12 @@ json diagnose_evidence(const json& request) {
     auto platform = lower(field(request, "platform"));
     if (platform.empty()) platform = "auto";
     if (platform != "auto" && platform != "stm32" && platform != "arduino" && platform != "esp32")
-        return {{"ok", false}, {"error", "请选择自动识别、STM32、Arduino Uno 或 ESP32"}};
+        return {{"ok", false}, {"error", "请选择自动识别、STM32、Arduino 或 ESP32"}};
     const std::string text = lower(symptom + "\n" + log);
     if (platform == "auto") {
         if (contains(text, {"esp32", "guru meditation", "xtensa"})) platform = "esp32";
         else if (contains(text, {"stm32", "cortex-m", "hardfault", "cfsr", "hfsr"})) platform = "stm32";
-        else if (contains(text, {"arduino", "avrdude", "atmega", "uno"})) platform = "arduino";
+        else if (contains(text, {"arduino", "avrdude", "atmega", "uno", "nano", "mega"})) platform = "arduino";
     }
     auto category = lower(field(request, "category"));
     const bool automatic = category.empty() || category == "auto";

@@ -6,12 +6,25 @@
 //  - 编译诊断解析（文件/行号/类型/上下文）
 //  - 编译失败 → AI 补丁 → 重新编译（有限轮次）→ 失败回滚
 // ============================================================
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#endif
 #include "build.h"
 #include "llm.h"
+#include "arduino_boards.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +48,7 @@ namespace mwb {
 // （实测项目路径 C++大作业 会被转成 ???? 后报
 //  "Cannot create temporary file in ...: No such file or directory"），
 // 所以不能直接用项目下的构建目录做 TMP/TEMP。
+#ifdef _WIN32
 static std::wstring pick_ascii_temp_dir() {
     auto ascii_only = [](const std::wstring& s) {
         for (const wchar_t c : s) if (c > 127) return false;
@@ -69,6 +83,7 @@ static std::wstring pick_ascii_temp_dir() {
     for (const auto& c : cands) if (writable(c)) return c;   // 没有纯 ASCII 的再退而求其次
     return std::wstring();
 }
+#endif
 
 
 namespace fs = std::filesystem;
@@ -157,6 +172,7 @@ bool safe_rel_name(const std::string& name) {
     return true;
 }
 
+#ifdef _WIN32
 std::wstring widen(const std::string& s) {
     if (s.empty()) return L"";
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -191,6 +207,7 @@ std::wstring quote_arg(const std::wstring& arg) {
     out += L'"';
     return out;
 }
+#endif
 
 std::string format_cmd(const std::string& exe, const std::vector<std::string>& args) {
     std::string s = "\"" + exe + "\"";
@@ -277,6 +294,90 @@ ProcResult run_process(const std::string& exe,
     auto t0 = now_ms();
     if (exe.empty()) { r.error = "可执行文件路径为空"; return r; }
 
+#ifndef _WIN32
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        r.error = "创建管道失败";
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+        return r;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        r.error = "无法启动进程: " + exe;
+        r.duration_ms = now_ms() - t0;
+        return r;
+    }
+    if (pid == 0) {
+        if (!workdir.empty() && chdir(workdir.c_str()) != 0) _exit(127);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>(exe.c_str()));
+        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        execvp(exe.c_str(), argv.data());
+        _exit(127);
+    }
+    r.started = true;
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+    fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
+    auto drain = [&](int fd, std::string* sink, bool& open) {
+        char buf[8192];
+        for (;;) {
+            const ssize_t n = read(fd, buf, sizeof(buf));
+            if (n > 0) {
+                if (sink->size() < max_output_bytes) {
+                    const size_t take = std::min(static_cast<size_t>(n), max_output_bytes - sink->size());
+                    sink->append(buf, take);
+                    if (take < static_cast<size_t>(n)) r.truncated = true;
+                } else {
+                    r.truncated = true;
+                }
+                continue;
+            }
+            if (n == 0) { open = false; close(fd); }
+            break;
+        }
+    };
+    bool out_open = true, err_open = true;
+    const long long deadline = t0 + timeout_ms;
+    int status = 0;
+    while (out_open || err_open) {
+        if (now_ms() >= deadline) {
+            r.timed_out = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        pollfd fds[2];
+        int nfds = 0;
+        if (out_open) { fds[nfds].fd = out_pipe[0]; fds[nfds].events = POLLIN; ++nfds; }
+        if (err_open) { fds[nfds].fd = err_pipe[0]; fds[nfds].events = POLLIN; ++nfds; }
+        poll(fds, nfds, 50);
+        if (out_open) drain(out_pipe[0], &r.stdout_text, out_open);
+        if (err_open) drain(err_pipe[0], &r.stderr_text, err_open);
+        const pid_t waited = waitpid(pid, &status, WNOHANG);
+        if (waited == pid && !out_open && !err_open) break;
+    }
+    if (out_open) { drain(out_pipe[0], &r.stdout_text, out_open); if (out_open) close(out_pipe[0]); }
+    if (err_open) { drain(err_pipe[0], &r.stderr_text, err_open); if (err_open) close(err_pipe[0]); }
+    if (waitpid(pid, &status, 0) < 0 && !r.timed_out) {
+        r.error = "等待进程结束失败";
+    }
+    if (WIFEXITED(status)) r.exit_code = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) r.exit_code = 128 + WTERMSIG(status);
+    r.stdout_text = utf8_sanitize(r.stdout_text);
+    r.stderr_text = utf8_sanitize(r.stderr_text);
+    r.duration_ms = now_ms() - t0;
+    if (r.timed_out) r.error = "进程执行超时（" + std::to_string(timeout_ms) + " ms）";
+    return r;
+#else
     std::wstring wexe = widen(exe);
     std::wstring cmdline = quote_arg(wexe);
     for (const auto& a : args) {
@@ -441,6 +542,7 @@ ProcResult run_process(const std::string& exe,
     r.duration_ms = now_ms() - t0;
     if (r.timed_out) r.error = "进程执行超时（" + std::to_string(timeout_ms) + " ms）";
     return r;
+#endif
 }
 
 // ============================================================
@@ -457,6 +559,7 @@ std::string find_exe_in_dir(const std::string& dir, const std::string& name) {
 }
 
 std::string find_on_path(const std::string& name) {
+#ifdef _WIN32
     wchar_t buf[4096];
     std::wstring wname = widen(name + ".exe");
     DWORD n = SearchPathW(nullptr, wname.c_str(), nullptr, 4096, buf, nullptr);
@@ -465,6 +568,20 @@ std::string find_on_path(const std::string& name) {
     n = SearchPathW(nullptr, widen(name).c_str(), nullptr, 4096, buf, nullptr);
     if (n > 0 && n < 4096) return narrow(std::wstring(buf, n));
     return "";
+#else
+    const char* path = std::getenv("PATH");
+    if (!path) return "";
+    std::stringstream ss(path);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+        if (dir.empty()) continue;
+        fs::path cand = fs::path(dir) / name;
+        std::error_code ec;
+        if (fs::exists(cand, ec) && !fs::is_directory(cand, ec) && access(cand.c_str(), X_OK) == 0)
+            return cand.generic_string();
+    }
+    return "";
+#endif
 }
 
 std::string probe_version(const std::string& exe) {
@@ -516,7 +633,11 @@ std::vector<std::string> arm_dir_candidates() {
 }
 
 std::string find_side_exe(const std::string& gcc, const std::string& name) {
+#ifdef _WIN32
     fs::path cand = fs::path(gcc).parent_path() / (name + ".exe");
+#else
+    fs::path cand = fs::path(gcc).parent_path() / name;
+#endif
     std::error_code ec;
     if (fs::exists(cand, ec)) return cand.generic_string();
     return find_on_path(name);
@@ -553,7 +674,13 @@ Toolchain detect_toolchain(const std::string& override_dir) {
     }
     for (const auto& d : dirs) {
         std::string gcc = d.empty() ? find_on_path("arm-none-eabi-gcc")
-                                    : find_exe_in_dir(d, "arm-none-eabi-gcc.exe");
+                                    : find_exe_in_dir(d, 
+#ifdef _WIN32
+                                                      "arm-none-eabi-gcc.exe"
+#else
+                                                      "arm-none-eabi-gcc"
+#endif
+                                      );
         if (gcc.empty()) continue;
         tc.dir = d;
         tc.arm_gcc = gcc;
@@ -1432,29 +1559,81 @@ extern uint32_t SystemCoreClock;
 )";
 }
 
-std::string arduino_stub() {
-    return R"(#ifndef ARDUINO_H
+std::string arduino_stub(const std::string& mcu) {
+    const json board = find_arduino_board(mcu);
+    const int analog_base = board.is_null() ? 14 : board.value("analog_base", 14);
+    const bool nano = !board.is_null() && board.value("id", "") == "arduino_nano";
+    std::ostringstream o;
+    o << R"(#ifndef ARDUINO_H
 #define ARDUINO_H
 #include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
 #define HIGH 0x1
 #define LOW 0x0
 #define INPUT 0x0
 #define OUTPUT 0x1
-void pinMode(int pin, int mode);
+#define INPUT_PULLUP 0x2
+#define LED_BUILTIN 13
+#define LSBFIRST 0
+#define MSBFIRST 1
+#define CHANGE 1
+#define FALLING 2
+#define RISING 3
+)";
+    for (int i = 0; i <= 15; ++i) {
+        int value = analog_base + i;
+        if (nano && i >= 6) value = 14 + i;
+        o << "#define A" << i << " " << value << "\n";
+    }
+    o << R"(void pinMode(int pin, int mode);
 void digitalWrite(int pin, int value);
 int digitalRead(int pin);
+int analogRead(int pin);
+void analogWrite(int pin, int value);
+void analogReference(int mode);
 void delay(unsigned long ms);
+void delayMicroseconds(unsigned int us);
+unsigned long millis();
+unsigned long micros();
+unsigned long pulseIn(int pin, int value, unsigned long timeout = 1000000UL);
+long map(long x, long in_min, long in_max, long out_min, long out_max);
+long constrain(long x, long a, long b);
+#ifndef min
+#define min(a,b) ((a)<(b)?(a):(b))
+#endif
+#ifndef max
+#define max(a,b) ((a)>(b)?(a):(b))
+#endif
+#ifndef abs
+#define abs(x) ((x)>0?(x):-(x))
+#endif
+class String {
+public:
+    String(const char* s = "");
+    String(int v);
+    const char* c_str() const;
+};
 class HardwareSerial {
 public:
     void begin(unsigned long baud);
+    int available();
+    int read();
+    size_t write(unsigned char b);
     void print(const char* s);
+    void print(int v);
+    void print(long v);
     void print(float v);
     void println(const char* s);
+    void println(int v);
+    void println(long v);
     void println(float v);
+    void println();
 };
 extern HardwareSerial Serial;
 #endif
 )";
+    return o.str();
 }
 
 std::string dht_stub() {
@@ -1473,10 +1652,71 @@ public:
 )";
 }
 
-void write_host_stubs(const fs::path& wd, bool arduino_like) {
+std::string wire_stub() {
+    return R"(#ifndef WIRE_H
+#define WIRE_H
+#include <stdint.h>
+#include <stddef.h>
+class TwoWire {
+public:
+    void begin();
+    void begin(int address);
+    void beginTransmission(int address);
+    size_t write(uint8_t data);
+    size_t write(const uint8_t* data, size_t n);
+    uint8_t endTransmission(bool stop = true);
+    uint8_t requestFrom(int address, int quantity);
+    int available();
+    int read();
+};
+extern TwoWire Wire;
+#endif
+)";
+}
+
+std::string spi_stub() {
+    return R"(#ifndef SPI_H
+#define SPI_H
+#include <stdint.h>
+class SPISettings {
+public:
+    SPISettings(uint32_t clock = 1000000, int bitOrder = 1, int dataMode = 0);
+};
+class SPIClass {
+public:
+    void begin();
+    void end();
+    uint8_t transfer(uint8_t data);
+    void beginTransaction(SPISettings settings);
+    void endTransaction();
+};
+extern SPIClass SPI;
+#endif
+)";
+}
+
+std::string servo_stub() {
+    return R"(#ifndef SERVO_H
+#define SERVO_H
+class Servo {
+public:
+    int attach(int pin);
+    void detach();
+    void write(int value);
+    int read();
+    bool attached();
+};
+#endif
+)";
+}
+
+void write_host_stubs(const fs::path& wd, bool arduino_like, const std::string& mcu = "") {
     if (arduino_like) {
-        write_file((wd / "Arduino.h").generic_string(), arduino_stub());
+        write_file((wd / "Arduino.h").generic_string(), arduino_stub(mcu));
         write_file((wd / "DHT.h").generic_string(), dht_stub());
+        write_file((wd / "Wire.h").generic_string(), wire_stub());
+        write_file((wd / "SPI.h").generic_string(), spi_stub());
+        write_file((wd / "Servo.h").generic_string(), servo_stub());
     } else {
         write_file((wd / "stm32f1xx_hal.h").generic_string(), stm32_hal_stub());
     }
@@ -2021,8 +2261,19 @@ OneBuild build_host_syntax(const Toolchain& tc, const BuildOptions& opt,
     std::vector<std::string> args;
     if (is_arduino) {
         // .ino 由 Arduino IDE 自动补 Arduino.h，这里用 -include 等价处理，
-        // 避免把「缺少头文件」误判成用户代码错误并触发无意义的 AI 改写
-        args = {"-fsyntax-only", "-I.", "-include", "Arduino.h", "-x", "c++", "src/main.ino"};
+        // 避免把「缺少头文件」误判成用户代码错误并触发无意义的 AI 改写。
+        // 只编译 src/ 下的草图与辅助源文件，避免与 Arduino/ 目录中的副本重复定义。
+        args = {"-fsyntax-only", "-I.", "-Isrc", "-include", "Arduino.h", "-x", "c++"};
+        bool any = false;
+        for (const auto& kv : sources) {
+            const std::string low = lower(kv.first);
+            if (low.rfind("arduino/", 0) == 0) continue;
+            if (ends_with(low, ".ino") || ends_with(low, ".cpp") || ends_with(low, ".c")) {
+                args.push_back(kv.first);
+                any = true;
+            }
+        }
+        if (!any) args.push_back("src/main.ino");
     } else {
         args = {"-fsyntax-only", "-I.", "-Isrc", "-x", "c"};
         for (const auto& kv : sources)
@@ -2101,7 +2352,17 @@ OneBuild build_external(const std::string& strategy, const Toolchain& tc,
         auto main = sources.find("src/main.ino");
         if (main != sources.end())
             write_file((wd / sketch / "MiniEmbedBuddy.ino").generic_string(), main->second);
-        const std::string fqbn = opt.platform == "esp32" ? "esp32:esp32:esp32" : "arduino:avr:uno";
+        for (const auto& kv : sources) {
+            const std::string low = lower(kv.first);
+            if (low.rfind("src/", 0) != 0) continue;
+            if (!(ends_with(low, ".h") || ends_with(low, ".hpp") || ends_with(low, ".cpp") ||
+                  ends_with(low, ".c") || ends_with(low, ".ino")))
+                continue;
+            const std::string base = fs::path(kv.first).filename().string();
+            if (base == "main.ino") continue;
+            write_file((wd / sketch / base).generic_string(), kv.second);
+        }
+        const std::string fqbn = opt.platform == "esp32" ? "esp32:esp32:esp32" : arduino_fqbn(opt.mcu);
         args = {"compile", "--fqbn", fqbn, sketch};
         log += "\n[arduino-cli] " + format_cmd(exe, args) + "\n";
         ProcResult pr = run_process(exe, args, wd.generic_string(), 300000, opt.max_output_bytes);
@@ -2202,7 +2463,9 @@ BuildEngine::BuildEngine() {
 BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt) {
     BuildResult br;
     auto t0 = now_ms();
-    br.target = opt.mcu + " / Cortex-M3";
+    br.target = (opt.platform == "arduino" || opt.platform == "esp32")
+                    ? (opt.mcu + " / Arduino")
+                    : (opt.mcu + " / Cortex-M3");
     if (!safe_task_id(opt.task_id)) {
         br.error = "非法任务 ID（只允许字母、数字和下划线）";
         return br;
@@ -2355,7 +2618,7 @@ BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt
             one = build_arm_direct(tc, fw, opt, wd, current, log, cb,
                                    project_ld, project_startup, project_system);
         } else if (br.strategy == "host-syntax") {
-            write_host_stubs(wd, opt.platform == "arduino" || opt.platform == "esp32");
+            write_host_stubs(wd, opt.platform == "arduino" || opt.platform == "esp32", opt.mcu);
             one = build_host_syntax(tc, opt, wd, current, log);
         } else {
             one = build_external(br.strategy, tc, opt, wd, current, log);

@@ -5,6 +5,8 @@
 #include "coursework.h"
 #include "project.h"
 #include "task_eval.h"
+#include "arduino_boards.h"
+#include "arduino_gen.h"
 #include <regex>
 #include <sstream>
 #include <fstream>
@@ -811,12 +813,17 @@ void Agent::understand(Task& task) {
     task.platform = "stm32";
     task.mcu = "STM32F103C8T6";
     bool explicit_platform =
-        low.find("arduino") != std::string::npos || low.find("uno") != std::string::npos ||
-        low.find("atmega") != std::string::npos || low.find("avr") != std::string::npos ||
+        arduino_query_is_avr(low) ||
         low.find("esp32") != std::string::npos ||
         low.find("stm32") != std::string::npos || low.find("f103") != std::string::npos ||
         low.find("c8t6") != std::string::npos || low.find("bluepill") != std::string::npos;
-    if (low.find("arduino") != std::string::npos || low.find("uno") != std::string::npos ||
+    if (arduino_query_has_nano(low)) {
+        task.platform = "arduino";
+        task.mcu = "Arduino Nano";
+    } else if (arduino_query_has_mega(low)) {
+        task.platform = "arduino";
+        task.mcu = "ATmega2560";
+    } else if (low.find("arduino") != std::string::npos || low.find("uno") != std::string::npos ||
         low.find("atmega") != std::string::npos || low.find("avr") != std::string::npos) {
         task.platform = "arduino";
         task.mcu = "ATmega328P";
@@ -854,8 +861,21 @@ void Agent::understand(Task& task) {
     if (low.find("timer") != std::string::npos || s.find("定时") != std::string::npos)
         features.push_back("timer");
     if (low.find("pwm") != std::string::npos || s.find("占空") != std::string::npos ||
-        s.find("呼吸灯") != std::string::npos)
+        s.find("呼吸灯") != std::string::npos || s.find("调光") != std::string::npos)
         features.push_back("pwm");
+    if (low.find("adc") != std::string::npos || s.find("电位器") != std::string::npos ||
+        s.find("光敏") != std::string::npos || low.find("potentiometer") != std::string::npos)
+        features.push_back("adc");
+    if (s.find("超声波") != std::string::npos || low.find("hc-sr04") != std::string::npos ||
+        low.find("hcsr04") != std::string::npos || s.find("测距") != std::string::npos)
+        features.push_back("ultrasonic");
+    if (s.find("舵机") != std::string::npos || low.find("servo") != std::string::npos ||
+        low.find("sg90") != std::string::npos)
+        features.push_back("servo");
+    if (low.find("oled") != std::string::npos || low.find("ssd1306") != std::string::npos)
+        features.push_back("oled");
+    if (s.find("继电器") != std::string::npos || low.find("relay") != std::string::npos)
+        features.push_back("relay");
     // 规则识别结果（组件组合以外设关键词为准，避免大模型臆测不存在的外设）
     const json rule_features = features;
 
@@ -949,14 +969,29 @@ void Agent::understand(Task& task) {
     if (rule_features.empty() && !devices.empty()) task.spec["features"] = devices;
     const auto board = find_board(task.mcu);
     if (board.is_null()) throw std::runtime_error("不支持的 MCU: " + task.mcu);
+    const std::string requested_board_token = task.mcu;
     task.mcu = board.value("mcu", task.mcu);
     task.platform = board.value("platform", board.value("framework", "") == "arduino" ? "arduino" : "stm32");
+    // Nano 与 Uno 共用 ATmega328P，查找键必须保留板型，否则后续 find_board 会回到 Uno。
+    if (task.platform == "arduino") {
+        if (board.value("id", "") == "arduino_nano") task.mcu = "Arduino Nano";
+        else if (board.value("id", "") == "arduino_mega2560") task.mcu = "ATmega2560";
+        else task.mcu = "ATmega328P";
+        (void)requested_board_token;
+    }
     task.spec["mcu"] = task.mcu;
     task.spec["platform"] = task.platform;
     // Generation delivers editable source independently of the installed compiler.
     // Imported projects retain the stricter compile-before-success contract.
     task.spec["delivery"] = "source_export";
     task.spec["code_framework"] = task.platform == "stm32" ? "spl" : "arduino";
+    if (task.platform == "arduino") {
+        const json aboard = find_arduino_board(task.mcu);
+        if (!aboard.is_null()) {
+            task.spec["board_id"] = aboard.value("id", "arduino_uno");
+            task.spec["board_name"] = aboard.value("name", "Arduino Uno");
+        }
+    }
     auto feats = task.spec.value("features", json::array());
     bool custom_logic=false;
     if (llm && llm->is_object()) {
@@ -1024,7 +1059,7 @@ void Agent::understand(Task& task) {
         for (std::sregex_iterator it(low.begin(),low.end(),instance_pattern),end;it!=end;++it) instances.insert(it->str());
         if (instances.size()>1) custom_logic=true;
     }
-    if (task.platform!="stm32" && (feature_present("usart") || feature_present("timer") || feature_present("pwm"))) custom_logic=true;
+    if (task.platform=="esp32" && (feature_present("usart") || feature_present("timer") || feature_present("pwm"))) custom_logic=true;
     // The existing templates use fixed default connections. Custom pins/resources
     // must reach the model unchanged instead of silently being reset to defaults.
     std::set<std::string> default_pins;
@@ -1044,6 +1079,16 @@ void Agent::understand(Task& task) {
         if (feature_present("key")) default_pins.insert("d4");
         if (feature_present("dht11")) default_pins.insert("d2");
         if (feature_present("buzzer")) default_pins.insert("d3");
+        if (feature_present("pwm") || feature_present("servo")) default_pins.insert("d9");
+        if (feature_present("adc")) default_pins.insert("a0");
+        if (feature_present("ultrasonic")) { default_pins.insert("d7"); default_pins.insert("d8"); }
+        if (feature_present("relay")) default_pins.insert("d7");
+        if (feature_present("motor")) { default_pins.insert("d5"); default_pins.insert("d6"); }
+        if (feature_present("oled")) {
+            const json aboard = find_arduino_board(task.mcu);
+            default_pins.insert(to_lower(arduino_i2c_sda(aboard.is_null() ? arduino_uno_board() : aboard)));
+            default_pins.insert(to_lower(arduino_i2c_scl(aboard.is_null() ? arduino_uno_board() : aboard)));
+        }
     }
     const std::regex explicit_pin_pattern(task.platform=="stm32"?"\\bp[a-e][0-9]{1,2}\\b":"\\b[ad][0-9]{1,2}\\b");
     for (std::sregex_iterator it(low.begin(),low.end(),explicit_pin_pattern),end;it!=end;++it)
@@ -1093,6 +1138,11 @@ void Agent::understand(Task& task) {
         if (board_hit.is_null()) throw std::runtime_error("不支持的 MCU: " + course.mcu);
         task.platform = board_hit.value("platform", board_hit.value("framework", "") == "arduino" ? "arduino" : "stm32");
         task.mcu = board_hit.value("mcu", course.mcu);
+        if (task.platform == "arduino") {
+            if (board_hit.value("id", "") == "arduino_nano") task.mcu = "Arduino Nano";
+            else if (board_hit.value("id", "") == "arduino_mega2560") task.mcu = "ATmega2560";
+            else task.mcu = "ATmega328P";
+        }
         task.spec["platform"] = task.platform;
         task.spec["mcu"] = task.mcu;
         task.spec["features"] = course.features;
@@ -1107,7 +1157,37 @@ void Agent::understand(Task& task) {
         custom_logic = false;
         specialized = false;
     }
-    if (!coursework_route && (custom_logic || specialized || feats.empty() || std::find(feats.begin(),feats.end(),json("motor"))!=feats.end())) {
+    bool arduino_force_custom = false;
+    if (task.platform == "arduino") {
+        const std::regex explicit_pin_pattern("\\b[ad][0-9]{1,2}\\b");
+        std::set<std::string> allowed_pins;
+        if (feature_present("led")) allowed_pins.insert("d13");
+        if (feature_present("key")) allowed_pins.insert("d4");
+        if (feature_present("dht11")) allowed_pins.insert("d2");
+        if (feature_present("buzzer")) allowed_pins.insert("d3");
+        if (feature_present("pwm") || feature_present("servo")) allowed_pins.insert("d9");
+        if (feature_present("adc")) allowed_pins.insert("a0");
+        if (feature_present("ultrasonic")) { allowed_pins.insert("d7"); allowed_pins.insert("d8"); }
+        if (feature_present("relay")) allowed_pins.insert("d7");
+        if (feature_present("motor")) { allowed_pins.insert("d5"); allowed_pins.insert("d6"); }
+        if (feature_present("usart")) { allowed_pins.insert("d0"); allowed_pins.insert("d1"); }
+        if (feature_present("oled")) {
+            const json aboard = find_arduino_board(task.mcu);
+            allowed_pins.insert(to_lower(arduino_i2c_sda(aboard.is_null() ? arduino_uno_board() : aboard)));
+            allowed_pins.insert(to_lower(arduino_i2c_scl(aboard.is_null() ? arduino_uno_board() : aboard)));
+        }
+        for (std::sregex_iterator it(low.begin(), low.end(), explicit_pin_pattern), end; it != end; ++it)
+            if (!allowed_pins.count(it->str())) arduino_force_custom = true;
+        for (const auto* word : {"接收", "命令", "协议", "收到", "receive", "echo", "回显"})
+            if (low.find(word) != std::string::npos) arduino_force_custom = true;
+    }
+    const bool arduino_template = task.platform == "arduino" && !coursework_route && !arduino_force_custom &&
+        arduino_template_supported(task.spec, task.input);
+    if (arduino_template) {
+        custom_logic = false;
+        specialized = false;
+    }
+    if (!coursework_route && !arduino_template && (custom_logic || specialized || feats.empty() || std::find(feats.begin(),feats.end(),json("motor"))!=feats.end())) {
         task.spec["mode"] = "custom";
         task.spec["params"].erase("threshold");
         task.spec["params"].erase("period_ms");
@@ -1116,6 +1196,14 @@ void Agent::understand(Task& task) {
         task.spec["device"] = devices.empty()?"custom_drv":devices.front();
         task.spec["requirement"] = s;
         task.spec["need_reason"] = "现有固定模板不能完整覆盖原始需求，按模块生成真实驱动与应用；未实现的骨架不能视为完成";
+        return;
+    }
+    if (arduino_template) {
+        const json aboard = find_arduino_board(task.mcu);
+        const json resolved = aboard.is_null() ? arduino_uno_board() : aboard;
+        task.spec["logic"] = arduino_detect_logic(task.spec, task.input);
+        task.spec["assigns"] = arduino_default_assigns(resolved, task.spec["logic"].get<std::string>(), task.spec);
+        task.spec["mode"] = "arduino_template";
         return;
     }
     static const std::set<std::string> kAllowedFeatures = {
@@ -1587,6 +1675,7 @@ void Agent::inject_args(Task& task, Step& step, json& ctx) {
         step.args["codefiles"] = ctx.value("codefiles",json::array());
     } else if (step.tool == "bom_generator") {
         step.args["platform"] = task.platform;
+        step.args["mcu"] = task.mcu;
         step.args["assigns"] = task.spec["assigns"];
         step.args["spec"] = task.spec;
     } else if (step.tool == "compile_invoker") {
