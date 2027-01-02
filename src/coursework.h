@@ -125,7 +125,15 @@ inline bool coursework_usart_periodic_text(const std::string& input) {
 inline CourseworkHit match_coursework(const std::string& input) {
     CourseworkHit hit;
     const std::string low = coursework_lower(input);
-    if (coursework_has(low, {"arduino", "uno", "atmega", "avr"})) {
+    if (low.find("nano") != std::string::npos) {
+        hit.platform = "arduino";
+        hit.mcu = "Arduino Nano";
+    } else if (low.find("atmega2560") != std::string::npos || low.find("mega2560") != std::string::npos ||
+               low.find("mega 2560") != std::string::npos ||
+               std::regex_search(low, std::regex("\\bmega\\b"))) {
+        hit.platform = "arduino";
+        hit.mcu = "ATmega2560";
+    } else if (coursework_has(low, {"arduino", "uno", "atmega", "avr"})) {
         hit.platform = "arduino";
         hit.mcu = "ATmega328P";
     } else if (low.find("esp32") != std::string::npos) {

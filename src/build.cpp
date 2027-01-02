@@ -12,6 +12,7 @@
 #endif
 #include "build.h"
 #include "llm.h"
+#include "arduino_boards.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1564,29 +1565,81 @@ extern uint32_t SystemCoreClock;
 )";
 }
 
-std::string arduino_stub() {
-    return R"(#ifndef ARDUINO_H
+std::string arduino_stub(const std::string& mcu) {
+    const json board = find_arduino_board(mcu);
+    const int analog_base = board.is_null() ? 14 : board.value("analog_base", 14);
+    const bool nano = !board.is_null() && board.value("id", "") == "arduino_nano";
+    std::ostringstream o;
+    o << R"(#ifndef ARDUINO_H
 #define ARDUINO_H
 #include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
 #define HIGH 0x1
 #define LOW 0x0
 #define INPUT 0x0
 #define OUTPUT 0x1
-void pinMode(int pin, int mode);
+#define INPUT_PULLUP 0x2
+#define LED_BUILTIN 13
+#define LSBFIRST 0
+#define MSBFIRST 1
+#define CHANGE 1
+#define FALLING 2
+#define RISING 3
+)";
+    for (int i = 0; i <= 15; ++i) {
+        int value = analog_base + i;
+        if (nano && i >= 6) value = 14 + i;
+        o << "#define A" << i << " " << value << "\n";
+    }
+    o << R"(void pinMode(int pin, int mode);
 void digitalWrite(int pin, int value);
 int digitalRead(int pin);
+int analogRead(int pin);
+void analogWrite(int pin, int value);
+void analogReference(int mode);
 void delay(unsigned long ms);
+void delayMicroseconds(unsigned int us);
+unsigned long millis();
+unsigned long micros();
+unsigned long pulseIn(int pin, int value, unsigned long timeout = 1000000UL);
+long map(long x, long in_min, long in_max, long out_min, long out_max);
+long constrain(long x, long a, long b);
+#ifndef min
+#define min(a,b) ((a)<(b)?(a):(b))
+#endif
+#ifndef max
+#define max(a,b) ((a)>(b)?(a):(b))
+#endif
+#ifndef abs
+#define abs(x) ((x)>0?(x):-(x))
+#endif
+class String {
+public:
+    String(const char* s = "");
+    String(int v);
+    const char* c_str() const;
+};
 class HardwareSerial {
 public:
     void begin(unsigned long baud);
+    int available();
+    int read();
+    size_t write(unsigned char b);
     void print(const char* s);
+    void print(int v);
+    void print(long v);
     void print(float v);
     void println(const char* s);
+    void println(int v);
+    void println(long v);
     void println(float v);
+    void println();
 };
 extern HardwareSerial Serial;
 #endif
 )";
+    return o.str();
 }
 
 std::string dht_stub() {
@@ -1605,10 +1658,71 @@ public:
 )";
 }
 
-void write_host_stubs(const fs::path& wd, bool arduino_like) {
+std::string wire_stub() {
+    return R"(#ifndef WIRE_H
+#define WIRE_H
+#include <stdint.h>
+#include <stddef.h>
+class TwoWire {
+public:
+    void begin();
+    void begin(int address);
+    void beginTransmission(int address);
+    size_t write(uint8_t data);
+    size_t write(const uint8_t* data, size_t n);
+    uint8_t endTransmission(bool stop = true);
+    uint8_t requestFrom(int address, int quantity);
+    int available();
+    int read();
+};
+extern TwoWire Wire;
+#endif
+)";
+}
+
+std::string spi_stub() {
+    return R"(#ifndef SPI_H
+#define SPI_H
+#include <stdint.h>
+class SPISettings {
+public:
+    SPISettings(uint32_t clock = 1000000, int bitOrder = 1, int dataMode = 0);
+};
+class SPIClass {
+public:
+    void begin();
+    void end();
+    uint8_t transfer(uint8_t data);
+    void beginTransaction(SPISettings settings);
+    void endTransaction();
+};
+extern SPIClass SPI;
+#endif
+)";
+}
+
+std::string servo_stub() {
+    return R"(#ifndef SERVO_H
+#define SERVO_H
+class Servo {
+public:
+    int attach(int pin);
+    void detach();
+    void write(int value);
+    int read();
+    bool attached();
+};
+#endif
+)";
+}
+
+void write_host_stubs(const fs::path& wd, bool arduino_like, const std::string& mcu = "") {
     if (arduino_like) {
-        write_file((wd / "Arduino.h").generic_string(), arduino_stub());
+        write_file((wd / "Arduino.h").generic_string(), arduino_stub(mcu));
         write_file((wd / "DHT.h").generic_string(), dht_stub());
+        write_file((wd / "Wire.h").generic_string(), wire_stub());
+        write_file((wd / "SPI.h").generic_string(), spi_stub());
+        write_file((wd / "Servo.h").generic_string(), servo_stub());
     } else {
         write_file((wd / "stm32f1xx_hal.h").generic_string(), stm32_hal_stub());
     }
@@ -2153,8 +2267,19 @@ OneBuild build_host_syntax(const Toolchain& tc, const BuildOptions& opt,
     std::vector<std::string> args;
     if (is_arduino) {
         // .ino 由 Arduino IDE 自动补 Arduino.h，这里用 -include 等价处理，
-        // 避免把「缺少头文件」误判成用户代码错误并触发无意义的 AI 改写
-        args = {"-fsyntax-only", "-I.", "-include", "Arduino.h", "-x", "c++", "src/main.ino"};
+        // 避免把「缺少头文件」误判成用户代码错误并触发无意义的 AI 改写。
+        // 只编译 src/ 下的草图与辅助源文件，避免与 Arduino/ 目录中的副本重复定义。
+        args = {"-fsyntax-only", "-I.", "-Isrc", "-include", "Arduino.h", "-x", "c++"};
+        bool any = false;
+        for (const auto& kv : sources) {
+            const std::string low = lower(kv.first);
+            if (low.rfind("arduino/", 0) == 0) continue;
+            if (ends_with(low, ".ino") || ends_with(low, ".cpp") || ends_with(low, ".c")) {
+                args.push_back(kv.first);
+                any = true;
+            }
+        }
+        if (!any) args.push_back("src/main.ino");
     } else {
         args = {"-fsyntax-only", "-I.", "-Isrc", "-x", "c"};
         for (const auto& kv : sources)
@@ -2239,7 +2364,17 @@ OneBuild build_external(const std::string& strategy, const Toolchain& tc,
         auto main = sources.find("src/main.ino");
         if (main != sources.end())
             write_file((wd / sketch / "MiniEmbedBuddy.ino").generic_string(), main->second);
-        const std::string fqbn = opt.platform == "esp32" ? "esp32:esp32:esp32" : "arduino:avr:uno";
+        for (const auto& kv : sources) {
+            const std::string low = lower(kv.first);
+            if (low.rfind("src/", 0) != 0) continue;
+            if (!(ends_with(low, ".h") || ends_with(low, ".hpp") || ends_with(low, ".cpp") ||
+                  ends_with(low, ".c") || ends_with(low, ".ino")))
+                continue;
+            const std::string base = fs::path(kv.first).filename().string();
+            if (base == "main.ino") continue;
+            write_file((wd / sketch / base).generic_string(), kv.second);
+        }
+        const std::string fqbn = opt.platform == "esp32" ? "esp32:esp32:esp32" : arduino_fqbn(opt.mcu);
         args = {"compile", "--fqbn", fqbn, sketch};
         log += "\n[arduino-cli] " + format_cmd(exe, args) + "\n";
         ProcResult pr = run_process(exe, args, wd.generic_string(), 300000, opt.max_output_bytes);
@@ -2341,7 +2476,9 @@ BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt
     g_repair_context = opt.repair_context;
     BuildResult br;
     auto t0 = now_ms();
-    br.target = opt.mcu + " / Cortex-M3";
+    br.target = (opt.platform == "arduino" || opt.platform == "esp32")
+                    ? (opt.mcu + " / Arduino")
+                    : (opt.mcu + " / Cortex-M3");
     if (!opt.repair_context.empty())
         br.log += "[memory] 已召回相关排错经验，供编译修复参考\n";
     if (!safe_task_id(opt.task_id)) {
@@ -2496,7 +2633,7 @@ BuildResult BuildEngine::run(const SourceFiles& sources, const BuildOptions& opt
             one = build_arm_direct(tc, fw, opt, wd, current, log, cb,
                                    project_ld, project_startup, project_system);
         } else if (br.strategy == "host-syntax") {
-            write_host_stubs(wd, opt.platform == "arduino" || opt.platform == "esp32");
+            write_host_stubs(wd, opt.platform == "arduino" || opt.platform == "esp32", opt.mcu);
             one = build_host_syntax(tc, opt, wd, current, log);
         } else {
             one = build_external(br.strategy, tc, opt, wd, current, log);

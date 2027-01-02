@@ -10,4 +10,5 @@ g++ -std=c++17 -O2 -pthread -Iinclude \
   src/library.cpp src/memory.cpp src/context_manager.cpp src/long_term_memory.cpp src/build.cpp src/periph.cpp src/project.cpp \
   src/task_eval.cpp src/diagnostic.cpp src/fsapi.cpp \
   -o minibuddy "${SSL_FLAGS[@]}"
+cp -f minibuddy minibuddy.exe
 echo "[ok] 编译完成: minibuddy"

@@ -6,6 +6,8 @@
 #include "project.h"
 #include "llm.h"
 #include "diagram.h"
+#include "arduino_boards.h"
+#include "arduino_gen.h"
 #include <cmath>
 #include <sstream>
 #include <iomanip>
@@ -179,24 +181,8 @@ static std::string make_zip(const std::vector<std::pair<std::string, std::string
 // 板卡信息库
 // ============================================================
 static const json& board_db() {
-    static const json db = json::parse(R"JSON({
-  "arduino_uno": {
-    "name": "Arduino Uno",
-    "mcu": "ATmega328P",
-    "match": ["arduino", "uno", "atmega328", "avr"],
-    "voltage": "5V",
-    "logic": "5V",
-    "framework": "arduino",
-    "platform": "arduino",
-    "onboard_led": "D13",
-    "digital_pins": ["D0","D1","D2","D3","D4","D5","D6","D7","D8","D9","D10","D11","D12","D13"],
-    "analog_pins": ["A0","A1","A2","A3","A4","A5"],
-    "pwm_pins": ["D3","D5","D6","D9","D10","D11"],
-    "uart": ["D0(RX)", "D1(TX)"],
-    "i2c": ["A4(SDA)", "A5(SCL)"],
-    "spi": ["D11(MOSI)", "D12(MISO)", "D13(SCK)", "D10(SS)"],
-    "notes": ["D0/D1 与串口共用，烧录时勿占用", "A4/A5 为 I2C 默认引脚"]
-  },
+    static json db = [] {
+        json value = json::parse(R"JSON({
   "stm32f103c8t6": {
     "name": "STM32F103C8T6 (Blue Pill)",
     "mcu": "STM32F103C8T6",
@@ -232,12 +218,20 @@ static const json& board_db() {
     "notes": ["工作电压 3.3V，不可将 5V 信号直接接入 GPIO", "GPIO34/35 仅输入，不能作为输出", "GPIO0/2/12/15 等引脚可能影响启动模式"]
   }
 })JSON");
+        value["arduino_uno"] = arduino_uno_board();
+        value["arduino_nano"] = arduino_nano_board();
+        value["arduino_mega2560"] = arduino_mega_board();
+        return value;
+    }();
     return db;
 }
 
 json find_board(const std::string& mcu) {
+    const json arduino = find_arduino_board(mcu);
+    if (!arduino.is_null()) return arduino;
     std::string low = to_lower(mcu);
     for (const auto& [key, val] : board_db().items()) {
+        if (val.value("platform", "") == "arduino") continue;
         for (const auto& m : val["match"]) {
             if (low.find(to_lower(m.get<std::string>())) != std::string::npos)
                 return val;
@@ -258,6 +252,18 @@ static const json& mcu_link_db() {
     "datasheet": "https://www.st.com/resource/en/datasheet/stm32f103c8.pdf"
   },
   "atmega328p": {
+    "name": "ATmega328P",
+    "vendor": "Microchip 微芯",
+    "url": "https://www.microchip.com/en-us/product/ATmega328P",
+    "datasheet": "https://ww1.microchip.com/downloads/en/DeviceDoc/Atmel-7810-Automotive-Microcontrollers-ATmega328P_Datasheet.pdf"
+  },
+  "atmega2560": {
+    "name": "ATmega2560",
+    "vendor": "Microchip 微芯",
+    "url": "https://www.microchip.com/en-us/product/ATmega2560",
+    "datasheet": "https://ww1.microchip.com/downloads/en/DeviceDoc/ATmega640-1280-1281-2560-2561-Datasheet-DS40002211A.pdf"
+  },
+  "arduino nano": {
     "name": "ATmega328P",
     "vendor": "Microchip 微芯",
     "url": "https://www.microchip.com/en-us/product/ATmega328P",
@@ -383,6 +389,25 @@ public:
                 results.push_back(item);
                 continue;
             }
+            if (board.value("platform", "") == "arduino" && !arduino_pin_exists(board, pin)) {
+                item["level"] = "error";
+                item["msg"] = name + " 的引脚 " + pin + " 不属于 " + board.value("name", mcu) + " 的可用数字/模拟口";
+                results.push_back(item);
+                continue;
+            }
+            const std::string assign_type = to_lower(a.value("type", ""));
+            if (board.value("platform", "") == "arduino" && assign_type == "pwm" && !arduino_pin_is_pwm(board, pin)) {
+                item["level"] = "error";
+                item["msg"] = name + " 需要 PWM，但 " + pin + " 不是 " + board.value("name", mcu) + " 的 PWM 引脚";
+                results.push_back(item);
+                continue;
+            }
+            if (board.value("platform", "") == "arduino" && assign_type == "analog" && !arduino_pin_is_analog(board, pin)) {
+                item["level"] = "error";
+                item["msg"] = name + " 需要模拟输入，但 " + pin + " 不是 " + board.value("name", mcu) + " 的模拟引脚";
+                results.push_back(item);
+                continue;
+            }
             // 2) 冲突检查
             if (used.count(pin)) {
                 item["level"] = "error";
@@ -471,13 +496,9 @@ static HalPin pin_to_hal(const std::string& pin) {
     h.clk = "__HAL_RCC_" + h.port + "_CLK_ENABLE()";
     return h;
 }
-static int arduino_pin(const std::string& pin) {
-    std::string p = pin;
-    std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c){ return std::toupper(c); });
-    if (p.rfind("GPIO", 0) == 0) return std::stoi(p.substr(4));
-    if (p[0] == 'D') return std::stoi(p.substr(1));
-    if (p[0] == 'A') return 14 + std::stoi(p.substr(1));  // A0=14
-    return 13;
+static int arduino_pin(const std::string& pin, const json& board = json()) {
+    const json resolved = board.is_null() || board.empty() ? arduino_uno_board() : board;
+    return arduino_gpio_number(resolved, pin, 13);
 }
 
 class FirmwareCodegenTool : public Tool {
@@ -518,7 +539,7 @@ public:
         if (platform == "stm32" && spec.value("mode", "") == "component")
             gen_components(r, spec);
         else if (platform == "arduino" || platform == "esp32")
-            gen_arduino(r, spec);
+            gen_arduino(r, spec, mcu);
         else
             gen_stm32(r, spec);
         if (!why.empty()) {
@@ -842,7 +863,12 @@ private:
         return json::object();
     }
 
-    static void gen_arduino(ToolResult& r, const json& spec) {
+    static void gen_arduino(ToolResult& r, json spec, const std::string& mcu) {
+        if (spec.value("mcu", "").empty()) spec["mcu"] = mcu;
+        if (spec.value("board_id", "").empty()) {
+            const json board = find_arduino_board(spec.value("mcu", mcu));
+            if (!board.is_null()) spec["board_id"] = board.value("id", "arduino_uno");
+        }
         const std::string logic = spec.value("logic", "");
         if (logic == "key_hold" || logic == "buzzer_drive" || logic == "usart_periodic" || logic == "dht_print") {
             const std::string code = arduino_sketch(spec);
@@ -856,6 +882,18 @@ private:
             else r.output = "已生成 Arduino 工程源码：DHT11 读取并串口打印";
             return;
         }
+        const std::string detected = arduino_detect_logic(spec, spec.value("original_request", ""));
+        if (detected != "led_blink" && detected != "key_toggle" && detected != "dht_buzzer") {
+            auto project = generate_arduino_project(spec);
+            for (const auto& kv : project.files) r.files.emplace_back(kv.first, kv.second);
+            r.output = project.summary;
+            r.data["framework"] = "arduino";
+            r.data["ide_entry"] = "Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino";
+            r.data["logic"] = project.logic;
+            r.data["libraries"] = project.libraries;
+            r.data["assigns"] = project.assigns;
+            return;
+        }
         json assigns = spec.value("assigns", json::array());
         bool has_dht = false, has_key = false;
         for (auto& a : assigns) {
@@ -863,13 +901,14 @@ private:
             if (n == "DHT11") has_dht = true;
             if (n == "key") has_key = true;
         }
-        std::string led_pin = std::to_string(arduino_pin(find_assign(spec, "led").value("pin", "D13")));
+        const json board = find_arduino_board(spec.value("board_id", spec.value("mcu", mcu)));
+        std::string led_pin = std::to_string(arduino_pin(find_assign(spec, "led").value("pin", "D13"), board));
         long long period_ms = spec.value("params", json::object()).value("period_ms", 500LL);
 
         std::string code;
         if (has_dht) {
-            std::string dht = std::to_string(arduino_pin(find_assign(spec, "DHT11").value("pin", "D2")));
-            std::string buz = std::to_string(arduino_pin(find_assign(spec, "buzzer").value("pin", "D3")));
+            std::string dht = std::to_string(arduino_pin(find_assign(spec, "DHT11").value("pin", "D2"), board));
+            std::string buz = std::to_string(arduino_pin(find_assign(spec, "buzzer").value("pin", "D3"), board));
             double thresh = spec.value("params", json::object()).value("threshold", 35.0);
             code = R"(#include <Arduino.h>
 #include <DHT.h>
@@ -907,7 +946,7 @@ void loop() {
             r.files.emplace_back("src/main.ino", code);
             r.output = "已生成 Arduino 工程源码：DHT11 温湿度采集 + 高温蜂鸣器报警";
         } else if (has_key) {
-            std::string key_pin = std::to_string(arduino_pin(find_assign(spec, "key").value("pin", "D4")));
+            std::string key_pin = std::to_string(arduino_pin(find_assign(spec, "key").value("pin", "D4"), board));
             code = R"(#include <Arduino.h>
 
 const int LED_PIN = {{LED}};
@@ -1298,36 +1337,67 @@ public:
         json codefiles = args.value("codefiles", json::array());
 
         std::map<std::string, std::string> out;
-        bool has_dht = false;
+        bool has_dht = false, has_servo = false;
         for (auto& f : codefiles) {
             std::string name = f["name"].get<std::string>();
             std::string content = f["content"].get<std::string>();
             if (content.find("#include <DHT.h>") != std::string::npos) has_dht = true;
+            if (content.find("#include <Servo.h>") != std::string::npos) has_servo = true;
             out[name] = content;
         }
         const bool arduino = platform == "arduino" || platform == "esp32";
+        const json arduino_board = platform == "arduino" ? find_arduino_board(mcu) : json();
+        std::vector<std::string> lib_deps;
+        if (has_dht) {
+            lib_deps.push_back("adafruit/DHT sensor library");
+            lib_deps.push_back("adafruit/Adafruit Unified Sensor");
+        }
+        if (has_servo) lib_deps.push_back("arduino-libraries/Servo");
         if (platform == "arduino") {
-            out["platformio.ini"] = "[env:uno]\nplatform = atmelavr\nboard = uno\nframework = arduino\nmonitor_speed = 115200\n";
+            const json board = arduino_board.is_null() ? arduino_uno_board() : arduino_board;
+            out["platformio.ini"] = arduino_platformio_ini(board, lib_deps);
         } else if (platform == "esp32") {
             out["platformio.ini"] = "[env:esp32dev]\nplatform = espressif32\nboard = esp32dev\nframework = arduino\nmonitor_speed = 115200\n";
+            if (has_dht) out["platformio.ini"] += "lib_deps =\n    adafruit/DHT sensor library\n    adafruit/Adafruit Unified Sensor\n";
         }
         if (arduino) {
-            if (has_dht) out["platformio.ini"] += "lib_deps =\n    adafruit/DHT sensor library\n    adafruit/Adafruit Unified Sensor\n";
             if (out.count("src/main.ino")) out["Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino"] = out.at("src/main.ino");
-            std::string board = platform == "esp32" ? "ESP32 Dev Module（安装 Espressif ESP32 开发板包）" : "Arduino Uno（Arduino AVR Boards）";
+            for (const auto& kv : out) {
+                if (kv.first.rfind("src/", 0) != 0) continue;
+                const auto slash = kv.first.find_last_of('/');
+                const std::string base = slash == std::string::npos ? kv.first : kv.first.substr(slash + 1);
+                if (base == "main.ino") continue;
+                if (base.size() > 2 && (base.find(".h") != std::string::npos || base.find(".cpp") != std::string::npos ||
+                                        base.find(".hpp") != std::string::npos || base.find(".c") != std::string::npos))
+                    out["Arduino/MiniEmbedBuddy/" + base] = kv.second;
+            }
+            std::string board = platform == "esp32" ? "ESP32 Dev Module（安装 Espressif ESP32 开发板包）"
+                                                    : arduino_ide_board_label(arduino_board.is_null() ? arduino_uno_board() : arduino_board);
+            std::string lib_note = "3. 本草图只使用 Arduino 核心 API，无额外第三方库。\n";
+            if (has_dht && has_servo)
+                lib_note = "3. 在库管理器安装 Adafruit 的 **DHT sensor library**、**Adafruit Unified Sensor** 以及 **Servo**。\n";
+            else if (has_dht)
+                lib_note = "3. 在库管理器安装 Adafruit 的 **DHT sensor library** 和 **Adafruit Unified Sensor**。\n";
+            else if (has_servo)
+                lib_note = "3. 在库管理器安装 **Servo** 库（Arduino AVR 核心通常已自带）。\n";
             out["README.md"] = "# Arduino IDE 可直接打开的工程\n\n"
                 "## 打开与上传\n\n1. 解压 ZIP，双击 `Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino`。"
-                "草图目录与 .ino 文件同名，可在 Arduino IDE 中直接打开。\n"
+                "草图目录与 .ino 文件同名，可在 Arduino IDE 中直接打开。同目录下的 `.h` / `.cpp` 会一并参与编译。\n"
                 "2. 工具 → 开发板选择 **" + board + "**，然后选择实际串口。\n" +
-                (has_dht ? "3. 在库管理器安装 Adafruit 的 **DHT sensor library** 和 **Adafruit Unified Sensor**。\n" : "3. 本草图只使用 Arduino 核心 API，无额外第三方库。\n") +
+                lib_note +
                 "4. 点击“验证”检查编译，再点击“上传”。串口监视器设为 115200。\n\n"
                 "## 两种开发入口\n\n- Arduino IDE：`Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino`。\n"
-                "- PlatformIO：`platformio.ini` 与 `src/main.ino`。两份草图初始内容相同，后续请选择一个入口编辑。\n\n"
+                "- PlatformIO：`platformio.ini` 与 `src/`。两份草图初始内容相同，后续请选择一个入口编辑。\n\n"
                 "## 接线与验证\n\n接线见 `wiring.md`；先核对板型、电压与引脚，再接 USB 上传。"
                 "生成源码不表示已在本机 Arduino IDE 编译，更不表示已上传到板子。真实验证状态见 `BUILD_STATUS.md`。\n";
+            json libraries = json::array();
+            if (has_dht) { libraries.push_back("DHT sensor library"); libraries.push_back("Adafruit Unified Sensor"); }
+            if (has_servo) libraries.push_back("Servo");
             out["project_manifest.json"] = json{{"framework", "arduino"}, {"mcu", mcu},
+                {"board", arduino_board.is_null() ? (platform == "esp32" ? "esp32_devkit" : "arduino_uno")
+                                                  : arduino_board.value("id", "arduino_uno")},
                 {"ide", "Arduino IDE"}, {"ide_entry", "Arduino/MiniEmbedBuddy/MiniEmbedBuddy.ino"},
-                {"libraries", has_dht ? json::array({"DHT sensor library", "Adafruit Unified Sensor"}) : json::array()}}.dump(2);
+                {"libraries", libraries}}.dump(2);
         }
         if (!arduino && !out.count("README.md")) {
             // STM32 源码交付同样需要一份使用说明；task_eval 会检查 README.md 是否真实落盘
@@ -2199,6 +2269,7 @@ public:
     ToolResult run(const json& args) override {
         ToolResult r;
         std::string platform = args.value("platform", "stm32");
+        std::string mcu = args.value("mcu", args.value("spec", json::object()).value("mcu", ""));
         json assigns = args.value("assigns", json::array());
 
         json items = json::array();
@@ -2210,9 +2281,13 @@ public:
         };
 
         // 板卡本体
-        if (platform == "arduino")
-            add("Arduino Uno 开发板", "ATmega328P", "DIP", 1, "20.00", "主控板",
+        if (platform == "arduino") {
+            const json board = find_arduino_board(mcu.empty() ? "ATmega328P" : mcu);
+            const json resolved = board.is_null() ? arduino_uno_board() : board;
+            add(resolved.value("name", "Arduino Uno") + " 开发板", resolved.value("mcu", "ATmega328P"),
+                "DIP/模块", 1, resolved.value("id", "") == "arduino_mega2560" ? "45.00" : "20.00", "主控板",
                 "https://www.microchip.com/en-us/product/ATmega328P");
+        }
         else if (platform == "esp32")
             add("ESP32 DevKit 开发板", "ESP32-WROOM-32", "模块", 1, "25.00", "主控板",
                 "https://www.espressif.com/zh-hans/products/devkits");

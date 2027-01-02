@@ -1,5 +1,5 @@
 // ContextManager 预算控制 / 滚动压缩 / 实体保留 / 版本回滚
-// Linux: g++ -std=c++17 -O1 -pthread -Isrc -Iinclude tests/test_context.cpp src/memory.cpp src/context_manager.cpp src/llm.cpp -o tests/test_context
+// Linux: g++ -std=c++17 -O1 -pthread -Isrc -Iinclude tests/test_context.cpp src/memory.cpp src/context_manager.cpp src/long_term_memory.cpp src/llm.cpp src/tools.cpp src/diagram.cpp src/build.cpp src/periph.cpp src/project.cpp -o tests/test_context
 #include "context_manager.h"
 #include <filesystem>
 #include <fstream>
